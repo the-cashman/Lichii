@@ -23,6 +23,7 @@
 #include <vector>
 #include <boost/container/small_vector.hpp>
 #include "common/alignment.h"
+#include "common/nx2_frame_log.h"
 #include "common/bit_util.h"
 #include "common/div_ceil.h"
 #include "common/literals.h"
@@ -4003,6 +4004,9 @@ Image::Image(TextureCacheRuntime& runtime_, const ImageInfo& info_, GPUVAddr gpu
     : VideoCommon::ImageBase(info_, gpu_addr_, cpu_addr_), scheduler{&runtime_.scheduler},
       runtime{&runtime_},
       aspect_mask(ImageAspectMask(info.format)) {
+    if (Common::Nx2FrameLog::Enabled()) [[unlikely]] {
+        Common::Nx2FrameLog::Count(Common::Nx2FrameLog::Counter::Images);
+    }
     const Device& device = runtime_.device;
     const bool layered = UsesSparseLayers(device, info, gpu_addr_);
     const bool sparse_tiles = UsesSparseTiles(device, info, gpu_addr_);

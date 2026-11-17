@@ -32,6 +32,7 @@
 #include "common/display_hdr.h"
 #include "common/div_ceil.h"
 #include "common/dkb_frame_trace.h"
+#include "common/nx2_frame_log.h"
 #include "common/game_presets.h"
 #include "common/memory_detect.h"
 #include "common/scope_exit.h"
@@ -2082,9 +2083,34 @@ private:
     // 229(u64 client token, u32 slot, u32 image, ...fences): result, u64 mask of buffer slots the
     // client may acquire next (changes.patch's default mask is 0x7fff), then the presented
     // buffer's release fence (~syncpoint, 0, value, 0), or four zero words when it is free now.
+    // EDEN_NX2_FRAME_LOG: each thread of the presenting process with its kernel CPU time (ticks
+    // while scheduled; the idle thread, so the idle spin, isn't any thread's time).
+    void SampleGuestThreads(HLERequestContext& ctx, u64 log_frame) {
+        Kernel::KThread& caller = ctx.GetThread();
+        Kernel::KProcess* const process = caller.GetOwnerProcess();
+        if (process == nullptr) {
+            return;
+        }
+        const u64 ns = Common::Nx2FrameLog::Now();
+        const u64 cntpct = system.CoreTiming().GetClockTicks();
+        Kernel::KScopedLightLock lk(process->GetListLock());
+        for (auto& thread : process->GetThreadList()) {
+            Common::Nx2FrameLog::ThreadSample(log_frame, ns, cntpct, thread.GetThreadId(),
+                                              thread.GetPriority(), thread.GetActiveCore(),
+                                              thread.GetCpuTime(), &thread == &caller);
+        }
+    }
+
     void PresentClientBuffer(HLERequestContext& ctx) {
         const auto* w = ctx.CommandBuffer();
         ++m_presents;
+        // EDEN_NX2_FRAME_LOG: a frame id for this present (0 when off).
+        const u64 log_frame =
+            Common::Nx2FrameLog::Enabled() ? Common::Nx2FrameLog::BeginPresent() : 0;
+        if (log_frame != 0 && Common::Nx2FrameLog::ThreadSampleInterval() != 0 &&
+            log_frame % Common::Nx2FrameLog::ThreadSampleInterval() == 0) [[unlikely]] {
+            SampleGuestThreads(ctx, log_frame);
+        }
         if (Kernel::Nx2ThreadStats::g_enabled) {
             Kernel::Nx2ThreadStats::OnPresent(&ctx.GetThread());
         }
@@ -2190,6 +2216,9 @@ private:
         m_previous_fence_id = ~w[22];
         m_previous_fence_value = w[24];
         const auto waited = std::chrono::steady_clock::now();
+        if (log_frame != 0) {
+            Common::Nx2FrameLog::Stamp(log_frame, Common::Nx2FrameLog::Stage::Fence);
+        }
         const auto pacing = PresentInterval(w[12], ctx.GetThread().GetOwnerProcess());
         // With this frame's fence reached, return before its deadline and release the buffer
         // through a fence instead. Not on a wait that can return with the frame unfinished, and
@@ -2225,6 +2254,9 @@ private:
             SleepFor(std::chrono::duration_cast<std::chrono::nanoseconds>(hold_until - composited));
         }
         const auto paced = std::chrono::steady_clock::now();
+        if (log_frame != 0) {
+            Common::Nx2FrameLog::Stamp(log_frame, Common::Nx2FrameLog::Stage::Return);
+        }
         if (const u32 recorder = w[18] & 0xf; recorder != 0) {
             m_recorded_ticks[recorder - 1] = system.CoreTiming().GetClockTicks();
         }
@@ -3704,6 +3736,9 @@ private:
                         vsync_state->signals.fetch_add(1, std::memory_order_relaxed);
                     });
                     std::scoped_lock lk{vsync_state->mutex};
+                    if (Common::Nx2FrameLog::Enabled()) [[unlikely]] {
+                        Common::Nx2FrameLog::OnVsync();
+                    }
                     if (Common::DkbFrameTrace::Enabled()) {
                         const s64 observed = scheduled + late.count();
                         ++vsync_state->trace_callbacks;

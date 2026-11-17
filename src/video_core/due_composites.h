@@ -26,10 +26,10 @@ public:
     /// without waiting for it. `done` runs on the owner once the present was composited.
     template <typename Composite, typename HandOff>
     void Reached(const Layers& layers, bool owner, Composite&& composite, HandOff&& hand_off,
-                 std::function<void()> done = {}) {
+                 std::function<void()> done = {}, u64 tag = 0) {
         {
             std::scoped_lock lk{mutex};
-            due.push_back({layers, std::move(done)});
+            due.push_back({layers, std::move(done), tag});
         }
         if (owner) {
             Run(composite);
@@ -44,9 +44,11 @@ public:
         std::unique_lock lk{mutex};
         while (!due.empty()) {
             const Present present = std::move(due.front());
+            running_tag = present.tag;
             due.pop_front();
             lk.unlock();
             composite(present.layers);
+            running_tag = 0;
             if (present.done) {
                 present.done();
             }
@@ -54,14 +56,21 @@ public:
         }
     }
 
+    /// Owner, inside Run's composite: the tag Reached was given for these layers.
+    [[nodiscard]] u64 RunningTag() const {
+        return running_tag;
+    }
+
 private:
     struct Present {
         Layers layers;
         std::function<void()> done;
+        u64 tag{};
     };
 
     std::mutex mutex;
     std::deque<Present> due;
+    u64 running_tag{}; ///< owner only (EDEN_NX2_FRAME_LOG's frame id)
 };
 
 } // namespace VideoCommon
