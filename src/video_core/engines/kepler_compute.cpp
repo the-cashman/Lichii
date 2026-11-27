@@ -2060,8 +2060,10 @@ bool KeplerCompute::TryFireEmblemUpscale(bool allow_history) {
         result.addr_lower = static_cast<u32>(tic.Address());
         return result;
     };
-    const auto input_format = dlss_chain.spatial_only ? Tegra::RenderTargetFormat::A8B8G8R8_SRGB
-                                                     : Tegra::RenderTargetFormat::B10G11R11_FLOAT;
+    const auto input_format =
+        !dlss_chain.spatial_only || input->format == Texture::TextureFormat::B10G11R11
+            ? Tegra::RenderTargetFormat::B10G11R11_FLOAT
+            : Tegra::RenderTargetFormat::A8B8G8R8_SRGB;
     // Star Fox, FSR 4 at 4K: into the image the game's 4K upscale writes (it is skipped), then
     // the spatial replacement into the network's own output, as without FSR 4 (the passes after
     // it still read that).
