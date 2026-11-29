@@ -128,30 +128,31 @@ vk::Buffer CreateBuffer(const Device& device, const MemoryAllocator& memory_allo
 }
 } // Anonymous namespace
 
-Buffer::Buffer(BufferCacheRuntime& runtime, VideoCommon::NullBufferParams null_params)
-    : VideoCommon::BufferBase(null_params), scheduler{&runtime.scheduler}, tracker{4096} {
-    if (runtime.device.HasNullDescriptor()) {
+Buffer::Buffer(BufferCacheRuntime& runtime_, VideoCommon::NullBufferParams null_params)
+    : VideoCommon::BufferBase(null_params), runtime{&runtime_}, scheduler{&runtime_.scheduler},
+      tracker{4096} {
+    if (runtime_.device.HasNullDescriptor()) {
         return;
     }
-    device = &runtime.device;
-    buffer = runtime.CreateNullBuffer();
+    device = &runtime_.device;
+    buffer = runtime_.CreateNullBuffer();
     is_null = true;
     if (device->IsBufferDeviceAddressSupported()) {
         device_address = device->GetLogical().GetBufferDeviceAddress(*buffer);
     }
 }
 
-Buffer::Buffer(BufferCacheRuntime& runtime, DAddr cpu_addr_, u64 size_bytes_,
+Buffer::Buffer(BufferCacheRuntime& runtime_, DAddr cpu_addr_, u64 size_bytes_,
                bool sparse_compatible_)
-    : VideoCommon::BufferBase(cpu_addr_, size_bytes_), device{&runtime.device},
-      scheduler{&runtime.scheduler},
-      buffer{CreateBuffer(*device, runtime.memory_allocator, runtime.staging_pool, SizeBytes(),
-                          runtime.SparseAlignmentFor(sparse_compatible_))},
+    : VideoCommon::BufferBase(cpu_addr_, size_bytes_), device{&runtime_.device}, runtime{&runtime_},
+      scheduler{&runtime_.scheduler},
+      buffer{CreateBuffer(*device, runtime_.memory_allocator, runtime_.staging_pool, SizeBytes(),
+                          runtime_.SparseAlignmentFor(sparse_compatible_))},
       tracker{SizeBytes()} {
     sparse_compatible = sparse_compatible_;
     if (device->IsMoltenVK()) {
-        runtime.scheduler.RequestOutsideRenderPassOperationContext();
-        runtime.scheduler.Record([handle = *buffer, offset = SizeBytes()](vk::CommandBuffer cmdbuf) {
+        runtime_.scheduler.RequestOutsideRenderPassOperationContext();
+        runtime_.scheduler.Record([handle = *buffer, offset = SizeBytes()](vk::CommandBuffer cmdbuf) {
             cmdbuf.FillBuffer(handle, offset, MOLTENVK_BUFFER_TAIL, 0);
             const VkMemoryBarrier barrier{
                 .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
@@ -163,7 +164,7 @@ Buffer::Buffer(BufferCacheRuntime& runtime, DAddr cpu_addr_, u64 size_bytes_,
                                    0, barrier);
         });
     }
-    if (runtime.device.NamesObjects()) {
+    if (runtime_.device.NamesObjects()) {
         buffer.SetObjectNameEXT(fmt::format("Buffer {:#x}", CpuAddr()).c_str());
     }
     if (device->IsBufferDeviceAddressSupported()) {
@@ -176,39 +177,53 @@ void Buffer::MarkUsage(u64 offset, u64 size) noexcept {
     last_usage_tick = scheduler->CurrentTick();
 }
 
-VkBufferView Buffer::View(VkDeviceSize offset, VkDeviceSize size, VkFormat format) {
-    const auto it{std::ranges::find_if(views, [offset, size, format](const BufferView& view) {
-        return offset == view.offset && size == view.size && format == view.format;
-    })};
-    if (it != views.end()) {
-        return *it->handle;
+Buffer::TexelView Buffer::View(VkDeviceSize offset, VkDeviceSize size, VkFormat format) {
+    // Our tree has no buffer arena: buffer uses are scheduler ticks (MarkUsage).
+    const u64 stamp = scheduler->CurrentTick();
+    const auto is_free = [this](u64 last_use) { return scheduler->IsFree(last_use); };
+    const auto retire = [this](vk::BufferView&& handle) {
+        runtime->RetireTexelView(std::move(handle));
+    };
+    if (TexelView found = views.Find(offset, size, static_cast<u32>(format), stamp)) {
+        return found;
     }
-    try {
-        auto view = device->GetLogical().CreateBufferView({
-            .sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO,
-            .pNext = nullptr,
-            .flags = 0,
-            .buffer = *buffer,
-            .format = format,
-            .offset = offset,
-            .range = size,
-        });
-        views.push_back({offset, size, format, std::move(view)});
-        return *views.back().handle;
-    } catch (const vk::Exception& exception) {
-        static std::atomic<u32> logged{};
-        const auto result = exception.GetResult();
-        if (logged.fetch_add(1, std::memory_order_relaxed) < 32 || result == VK_ERROR_DEVICE_LOST) {
-            LOG_ERROR(Render_Vulkan,
-                      "vkCreateBufferView failed: VkResult={} buffer={:#x} format={} offset={} range={}",
-                      static_cast<s32>(result), reinterpret_cast<u64>(*buffer), format,
-                      offset, size);
+    VkResult result = VK_SUCCESS;
+    // A failed creation sweeps as well and retries once. Once the driver's view table is full, this
+    // is the only place the views the GPU has finished get dropped; without it the failure latches
+    // even after every view here is free.
+    for (u32 attempt = 0;; ++attempt) {
+        try {
+            auto view = device->GetLogical().CreateBufferView({
+                .sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO,
+                .pNext = nullptr,
+                .flags = 0,
+                .buffer = *buffer,
+                .format = format,
+                .offset = offset,
+                .range = size,
+            });
+            return views.Insert(offset, size, static_cast<u32>(format), stamp, std::move(view),
+                                is_free, retire);
+        } catch (const vk::Exception& exception) {
+            result = exception.GetResult();
         }
-        if (result == VK_ERROR_DEVICE_LOST) {
-            device->ReportLoss();
+        if (result == VK_ERROR_DEVICE_LOST || attempt != 0 ||
+            views.Sweep(stamp, is_free, retire) == 0) {
+            break;
         }
-        return VK_NULL_HANDLE;
     }
+    static std::atomic<u32> logged{};
+    if (logged.fetch_add(1, std::memory_order_relaxed) < 32 || result == VK_ERROR_DEVICE_LOST) {
+        LOG_ERROR(Render_Vulkan,
+                  "vkCreateBufferView failed: VkResult={} buffer={:#x} format={} offset={} "
+                  "range={} views on the buffer={}",
+                  static_cast<s32>(result), reinterpret_cast<u64>(*buffer), format, offset, size,
+                  views.Size());
+    }
+    if (result == VK_ERROR_DEVICE_LOST) {
+        device->ReportLoss();
+    }
+    return {};
 }
 
 class QuadIndexBuffer {
@@ -525,8 +540,9 @@ void BufferCacheRuntime::BindTextureBuffer(Buffer& buffer, u32 offset, u32 size,
                                               host_format);
         return;
     }
-    if (const auto view = buffer.View(view_offset, range, host_format)) {
-        guest_descriptor_queue.AddTexelBuffer(view);
+    const Buffer::TexelView view = buffer.View(view_offset, range, host_format);
+    if (view.handle != VK_NULL_HANDLE) {
+        guest_descriptor_queue.AddTexelBuffer(view.handle, view.stamp);
     } else {
         guest_descriptor_queue.RejectTexelBuffer();
     }
@@ -568,6 +584,7 @@ void BufferCacheRuntime::TickFrame(Common::SlotVector<Buffer>& slot_buffers) noe
            *retired_sparse_sources.front().tick <= completed_tick) {
         retired_sparse_sources.pop_front();
     }
+    retired_texel_views.Tick();
     for (auto it = slot_buffers.begin(); it != slot_buffers.end(); it++) {
         if (scheduler.IsFree(it->LastUsageTick())) {
             it->ResetUsageTracking();
@@ -662,16 +679,29 @@ bool BufferCacheRuntime::IsFreeNow(u64 tick) {
     return scheduler.IsFree(tick);
 }
 
-bool BufferCacheRuntime::CanReorderUpload(const Buffer& buffer,
+bool BufferCacheRuntime::CanReorderUpload(Buffer& buffer,
                                           std::span<const VideoCommon::BufferCopy> copies) {
     if (Settings::values.disable_buffer_reorder) {
         return false;
     }
-    const bool can_use_upload_cmdbuf =
-        std::ranges::all_of(copies, [&](const VideoCommon::BufferCopy& copy) {
-            return !buffer.IsRegionUsed(copy.dst_offset, copy.size);
-        });
-    return can_use_upload_cmdbuf;
+    bool reorder = std::ranges::all_of(copies, [&](const VideoCommon::BufferCopy& copy) {
+        return !buffer.IsRegionUsed(copy.dst_offset, copy.size);
+    });
+    if (!reorder) {
+        // Only work whose submission has finished used the buffer: nothing in flight reads the
+        // regions, so the upload may still go to the upload command buffer and leave the render
+        // pass open. A use in the open command buffer carries its current tick, which is never
+        // finished.
+        // Buffer uses are scheduler ticks here (no buffer arena).
+        reorder = IsFreeNow(buffer.LastUsageTick());
+    }
+    // Whichever buffer the upload goes to, stamp its regions: a later upload to them stays in
+    // order behind it, since the upload command buffer has no barrier between its copies and the
+    // open command buffer runs after it.
+    for (const VideoCommon::BufferCopy& copy : copies) {
+        buffer.MarkUsage(copy.dst_offset, copy.size);
+    }
+    return reorder;
 }
 
 void BufferCacheRuntime::CopyBuffer(VkBuffer dst_buffer, VkBuffer src_buffer,

@@ -1302,10 +1302,13 @@ struct Memory::Impl {
     }
 
     std::optional<u64> RecoverNceAccess(u64 fault_address, bool write,
-                                        std::optional<u64> prior_trap) {
+                                        std::optional<u64> prior_trap, bool* guest_unmapped) {
         const u64 address = fault_address & ~LICHII_PAGEMASK;
         const u64 page = address >> LICHII_PAGEBITS;
         const auto access = write ? Common::MemoryPermission::Write : Common::MemoryPermission::Read;
+        if (guest_unmapped) {
+            *guest_unmapped = false;
+        }
         if (!nce_pages || page >= nce_pages->size()) {
             return std::nullopt;
         }
@@ -1313,49 +1316,88 @@ struct Memory::Impl {
         const auto state = (*nce_pages)[page];
         const auto base = static_cast<Common::MemoryPermission>(state & NceBaseMask);
         const auto [ptr, type, block] = current_page_table->entries[page].PointerTypeBlock(true);
+        if (guest_unmapped) {
+            *guest_unmapped = ptr == 0;
+        }
         const auto trap_key = [](u16 mapping, u32 page_state) {
             return (static_cast<u64>(mapping) << 32) | (page_state / NceCacheGeneration);
         };
+        // A refused fault freezes the guest thread, and the guest's ESR looks the same for a page
+        // it never mapped and a stage-1 mapping that went missing, so record what the page held.
+        const auto refuse = [&](const char* reason) {
+            static std::atomic<u64> refusals{};
+            if (const u64 count = refusals.fetch_add(1); count < 32 || count % 1000 == 0) {
+                LOG_WARNING(HW_Memory,
+                            "Native fault refused ({}): address {:#x}, page pointer {:#x}, type "
+                            "{}, base permissions {:#x}, cache state {:#x}, host permissions "
+                            "{:#x} (#{})",
+                            reason, fault_address, ptr, static_cast<int>(type),
+                            static_cast<u32>(base), state,
+                            static_cast<u32>(NceHostPermission(state)), count);
+            }
+            return std::nullopt;
+        };
         if (ptr == 0 || !True(base & access) ||
             (type != Common::PageType::Memory && type != Common::PageType::RasterizerCachedMemory)) {
-            return std::nullopt;
+            return refuse("the guest does not map the page for this access");
         }
         if (True(NceHostPermission(state) & access)) {
             const u64 trap = trap_key(block, state);
             return state >= NceCacheGeneration && prior_trap != trap ? std::optional{trap}
-                                                                    : std::nullopt;
+                                                                    : refuse("stale trap");
         }
         if (type != Common::PageType::RasterizerCachedMemory) {
-            return std::nullopt;
+            return refuse("the host protection does not follow the guest's permission");
         }
-        lock.unlock();
-        if (write) {
-            InvalidateGPUMemory(reinterpret_cast<u8*>(ptr + address), LICHII_PAGESIZE);
-        } else {
-            DownloadFromRasterizer(address, LICHII_PAGESIZE);
-        }
-        lock.lock();
-        const auto [current_ptr, current_type, current_block] =
-            current_page_table->entries[page].PointerTypeBlock(true);
-        if (current_ptr != ptr || current_block != block) {
-            return std::nullopt;
-        }
-        const auto current = (*nce_pages)[page];
-        const bool rearmed = current / NceCacheGeneration != state / NceCacheGeneration;
-        if (!write && current_type == Common::PageType::RasterizerCachedMemory &&
-            True(static_cast<Common::MemoryPermission>(current & NceBaseMask) & access)) {
-            if (rearmed) {
-                return trap_key(current_block, current);
+        for (u32 attempt = 0;; ++attempt) {
+            lock.unlock();
+            if (write) {
+                InvalidateGPUMemory(reinterpret_cast<u8*>(ptr + address), LICHII_PAGESIZE);
+            } else {
+                DownloadFromRasterizer(address, LICHII_PAGESIZE);
             }
-            UpdateNceProtection(address, LICHII_PAGESIZE, [](u32 previous) {
-                return previous | NceReadReady;
-            });
+            lock.lock();
+            const auto [current_ptr, current_type, current_block] =
+                current_page_table->entries[page].PointerTypeBlock(true);
+            if (current_ptr != ptr || current_block != block) {
+                return refuse("the page changed under the fault");
+            }
+            const auto current = (*nce_pages)[page];
+            const auto current_base = static_cast<Common::MemoryPermission>(current & NceBaseMask);
+            const bool rearmed = current / NceCacheGeneration != state / NceCacheGeneration;
+            if (!write) {
+                if (current_type == Common::PageType::RasterizerCachedMemory &&
+                    True(current_base & access)) {
+                    // The download may have been overtaken by a GPU write: retry against the
+                    // trap the page carries now rather than trust the bytes that were copied.
+                    if (rearmed) {
+                        return trap_key(current_block, current);
+                    }
+                    UpdateNceProtection(address, LICHII_PAGESIZE, [](u32 previous) {
+                        return previous | NceReadReady;
+                    });
+                }
+            } else if ((current & NceCached) != 0 && True(current_base & access)) {
+                // A cache-marked page is never host-writable, and stage 1 cannot express write
+                // without read, so a guest write needs the page back. A page the GPU re-tracked
+                // after the invalidation must not be taken: its new buffer would keep the data
+                // the store changes.
+                if (rearmed) {
+                    if (attempt == 3) {
+                        return refuse("the GPU kept re-tracking the page");
+                    }
+                    continue;
+                }
+                lock.unlock();
+                RasterizerMarkRegionCached(address, LICHII_PAGESIZE, false);
+                lock.lock();
+            }
+            const auto resolved = (*nce_pages)[page];
+            if (!True(NceHostPermission(resolved) & access)) {
+                return refuse("the recovered page still denies the access");
+            }
+            return trap_key(current_block, resolved);
         }
-        const auto resolved = (*nce_pages)[page];
-        if (!True(NceHostPermission(resolved) & access)) {
-            return std::nullopt;
-        }
-        return trap_key(current_block, resolved);
     }
 
     std::unique_ptr<Common::SparseLargeVector<u32>> nce_pages;
@@ -1655,8 +1697,8 @@ bool Memory::InvalidateNCE(Common::ProcessAddress vaddr, size_t size) {
 
 #ifdef HAS_NATIVE_PAGE_PROTECTION
 std::optional<u64> Memory::RecoverNceAccess(u64 fault_address, bool write,
-                                           std::optional<u64> prior_trap) {
-    return impl->RecoverNceAccess(fault_address, write, prior_trap);
+                                           std::optional<u64> prior_trap, bool* guest_unmapped) {
+    return impl->RecoverNceAccess(fault_address, write, prior_trap, guest_unmapped);
 }
 #endif
 

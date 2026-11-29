@@ -19,6 +19,7 @@ add_library(video_core STATIC
     buffer_cache/buffer_cache.h
     buffer_cache/indirect_buffer.h
     buffer_cache/memory_tracker_base.h
+    buffer_cache/texel_view_cache.h
     buffer_cache/usage_tracker.h
     buffer_cache/virtual_range_cache.h
     buffer_cache/nx2_async_untrack.h
@@ -98,6 +99,8 @@ add_library(video_core STATIC
     host1x/syncpoint_manager.h
     host1x/vic.cpp
     host1x/vic.h
+    host1x/vic_geometry.cpp
+    host1x/vic_geometry.h
     macro.cpp
     macro.h
     macro_hle_oot.cpp
@@ -171,6 +174,7 @@ add_library(video_core STATIC
     query_cache/query_cache_base.h
     query_cache/query_cache.h
     query_cache/query_stream.h
+    query_cache/stable_slots.h
     query_cache/types.h
     query_cache.h
     query_dma.h
@@ -217,6 +221,7 @@ add_library(video_core STATIC
     renderer_vulkan/maxwell_to_vk.h
     renderer_vulkan/mesh_vertex_input.h
     renderer_vulkan/pipeline_build.h
+    renderer_vulkan/fast_graphics_pipeline.h
     renderer_vulkan/pipeline_build_failure.cpp
     renderer_vulkan/pipeline_build_failure.h
     renderer_vulkan/pipeline_build_trace.h
@@ -291,6 +296,7 @@ add_library(video_core STATIC
     renderer_vulkan/nx2_present_log.h
     renderer_vulkan/vk_present_manager.cpp
     renderer_vulkan/vk_present_manager.h
+    renderer_vulkan/vk_present_recovery.h
     renderer_vulkan/vk_query_cache.cpp
     renderer_vulkan/vk_query_cache.h
     renderer_vulkan/vk_rasterizer.cpp

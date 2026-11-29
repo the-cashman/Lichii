@@ -164,6 +164,10 @@ int RunGuest(Core::System& system, const fs::path& image, std::string_view backe
         memory.RasterizerMarkRegionCached(report_address - ARM_GUEST_PAGE_SIZE,
                                           ARM_GUEST_PAGE_SIZE, true);
     }
+    if (hvf && mode == ARM_GUEST_IGNORED_FAULT) {
+        memory.RasterizerMarkRegionCached(report_address + ARM_GUEST_PAGE_SIZE,
+                                          ARM_GUEST_PAGE_SIZE, true);
+    }
 #endif
     if (mode == ARM_GUEST_CHECKS_NATIVE) {
         const u64 tracked_data = report_address + ARM_GUEST_PAGE_SIZE;
@@ -267,6 +271,14 @@ int RunGuest(Core::System& system, const fs::path& image, std::string_view backe
             return EXIT_FAILURE;
         }
     }
+    if (mode == ARM_GUEST_IGNORED_FAULT) {
+        const u32 written = memory.Read32(report_address + ARM_GUEST_PAGE_SIZE);
+        const u32 continued = memory.Read32(report_address + ARM_GUEST_FAULT_CONTINUED);
+        if (written != ARM_GUEST_IGNORED_VALUE || continued != 1) {
+            std::fprintf(stderr, "Tracked write read back %#x, continued=%u\n", written, continued);
+            return EXIT_FAILURE;
+        }
+    }
     if (!expect_fault && report.frequency != expected_frequency) {
         std::fprintf(stderr, "%s guest returned an unexpected counter frequency: %llu\n",
                      backend.data(), static_cast<unsigned long long>(report.frequency));
@@ -289,6 +301,8 @@ int RunGuest(Core::System& system, const fs::path& image, std::string_view backe
                     : mode == ARM_GUEST_PERMISSION_FAULT ? " read-only store halt"
                     : mode == ARM_GUEST_EXECUTE_FAULT ? " non-executable page halt"
                     : mode == ARM_GUEST_REVOKE_FAULT ? " revoked warm mapping halt"
+                    : mode == ARM_GUEST_IGNORED_FAULT
+                        ? " tracked write and unmapped access fallback"
                                                          : "");
     }
     return EXIT_SUCCESS;
@@ -300,6 +314,7 @@ int main(int argc, char** argv) try {
     const std::string_view backend = argc > 1 ? argv[1] : "";
     const std::string_view option = argc > 2 ? argv[2] : "";
     const bool hvf_fault = backend == "hvf" && (option == "--execute-fault" || option == "--revoke-fault");
+    const bool hvf_ignored = backend == "hvf" && option == "--ignored-fault";
     const bool fault_option = option == "--fault" || option == "--permission-fault" || hvf_fault;
     const bool nx2_clock = option == "--nx2-clock";
 #ifdef HAS_HYPERVISOR
@@ -315,10 +330,10 @@ int main(int argc, char** argv) try {
 #endif
     if (argc > 3 || (!native && !fallback && backend != "dynarmic") ||
         (!option.empty() && option != "--benchmark" && !nx2_clock && !relaunch &&
-         !(fault_option && native))) {
+         !(fault_option && native) && !hvf_ignored)) {
         std::fputs("Usage: arm_cpu_guest_tests BACKEND "
                    "[--benchmark|--nx2-clock|--fault|--permission-fault|--execute-fault|"
-                   "--revoke-fault|--relaunch]\n",
+                   "--revoke-fault|--ignored-fault|--relaunch]\n",
                    stderr);
         return EXIT_FAILURE;
     }
@@ -373,9 +388,16 @@ int main(int argc, char** argv) try {
                      : option == "--permission-fault" ? ARM_GUEST_PERMISSION_FAULT
                      : option == "--execute-fault"    ? ARM_GUEST_EXECUTE_FAULT
                      : option == "--revoke-fault"     ? ARM_GUEST_REVOKE_FAULT
+                     : option == "--ignored-fault"    ? ARM_GUEST_IGNORED_FAULT
                      : native                          ? ARM_GUEST_CHECKS_NATIVE
                                                       : ARM_GUEST_CHECKS;
     Settings::values.use_multi_core.SetValue(true);
+    // The fault cases check the halt a backend reports for an access it cannot recover. The
+    // memory-abort fallback turns such an access into a skipped instruction instead, so they run
+    // with it off; the ignored-fault case runs with the default.
+    if (fault_option) {
+        Settings::values.cpuopt_ignore_memory_aborts.SetValue(false);
+    }
     Settings::values.memory_layout_mode.SetValue(Settings::MemoryLayout::Memory_4Gb);
     Core::System system;
     if (!system.Initialize()) {

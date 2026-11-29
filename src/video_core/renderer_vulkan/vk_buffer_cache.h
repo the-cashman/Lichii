@@ -12,6 +12,7 @@
 
 #include "video_core/buffer_cache/buffer_cache_base.h"
 #include "video_core/buffer_cache/memory_tracker_base.h"
+#include "video_core/buffer_cache/texel_view_cache.h"
 #include "video_core/buffer_cache/usage_tracker.h"
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/renderer_vulkan/vk_compute_pass.h"
@@ -38,7 +39,11 @@ public:
     explicit Buffer(BufferCacheRuntime& runtime, VAddr cpu_addr_, u64 size_bytes_,
                     bool sparse_compatible_);
 
-    [[nodiscard]] VkBufferView View(VkDeviceSize offset, VkDeviceSize size, VkFormat format);
+    /// A texel buffer view a binding will use, with the stamp it refreshes where its binding is
+    /// recorded, since a tick can complete in between.
+    using TexelView = VideoCommon::TexelViewCache<vk::BufferView>::BoundView;
+
+    [[nodiscard]] TexelView View(VkDeviceSize offset, VkDeviceSize size, VkFormat format);
 
     [[nodiscard]] VkBuffer Handle() const noexcept {
         return *buffer;
@@ -84,17 +89,11 @@ public:
     }
 
 private:
-    struct BufferView {
-        VkDeviceSize offset;
-        VkDeviceSize size;
-        VkFormat format;
-        vk::BufferView handle;
-    };
-
     const Device* device{};
+    BufferCacheRuntime* runtime{};
     Scheduler* scheduler{};
     vk::Buffer buffer;
-    std::vector<BufferView> views;
+    VideoCommon::TexelViewCache<vk::BufferView> views;
     VideoCommon::UsageTracker tracker;
     VkDeviceAddress device_address{};
     u64 last_usage_tick{};
@@ -131,6 +130,10 @@ public:
         return vertex_repack_mask != 0;
     }
 
+    /// Retires a swept texel buffer view for delayed destruction.
+    void RetireTexelView(vk::BufferView&& view) {
+        retired_texel_views.Push(std::move(view));
+    }
     /// Scheduler::CurrentTick, inline: the stream uniform reuse asks for it on every small
     /// uniform buffer bind.
     u64 CurrentTick() const noexcept {
@@ -186,7 +189,7 @@ public:
 
     [[nodiscard]] StagingBufferRef DownloadStagingBuffer(size_t size, bool deferred = false);
 
-    bool CanReorderUpload(const Buffer& buffer, std::span<const VideoCommon::BufferCopy> copies);
+    bool CanReorderUpload(Buffer& buffer, std::span<const VideoCommon::BufferCopy> copies);
 
     void FreeDeferredStagingBuffer(StagingBufferRef& ref);
 
@@ -437,6 +440,13 @@ private:
         std::optional<u64> tick{};
     };
     std::deque<RetiredSparseSource> retired_sparse_sources;
+
+    /// Swept texel buffer views keep their driver objects this many frame ticks before they are
+    /// destroyed, so a view a draw still reads cannot be freed by a sweep that ran a tick early.
+    static constexpr size_t TEXEL_VIEW_TICKS_TO_DESTROY = 8;
+    VideoCommon::DelayedDestructionRing<vk::BufferView, TEXEL_VIEW_TICKS_TO_DESTROY>
+        retired_texel_views;
+
     MultiRangeBufferCache multi_range_buffers;
     boost::container::small_vector<MultiRangeSource, 16> multi_range_sources;
     VkDeviceSize multi_range_total{};

@@ -199,6 +199,13 @@ public:
         return map_serial.load(std::memory_order_acquire);
     }
 
+    /// Upstream: MapSerial() + the device memory's translation generation (#858, not in this
+    /// tree). Here only this address space's maps and unmaps change it; Lichii #2519 uses it to
+    /// drop a remembered shader rejection after a remap.
+    [[nodiscard]] u64 HostPointerSerial() const {
+        return MapSerial();
+    }
+
     /// MaxContinuousRange by walking the page tables (the answer with Nx2Perf off).
     size_t MaxContinuousRangeUncached(GPUVAddr gpu_addr, size_t size) const;
 

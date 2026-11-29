@@ -23,6 +23,7 @@ OPCODE(EndPrimitive,                                        Void,           U32,
 OPCODE(Barrier,                                             Void,                                                                                           )
 OPCODE(WorkgroupMemoryBarrier,                              Void,                                                                                           )
 OPCODE(DeviceMemoryBarrier,                                 Void,                                                                                           )
+OPCODE(WarpSharedMemoryBarrier,                             Void,                                                                                           )
 OPCODE(BarrierVoteInit,                                     Void,           U32,                                                                            )
 OPCODE(BarrierVote,                                         Void,           U1,             U32,            U32,                                            )
 OPCODE(VotedBarrier,                                        Void,           U32,            U32,                                                            )
@@ -355,6 +356,7 @@ OPCODE(SharedAtomicAnd32,                                   U32,            U32,
 OPCODE(SharedAtomicOr32,                                    U32,            U32,            U32,                                                            )
 OPCODE(SharedAtomicXor32,                                   U32,            U32,            U32,                                                            )
 OPCODE(SharedAtomicExchange32,                              U32,            U32,            U32,                                                            )
+OPCODE(SharedAtomicCompareExchange32,                       U32,            U32,            U32,            U32,                                            )
 OPCODE(SharedAtomicExchange64,                              U64,            U32,            U64,                                                            )
 OPCODE(SharedAtomicExchange32x2,                            U32x2,          U32,            U32x2,                                                          )
 

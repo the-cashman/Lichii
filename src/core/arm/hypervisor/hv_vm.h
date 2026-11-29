@@ -9,6 +9,9 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <vector>
+
+#include <unordered_map>
 
 #include <Hypervisor/Hypervisor.h>
 
@@ -29,6 +32,7 @@ public:
     void Unmap(u64 vaddr, u64 size);
     void Protect(u64 vaddr, u64 size, Common::MemoryPermission perms);
     bool Permits(u64 vaddr, Common::MemoryPermission access);
+    bool MapFallback(u64 vaddr, Common::MemoryPermission perms);
 
     void RequestFlush();
     std::optional<hv_return_t> Run(size_t core, hv_vcpu_t vcpu, std::optional<u64> generation);
@@ -56,16 +60,28 @@ private:
 
     u64* EntryFor(u64 vaddr, bool allocate);
     u64* TableAt(u64 table_ipa);
+    bool ReleaseFallback(u64 page);
     std::unique_lock<std::mutex> PauseRunning();
     void ResumeRunning(bool instruction_cache);
 
     static constexpr u64 TableBaseIpa = 1ULL << 39;
     static constexpr u64 TableRegionSize = 1ULL << 30;
     static constexpr u64 RootTableOffset = 0x1000;
+    // A page the guest never mapped, when the memory-abort fallback lets the access through,
+    // points at a zero page of its own, so the vCPU executes the instruction against zeros and
+    // keeps its own register and writeback semantics, and a store into one unmapped page can't be
+    // read back through another.
+    static constexpr u64 FallbackIpa = TableBaseIpa + TableRegionSize;
+    static constexpr size_t FallbackLimit = 256;
+    static constexpr u64 FallbackSlotSize = 0x1000;
 
     u64 m_dram_size{};
     u8* m_tables{};
+    u8* m_fallback_pool{};
     u64 m_next_table_offset{};
+    size_t m_next_fallback_slot{};
+    std::unordered_map<u64, size_t> m_fallback_slots;
+    std::vector<size_t> m_free_fallback_slots;
     std::mutex m_table_mutex;
 
     std::atomic<u64> m_flush_generation{1};

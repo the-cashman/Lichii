@@ -58,6 +58,8 @@ arm_cpu_guest_begin:
     b.eq .Lfault
     cmp w0, #ARM_GUEST_REVOKE_FAULT
     b.eq .Lfault
+    cmp w0, #ARM_GUEST_IGNORED_FAULT
+    b.eq .Lignored
     cmp w0, #ARM_GUEST_BENCHMARK
     b.eq .Lbenchmark
 
@@ -203,6 +205,29 @@ arm_cpu_guest_begin:
 .Lworker_exit:
     svc #0xa
     b .
+
+// A cache-marked page the guest owns must take its write, and an access to a page the guest never
+// mapped takes the CPU settings' memory-abort fallback instead of stopping the thread. The store
+// to a page the guest never mapped must not be readable through another one.
+.Lignored:
+    stage ARM_GUEST_CHECK_FAULT
+    mrs x5, cntfrq_el0
+    str x5, [x19, #ARM_GUEST_FREQUENCY]
+    mov w1, #1
+    str w1, [x19, #ARM_GUEST_FAULT_ENTERED]
+    add x0, x19, #1, lsl #12
+    mov w2, #ARM_GUEST_IGNORED_VALUE
+    str w2, [x0]
+    ldr w3, [x0]
+    cmp w3, w2
+    b.ne .Lexit
+    mov x4, #0
+    str w2, [x4]
+    movz x6, #0x40, lsl #32
+    ldr w7, [x6]
+    cbnz w7, .Lexit
+    str w1, [x19, #ARM_GUEST_FAULT_CONTINUED]
+    b .Lpass
 
 .Lfault:
     stage ARM_GUEST_CHECK_FAULT

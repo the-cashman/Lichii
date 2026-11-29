@@ -24,6 +24,7 @@ jobs:
       pull-requests: read
     outputs:
       build: ${{ steps.files.outputs.build }}
+      arm: ${{ steps.files.outputs.arm }}
     steps:
       - name: Skip builds for documentation-only pull requests
         id: files
@@ -32,13 +33,18 @@ jobs:
           PR: ${{ github.event.pull_request.number }}
         run: |
           build=true
+          arm=false
           if [ -n "$PR" ]; then
             files=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --jq '.[].filename')
             if ! printf '%s\n' "$files" | grep -qvE '^(docs/.*|.*\.md)$'; then
               build=false
             fi
+            if printf '%s\n' "$files" | grep -qE '^(src/core/arm/|src/core/memory\.(cpp|h)$|src/tests/core/arm_cpu_guest)'; then
+              arm=true
+            fi
           fi
           echo "build=$build" >> "$GITHUB_OUTPUT"
+          echo "arm=$arm" >> "$GITHUB_OUTPUT"
 
   linux-gcc:
     name: Linux GCC 13 production build and tests
@@ -183,7 +189,7 @@ jobs:
   linux-arm64-nce:
     name: Linux ARM64 NCE build and synthetic guests
     needs: changes
-    if: needs.changes.outputs.build == 'true' && (startsWith(github.head_ref, 'capy/nce-') || github.event_name == 'workflow_dispatch')
+    if: needs.changes.outputs.build == 'true' && (github.event_name == 'workflow_dispatch' || startsWith(github.head_ref, 'capy/nce-') || needs.changes.outputs.arm == 'true')
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 90
     env:
@@ -261,7 +267,7 @@ jobs:
   macos-arm64-hypervisor:
     name: Apple Silicon Hypervisor build and signing
     needs: changes
-    if: needs.changes.outputs.build == 'true' && startsWith(github.head_ref, 'capy/nce-macos')
+    if: needs.changes.outputs.build == 'true' && (startsWith(github.head_ref, 'capy/nce-macos') || needs.changes.outputs.arm == 'true')
     runs-on: macos-15
     timeout-minutes: 90
     steps:

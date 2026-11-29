@@ -77,6 +77,7 @@ bool Inst::MayHaveSideEffects() const noexcept {
     case Opcode::Barrier:
     case Opcode::WorkgroupMemoryBarrier:
     case Opcode::DeviceMemoryBarrier:
+    case Opcode::WarpSharedMemoryBarrier:
     case Opcode::BarrierVoteInit:
     case Opcode::BarrierVote:
     case Opcode::VotedBarrier:
@@ -122,6 +123,7 @@ bool Inst::MayHaveSideEffects() const noexcept {
     case Opcode::SharedAtomicOr32:
     case Opcode::SharedAtomicXor32:
     case Opcode::SharedAtomicExchange32:
+    case Opcode::SharedAtomicCompareExchange32:
     case Opcode::SharedAtomicExchange64:
     case Opcode::SharedAtomicExchange32x2:
     case Opcode::GlobalAtomicIAdd32:
