@@ -66,6 +66,8 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
     std::vector<u32> call_targets;
     std::vector<u32> call_links;
     bool main_exited = false;
+    bool exit_seen = false;
+    s64 last_reconvergence_target = 0;
     bool computed_branch = false; // a jump table: the program ends at its self-branch, not an EXIT
     bool uses_uniform_bank = false;
     const bool uses_async_copy = std::any_of(code.begin(), code.end(), [](const auto& instruction) {
@@ -158,6 +160,7 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
     for (u32 index = 0; index < code.size(); ++index) {
         const auto& instruction = code[index];
         const u32 opcode = instruction.Bits(0, 12);
+        if (opcode == 0x947 && instruction.Bits(32, 2) == 2) continue;
         if (opcode == 0x944 || opcode == 0x945 || opcode == 0x947) {
             if (opcode == 0x944 && index == 0) bounded_control = false;
             const u32 mode = instruction.words[2] & ~0x3ffffU;
@@ -314,7 +317,7 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
             // Bits 32-39 name a register in register forms and in these opcodes: TEX/TLD, TXD's
             // gradients, and the data operand of the stores, ISBEWR (0x927), the global atomic
             // (0x9a8), RED (0x98e) and SURED (0x59f), all listed with operand 32 in RegisterPressure.
-            if (bit == 32 && insn.Bits(9, 3) != 1 && opcode != 0xb60 && opcode != 0xb66 && opcode != 0xb6c && opcode != 0xf6c && opcode != 0x986 && opcode != 0x987 && opcode != 0xf66 && opcode != 0x988 && opcode != 0x927 && opcode != 0x9a8 && opcode != 0x98e && opcode != 0x59f) continue;
+            if (bit == 32 && insn.Bits(9, 3) != 1 && opcode != 0xb60 && opcode != 0xb66 && opcode != 0xb6c && opcode != 0xf6c && opcode != 0x986 && opcode != 0x987 && opcode != 0xf66 && opcode != 0x988 && opcode != 0x927 && opcode != 0x9a8 && opcode != 0x98e && opcode != 0x59f && opcode != 0x38d) continue;
             const u32 reg = insn.Bits(bit, 8);
             if (reg >= (uses_uniform_bank ? high_uniform_base : 246U) && reg < 255)
                 requires_shadow = true;
@@ -1511,6 +1514,34 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
                 (u64{insn.Bits(73, 1)} << 28) | (u64{offset >> 2} << 30) | (u64{operation} << 52));
             break;
         }
+        case 0x38d: { // ATOMS.CAS (op 0) or ATOMS.CAST.SPIN (op 3), 32-bit: Rb compare, Rc new value.
+            // Maxwell ATOMS.CAS takes the new value from Rb+1, so both go to R250/R251. CAS returns
+            // the old word; CAST.SPIN returns 1 when it stored and 0 when it did not (a retry loop
+            // reloads the word itself), so the old word in R252 is compared with R250.
+            const u32 stride = insn.Bits(78, 2), offset = insn.Bits(40, 24), operation = insn.Bits(87, 4);
+            if ((insn.words[2] & ~0x0180c0ffU) || (operation != 0 && operation != 3) || (offset & 3))
+                return fail(index, "native shared compare-and-swap mode");
+            u32 address = insn.Bits(24, 8);
+            if (stride && address != 255) {
+                emit(0x3848000000000000ULL | predicate | 252 | (u64{address} << 8) |
+                    (u64{stride + 1} << 20));
+                address = 252;
+            }
+            emit(0x5c98000000000000ULL | predicate | 250 | (u64{insn.Bits(32, 8)} << 20) | (u64{15} << 39));
+            emit(0x5c98000000000000ULL | predicate | 251 | (u64{insn.Bits(64, 8)} << 20) | (u64{15} << 39));
+            const bool spin = operation == 3;
+            emit(0xee40000000000000ULL | predicate | (spin ? 252 : dest) | (u64{address} << 8) |
+                (u64{250} << 20) | (u64{offset >> 2} << 30));
+            if (spin && dest != 255) {
+                emit(0x5c40000000000000ULL | predicate | 252 | (u64{252} << 8) | (u64{250} << 20) |
+                    (u64{2} << 41) | (u64{7} << 48));
+                emit(0x3820000000000000ULL | predicate | 252 | (u64{252} << 8) | (u64{1} << 20) |
+                    (u64{7} << 39));
+                emit(0x0400000000000000ULL | predicate | dest | (u64{252} << 8) | (u64{1} << 20) |
+                    (u64{2} << 53));
+            }
+            break;
+        }
         case 0x3a8: { // ATOMG.E.STRONG.GPU U32 at a 64-bit register address plus an offset.
             const u32 address = insn.Bits(24, 8), operation = insn.Bits(87, 4);
             const s32 offset = static_cast<s32>(insn.Bits(40, 24) << 8) >> 8;
@@ -2513,17 +2544,23 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
         case 0xf66: { // TLD.SCR.LZ with the handle in a uniform register (bit 91).
             // Maxwell TLD.B with the coordinates in R250.. (as 0xb66's second-buffer form: x | y,
             // layer, x | y or x, y | z over Ra and Rb) and the handle in Rb.
+            // Bit 78 is the multisample flag (Mesa NAK encodes TLD's is_ms there below SM120): the
+            // 2D coordinates are then x, y in Ra, Ra+1 and the sample index alone is Rb (the handle
+            // is the uniform register), as Maxwell TLD.B.MS takes the sample after the handle.
             const u32 handle = uniform_register(insn.Bits(40, 6));
             const u32 mask = insn.Bits(72, 4), second_dest = insn.Bits(64, 8);
             const u32 source_a = insn.Bits(24, 8), source_b = insn.Bits(32, 8);
             const u32 dimension = insn.Bits(61, 3);
             const bool array = dimension == 5, volume = dimension == 2;
+            const bool multisample = insn.Bits(78, 1) != 0;
             const bool split = second_dest != 255;
             const u32 components = static_cast<u32>(std::popcount(mask));
             if (handle == ~0U || handle >= 246 || insn.Bits(46, 13) || !insn.Bits(91, 1) ||
-                !insn.Bits(60, 1) || insn.Bits(59, 1) || insn.Bits(76, 5) || insn.Bits(81, 3) != 7 ||
+                !insn.Bits(60, 1) || insn.Bits(59, 1) || (insn.Bits(76, 5) & ~4U) ||
+                (multisample && (dimension != 1 || source_b >= high_uniform_base)) ||
+                insn.Bits(81, 3) != 7 ||
                 insn.Bits(87, 3) != 1 || (dimension != 0 && dimension != 1 && !array && !volume) ||
-                mask == 0 || ((array || volume) && source_a + 1 >= high_uniform_base) ||
+                mask == 0 || ((array || volume || multisample) && source_a + 1 >= high_uniform_base) ||
                 (dest != 255 && dest + (split ? (std::min)(components, 2U) : components) > high_uniform_base) ||
                 (split && components > 2 && second_dest + components - 2 > high_uniform_base))
                 return fail(index, "native bindless texel fetch mode");
@@ -2531,12 +2568,13 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
                 emit(0x5c98000000000000ULL | predicate | target | (u64{15} << 39) | (u64{source} << 20));
             };
             copy(250, source_a);
-            if (array || volume) copy(251, source_a + 1);
-            if (dimension != 0) copy(array || volume ? 252 : 251, source_b);
+            if (array || volume || multisample) copy(251, source_a + 1);
+            if (multisample) copy(247, source_b);
+            else if (dimension != 0) copy(array || volume ? 252 : 251, source_b);
             copy(246, handle);
             emit(0xdd00000000000000ULL | predicate | 250 | (u64{250} << 8) | (u64{246} << 20) |
                  (u64{array ? 3U : volume ? 4U : dimension == 0 ? 0U : 2U} << 28) | (u64{mask} << 31) |
-                 (u64{insn.Bits(90, 1)} << 49) | (u64{7} << 51));
+                 (u64{insn.Bits(90, 1)} << 49) | (u64{multisample} << 50) | (u64{7} << 51));
             for (u32 i = 0; i < components; ++i) {
                 const u32 target = !split || i < 2 ? (dest == 255 ? 255U : static_cast<u32>(dest) + i)
                                                    : second_dest + (i - 2);
@@ -4016,7 +4054,12 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
             if (complete) return finish(index);
             break;
         }
-        case 0x945: case 0x941: case 0x942: case 0x948: // (+ WARPSYNC)
+        case 0x945:
+            last_reconvergence_target =
+                std::max(last_reconvergence_target,
+                         s64{index} * 16 + 16 + static_cast<s32>(insn.words[1]));
+            [[fallthrough]];
+        case 0x941: case 0x942: case 0x948: // (+ WARPSYNC)
             // BSSY / BSYNC / BREAK only manage warp reconvergence: BSYNC waits for the other
             // threads and falls through, BREAK drops the thread from that wait. Eden runs threads
             // independently, so all three are no-ops (a SYNC would wrongly jump, and a branch
@@ -4053,8 +4096,15 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
             if (target < 0 || target % 16) return fail(index, "native branch destination alignment");
             relocations.push_back({static_cast<u32>(result.instructions.size()), target / 16});
             emit(0xe24000000000000fULL | branch_predicate);
-            if (computed_branch && target == s64{index} * 16 && branch_predicate == (u64{7} << 16))
-                return finish(index); // the closing self-branch
+            if (target == s64{index} * 16 && native_predicate == 7 &&
+                branch_predicate == (u64{7} << 16) &&
+                (computed_branch ||
+                 (exit_seen && last_reconvergence_target <= target &&
+                  std::ranges::none_of(relocations, [index](const Relocation& relocation) {
+                      return relocation.target > index;
+                  })))) {
+                return finish(index);
+            }
             break;
         }
         case 0x34e: {
@@ -4145,6 +4195,7 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
             }
             result.instructions.push_back(0xe30000000000000fULL | predicate);
             if (insn.Bits(12, 4) != 7) break;
+            exit_seen = true;
             if (!barrier_tokens.empty()) return fail(index, "native unclosed reconvergence scope");
             if (call_targets.empty()) {
                 const bool pending_branch = std::any_of(relocations.begin(), relocations.end(),

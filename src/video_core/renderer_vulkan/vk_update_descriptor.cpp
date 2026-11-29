@@ -44,6 +44,9 @@ void UpdateDescriptorQueue::Acquire(Scheduler& scheduler, size_t required_entrie
                                     bool use_descriptor_buffer_) {
     use_descriptor_buffer = supports_descriptor_buffer && use_descriptor_buffer_;
     rejected_texel_buffer = false;
+    // A batch that never reaches its record, or one whose stamps a caller keeps, releases them
+    // here: the queue is acquired per draw or dispatch.
+    texel_stamps.Clear();
     static constexpr size_t DEFAULT_REQUIRED_ENTRIES = 0x400;
     const size_t reserve = required_entries > 0 ? required_entries : DEFAULT_REQUIRED_ENTRIES;
     if (reserve > maximum_frame_payload_size) {

@@ -2117,9 +2117,11 @@ private:
         // the 60 cap, 4K, RX 7900 XT (oot-bench mkw/, n=2 each): frames whose time differs from
         // the previous one's by over 2 ms 8.6 -> 5.5 %, p95 17.7 -> 17.5 ms, >25 ms unchanged.
         constexpr u64 MarioKartWorldProgramId = 0x0400C3F00006E000ULL;
+        constexpr u64 SplatoonRaidersProgramId = 0x0400380020056000ULL;
         int frames_ahead = frames_ahead_setting;
         const u64 app_program_id = system.GetApplicationProcessProgramID();
-        if (frames_ahead == -1 && app_program_id == DonkeyKongBananzaProgramId) {
+        if (frames_ahead == -1 &&
+            (app_program_id == DonkeyKongBananzaProgramId || app_program_id == SplatoonRaidersProgramId)) {
             frames_ahead = 0;
         } else if (frames_ahead == -1 && (app_program_id == OcarinaOfTimeProgramId ||
                                           app_program_id == MarioKartWorldProgramId)) {

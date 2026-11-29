@@ -396,7 +396,11 @@ public:
     }
 
     /// Handle feedback loops during draws.
-    void CheckFeedbackLoop(std::span<const ImageViewInOut> views);
+    void CheckFeedbackLoop(std::span<const ImageViewInOut> views, u64 bound_view_serial);
+
+    [[nodiscard]] u64 ImageViewRemovalSerial() const noexcept {
+        return image_view_removal_serial;
+    }
 
     [[nodiscard]] bool SamplesRenderTarget(std::span<const ImageViewInOut> views);
 
@@ -824,6 +828,15 @@ private:
     /// Remove framebuffers using the given image views from the cache
     void RemoveFramebuffers(std::span<const ImageViewId> removed_views);
 
+    /// Makes the next UpdateRenderTargets look every render target up again.
+    void MarkRenderTargetsDirty();
+
+    /// Drops a view, its bindings, its descriptor references and its framebuffers.
+    void DropImageView(ImageViewId image_view_id);
+
+    /// Drops and binds again every render target whose host view creation failed.
+    void RetryFailedRenderTargets();
+
     /// Mark an image as modified from the GPU
     void MarkModification(ImageBase& image) noexcept;
 
@@ -927,9 +940,8 @@ private:
         binding_memo_epoch = ++binding_clock;
     }
     Churn churn;
-    u64 last_feedback_loop_serial = 0;
-    u64 last_feedback_texture_serial = 0;
-    bool last_feedback_loop_result = false;
+    u64 image_view_removal_serial = 0;
+    u64 feedback_render_targets_serial = 0;
     bool feedback_depth_dirty = true;
     FramebufferId last_framebuffer_id{};
     u64 last_framebuffer_serial = 0;

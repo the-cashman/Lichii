@@ -20,6 +20,8 @@ Tools for Eden and other subprojects. When adding new scripts please use `#!/bin
 - `llvmpipe-run.sh`: Sets environment variables needed to run any command (or Eden) with llvmpipe.
 - `optimize-assets.sh`: Optimizes PNG assets with OptiPng.
 - `update-cpm.sh`: Updates CPM.cmake to the latest version.
+- `moltenvk/build-dylib.sh`: Builds the MoltenVK dylib that `cpmfile.json` pins, with a chosen SPIRV-Cross revision (see `tools/moltenvk/README.md`)
+    * Requires: macOS with full Xcode, cmake, ninja, git
 - `update-icons.sh`: Rebuild all icons (macOS, Windows, bitmaps) based on the master SVG file (`dist/dev.eden_emu.eden.svg`)
     * Also optimizes the master SVG
     * Requires: `png2icns` (libicns), ImageMagick, [`svgo`](https://github.com/svg/svgo)

@@ -84,6 +84,55 @@ TEST_CASE("Ampere TLD.SCR.LZ takes its handle from a uniform register", "[video_
     REQUIRE(((tld >> 31) & 0xf) == 7);
 }
 
+TEST_CASE("Ampere TLD.SCR.LZ.MS takes the sample index from Rb and sets the multisample bit",
+          "[video_core][ampere]") {
+    // Shine Post: Be Your Idol! (#2647), pixel shader 0x1161204a00 at 0x120:
+    // TLD.SCR.LZ.MS R7, R2, R7, UR4, 2D, 0x1 (bit 78 set, bits 76-80 = 4).
+    const Instruction fetch{{0x02077f66, 0x30000407, 0x0c9e41ff, 0x101f4200}};
+    const auto lowered = LowerToMaxwell(std::array{fetch, EXIT});
+    INFO(lowered.error);
+    REQUIRE(static_cast<bool>(lowered));
+    std::array<u32, 256> regs{};
+    for (u32 i = 0; i < regs.size(); ++i) regs[i] = 0x1000 + i;
+    bool fetched = false;
+    for (const u64 word : lowered.instructions) {
+        if ((word >> 48) == 0x5c98) {
+            regs[word & 255] = regs[(word >> 20) & 255];
+        } else if ((word >> 56) == 0xdd) {
+            REQUIRE_FALSE(fetched);
+            fetched = true;
+            CHECK(((word >> 28) & 7) == 2); // 2D
+            CHECK(((word >> 31) & 15) == 1);
+            CHECK(((word >> 49) & 1) == 1); // NODEP, from bit 90
+            CHECK(((word >> 50) & 1) == 1); // multisample
+            CHECK(((word >> 55) & 1) == 0); // level zero
+            const u32 coord = (word >> 8) & 255, meta = (word >> 20) & 255;
+            CHECK(regs[coord] == 0x1000 + 2);
+            CHECK(regs[coord + 1] == 0x1000 + 3);
+            CHECK(regs[meta] == 0x1000 + 216 + 4); // UR4: the handle
+            CHECK(regs[meta + 1] == 0x1000 + 7);   // the sample index
+            regs[word & 255] = 0xfeed0000;
+        }
+    }
+    REQUIRE(fetched);
+    CHECK(regs[7] == 0xfeed0000);
+
+    Instruction plain = fetch;
+    plain.words[2] &= ~(1U << 14);
+    const auto plain_lowered = LowerToMaxwell(std::array{plain, EXIT});
+    REQUIRE(static_cast<bool>(plain_lowered));
+    const u64 plain_tld = FindMaxwell(plain_lowered, 0xdd, 56);
+    REQUIRE(plain_tld != 0);
+    CHECK(((plain_tld >> 50) & 1) == 0);
+
+    Instruction array = fetch;
+    array.words[1] |= 1U << 31; // dimension 5, 2D array: a multisample array fetch stays rejected
+    CHECK_FALSE(static_cast<bool>(LowerToMaxwell(std::array{array, EXIT})));
+    Instruction other_bits = fetch;
+    other_bits.words[2] |= 1U << 15; // bit 79 is not part of this form
+    CHECK_FALSE(static_cast<bool>(LowerToMaxwell(std::array{other_bits, EXIT})));
+}
+
 TEST_CASE("Ampere TLD.B.LL takes the handle, then the level, after the coordinates",
           "[video_core][ampere]") {
     // Cyberpunk 2077 (#1084): TLD.B.LL 2D, x, y in Ra, Ra+1 and the handle, level in Rb, Rb+1.
@@ -758,5 +807,78 @@ TEST_CASE("Ampere MOV with a one-lane quad mask writes only that lane", "[video_
         EXIT,
     }};
     REQUIRE(!static_cast<bool>(LowerToMaxwell(two_lanes)));
+}
+
+TEST_CASE("Ampere ATOMS.CAST.SPIN stores through Maxwell ATOMS.CAS and returns whether it stored",
+          "[video_core][ampere]") {
+    // Fire Emblem Fortune's Weave (#2636): ATOMS.CAST.SPIN R1, [RZ+0x4], R0, R1. The compare
+    // (R0) and new value (R1) go to R250/R251, the old word to R252, and R1 = (R252 == R250).
+    const std::array<Instruction, 2> code{{
+        {{0xff01738d, 0x00000400, 0x01800001, 0x000e6400}},
+        EXIT,
+    }};
+    const auto lowered = LowerToMaxwell(code);
+    INFO(lowered.error);
+    REQUIRE(static_cast<bool>(lowered));
+    const u64 cas = FindMaxwell(lowered, 0xee4, 52);
+    REQUIRE(cas != 0);
+    CHECK((cas & 0xff) == 252);
+    CHECK(((cas >> 8) & 0xff) == 255);
+    CHECK(((cas >> 20) & 0xff) == 250);
+    CHECK(((cas >> 30) & 0x3fffff) == 1);
+    CHECK(CountMaxwell(lowered, 0x5c98, 48) == 2);
+    const u64 compare_xor = FindMaxwell(lowered, 0x5c47, 48);
+    REQUIRE(compare_xor != 0);
+    CHECK(((compare_xor >> 41) & 3) == 2);
+    CHECK(((compare_xor >> 20) & 0xff) == 250);
+    const u64 clamp = FindMaxwell(lowered, 0x382, 52);
+    REQUIRE(clamp != 0);
+    CHECK(((clamp >> 20) & 0x7ffff) == 1);
+    CHECK(((clamp >> 48) & 1) == 0);
+    const u64 flag = FindMaxwell(lowered, 0x044, 52);
+    REQUIRE(flag != 0);
+    CHECK((flag & 0xff) == 1);
+    CHECK(((flag >> 8) & 0xff) == 252);
+}
+
+TEST_CASE("Ampere ATOMS.CAS returns the old word and scales its address", "[video_core][ampere]") {
+    // ATOMS.CAS R7, [R55], R54, R55: the old word goes straight to R7.
+    const std::array<Instruction, 2> plain{{
+        {{0x3707738d, 0x00000036, 0x00000037, 0}},
+        EXIT,
+    }};
+    const auto cas = LowerToMaxwell(plain);
+    INFO(cas.error);
+    REQUIRE(static_cast<bool>(cas));
+    const u64 word = FindMaxwell(cas, 0xee4, 52);
+    REQUIRE(word != 0);
+    CHECK((word & 0xff) == 7);
+    CHECK(((word >> 8) & 0xff) == 55);
+    CHECK(CountMaxwell(cas, 0x5c47, 48) == 0);
+
+    // ATOMS.CAST.SPIN R7, [R4.X4+0x3000], R6, R7: R252 = R4 << 2 is the address.
+    const std::array<Instruction, 2> scaled{{
+        {{0x0407738d, 0x00300006, 0x01804007, 0}},
+        EXIT,
+    }};
+    const auto spin = LowerToMaxwell(scaled);
+    INFO(spin.error);
+    REQUIRE(static_cast<bool>(spin));
+    const u64 shift = FindMaxwell(spin, 0x3848, 48);
+    REQUIRE(shift != 0);
+    CHECK((shift & 0xff) == 252);
+    CHECK(((shift >> 8) & 0xff) == 4);
+    CHECK(((shift >> 20) & 0x7ffff) == 2);
+    const u64 store = FindMaxwell(spin, 0xee4, 52);
+    REQUIRE(store != 0);
+    CHECK(((store >> 8) & 0xff) == 252);
+    CHECK(((store >> 30) & 0x3fffff) == 0xc00);
+
+    // ATOMS.CAST.SPIN.64 R6, [R13], R8, R10 stays rejected.
+    const std::array<Instruction, 2> wide{{
+        {{0x0d06738d, 0x00000008, 0x0180040a, 0}},
+        EXIT,
+    }};
+    CHECK(!static_cast<bool>(LowerToMaxwell(wide)));
 }
 } // namespace

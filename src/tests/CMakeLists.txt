@@ -12,12 +12,17 @@ add_executable(tests
     video_core/block_linear_swizzle.cpp
     video_core/download_landing_sources.cpp
     video_core/aftermath_dump.cpp
+    video_core/cdma_pusher_teardown.cpp
+    video_core/cdma_pusher_wait_stop.cpp
+    video_core/host1x_test_process.h
+    video_core/vic_geometry.cpp
     video_core/frame_dump_schedule.cpp
     video_core/frame_dump_decode.cpp
     video_core/frame_gen_generations.cpp
     video_core/frame_pacer.cpp
     video_core/nx2_pace.cpp
     video_core/nx2_stutter_trace.cpp
+    video_core/depth_image_reuse.cpp
     video_core/back_idle_trace.cpp
     video_core/list_macro_trace.cpp
     video_core/host_mip_limits.cpp
@@ -27,6 +32,7 @@ add_executable(tests
     video_core/semaphore_waiters.cpp
     video_core/hdr_output.cpp
     video_core/host_vsync.cpp
+    video_core/present_recovery.cpp
     core/mii_model.cpp
     core/address_space.cpp
     core/nx2_streamplay.cpp
@@ -44,6 +50,7 @@ add_executable(tests
     core/nx2_present_pacer.cpp
     core/nx2_present_queue.cpp
     core/nx2_syncpoint_allocator.cpp
+    core/nvdrv_syncpoint_complete.cpp
     core/nx2_fence_action.cpp
     core/nx2_frame_interval.cpp
     core/fps_target.cpp
@@ -86,8 +93,10 @@ add_executable(tests
     core/builtin_patches.cpp
     core/cheat_parser.cpp
     core/builtin_font_glyphs.cpp
+    core/system_test_context.cpp
     core/system_test_context.h
     video_core/ampere_branch_modifiers.cpp
+    video_core/ampere_capture_end.cpp
     video_core/ampere_fast_fusion_logged.cpp
     video_core/fast_fusion_surface_store.cpp
     video_core/fast_fusion_byte_store.cpp
@@ -97,6 +106,7 @@ add_executable(tests
     video_core/storage_write_extent.cpp
     video_core/storage_buffer_control_flow.cpp
     video_core/conditional_barrier.cpp
+    video_core/warp_shared_order.cpp
     video_core/far_plane_position.cpp
     video_core/storage_buffer_shared_tracking.cpp
     core/nup_validation.cpp
@@ -137,6 +147,7 @@ add_executable(tests
     video_core/framebuffer_limits.cpp
     video_core/descriptor_limits.cpp
     video_core/device_buffer_pool.cpp
+    video_core/texel_view_cache.cpp
     video_core/device_memory_asid.cpp
     video_core/unbacked_fallback.cpp
     video_core/eviction_age.cpp
@@ -155,6 +166,7 @@ add_executable(tests
     video_core/async_shader_emission.cpp
     video_core/oot_network.cpp
     video_core/page_filter.cpp
+    video_core/query_flush_race.cpp
     video_core/query_stream.cpp
     video_core/pipeline_optimization.cpp
     video_core/spirv_atomic_retry.cpp
@@ -175,6 +187,7 @@ add_executable(tests
     video_core/safe_command_reads.cpp
     video_core/pending_maps.cpp
     video_core/maxwell_fast_method.cpp
+    video_core/nx2_fast_draw_landing.cpp
     hid_core/emulated_controller_config.cpp
     hid_core/npad_assignment.cpp
     hid_core/sensor_info.cpp
@@ -284,6 +297,7 @@ add_executable(tests
     core/internal_network/network.cpp
     core/bsd_sockopt_ipc.cpp
     core/bsd_ipv6_ipc.cpp
+    core/bsd_airplane_loopback_ipc.cpp
     core/ipv6_sockets.cpp
     core/numeric_name_info.cpp
     core/numeric_name_info_ipc.cpp
@@ -399,8 +413,10 @@ if ((HAS_NCE AND LINUX) OR HAS_HYPERVISOR)
         add_test(NAME arm_cpu_guest_hvf_execute_fault COMMAND arm_cpu_guest_tests hvf --execute-fault)
         add_test(NAME arm_cpu_guest_hvf_revoke_fault COMMAND arm_cpu_guest_tests hvf --revoke-fault)
         add_test(NAME arm_cpu_guest_hvf_relaunch COMMAND arm_cpu_guest_tests hvf --relaunch)
+        add_test(NAME arm_cpu_guest_hvf_ignored_fault
+            COMMAND arm_cpu_guest_tests hvf --ignored-fault)
         set_tests_properties(arm_cpu_guest_hvf_execute_fault arm_cpu_guest_hvf_revoke_fault
-            arm_cpu_guest_hvf_relaunch
+            arm_cpu_guest_hvf_relaunch arm_cpu_guest_hvf_ignored_fault
             PROPERTIES LABELS arm_cpu_guest RESOURCE_LOCK arm_cpu_guest TIMEOUT 35)
     else()
         set(native_backend nce)

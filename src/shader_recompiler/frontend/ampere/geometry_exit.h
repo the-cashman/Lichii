@@ -98,7 +98,10 @@ GeometryExitEnvelope AnalyzeGeometryExit(const Code& code) {
         const bool noinc_call = opcode == 0x944 && (words[2] & 0x400000) != 0;
         if (opcode != 0x945 && opcode != 0x947 && !noinc_call)
             return fail(index, "native control flow in exit envelope body");
-        const u64 raw = words[1] | (u64{words[2] & 0x3ffff} << 32);
+        if (opcode == 0x947 && bits(index, 32, 2) == 2)
+            continue;
+        const u64 raw = (words[1] & (opcode == 0x947 ? ~3U : ~0U)) |
+                        (u64{words[2] & 0x3ffff} << 32);
         const s64 relative = opcode == 0x945 ? s64{static_cast<s32>(words[1])}
                                              : static_cast<s64>(raw << 14) >> 14;
         const s64 destination = static_cast<s64>(index) * 16 + 16 + relative;
@@ -136,6 +139,16 @@ GeometryExitEnvelope AnalyzeGeometryExit(const Code& code) {
             if (opcode == 0x923) read_register(bits(index, 24, 8));
             write_register(bits(index, 16, 8));
         } else if (opcode == 0x805 || opcode == 0xab9 || opcode == 0x945) {
+        } else if ((family == 0x020 || family == 0x021 || family == 0x023) && form != 0) {
+            // FMUL, FADD, FFMA.
+            read_sources(family == 0x023);
+            write_register(bits(index, 16, 8));
+        } else if (family == 0x00b && form != 0) {
+            // FSETP, as ISETP below.
+            read_sources(false);
+            read_predicate(bits(index, 87, 3));
+            write_predicate(bits(index, 81, 3));
+            write_predicate(bits(index, 84, 3));
         } else if (opcode == 0x381 || opcode == 0x981) {
             const u32 address = bits(index, 24, 8), size = bits(index, 73, 3);
             if (opcode == 0x381) read_predicate(7 - bits(index, 64, 3));

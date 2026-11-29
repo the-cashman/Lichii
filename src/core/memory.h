@@ -515,8 +515,13 @@ public:
 
     bool InvalidateNCE(Common::ProcessAddress vaddr, size_t size);
 #ifdef HAS_NATIVE_PAGE_PROTECTION
+    /// Returns the retry key when the access was made possible, and nothing when it was refused.
+    /// guest_unmapped tells a page the guest never mapped from one it mapped without this
+    /// access, which is what lets the caller apply the memory-abort fallback to the first but
+    /// not the second.
     std::optional<u64> RecoverNceAccess(u64 fault_address, bool write,
-                                        std::optional<u64> prior_trap);
+                                        std::optional<u64> prior_trap,
+                                        bool* guest_unmapped = nullptr);
 #endif
 
     bool InvalidateSeparateHeap(void* fault_address);

@@ -11,6 +11,7 @@
 #include <span>
 #include <variant>
 #include <vector>
+#include "video_core/buffer_cache/texel_view_cache.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 
 namespace Vulkan {
@@ -120,6 +121,21 @@ public:
         *(payload_cursor++) = texel_buffer;
     }
 
+    /// Adds a texel buffer view with its stamp, so the draw refreshes it where its binding is
+    /// recorded: a tick can complete between the bind and the record, and the stamp taken at the
+    /// bind would then read as finished while the draw still reads the view. The stamp is held, so
+    /// a sweep that drops its cache entry in between leaves nothing dangling.
+    void AddTexelBuffer(VkBufferView texel_buffer,
+                        std::shared_ptr<VideoCommon::TexelViewStamp> stamp) {
+        *(payload_cursor++) = texel_buffer;
+        texel_stamps.Add(std::move(stamp));
+    }
+
+    /// Stamps the texel buffer views this draw binds with the tick it records in, and forgets them.
+    void RestampTexelViews(u64 stamp) {
+        texel_stamps.Restamp(stamp);
+    }
+
     /// Adds entries recorded from an earlier payload (a pipeline's cached image bindings).
     void AddEntries(const DescriptorUpdateEntry* entries, size_t count) {
         payload_cursor = std::copy_n(entries, count, payload_cursor);
@@ -159,6 +175,7 @@ private:
     DescriptorUpdateEntry* payload_cursor = nullptr;
     DescriptorUpdateEntry* payload_start = nullptr;
     DescriptorUpdateEntry* upload_start = nullptr;
+    VideoCommon::TexelViewStamps texel_stamps;
     std::unique_ptr<DescriptorUpdateEntry[]> payload;
     bool growth_disabled{};
     bool fallback_reported{};

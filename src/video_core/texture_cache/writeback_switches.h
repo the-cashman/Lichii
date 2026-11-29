@@ -17,20 +17,20 @@ inline constexpr u64 KirbyForgottenLandNs2eProgramId = 0x04004D300C5AE001ULL;
 
 /// Titles whose collector and join write-backs and stale-page uploads are on: they sample
 /// GPU-written images the collector would drop, which otherwise show recycled host memory
-/// (The Duskbloods' rainbow-noise characters, Kirby's garbled loading text, #2422; Fire Emblem's
-/// sky and bloom noise after menus, #1951/#2206).
-inline constexpr std::array WritebackTitles{
-    DuskbloodsNetworkTestProgramId,
-    FireEmblemFortunesWeaveProgramId,
-    KirbyForgottenLandNs2eProgramId,
-};
-
-[[nodiscard]] constexpr bool WritebackDefault(u64 program_id) {
-    return std::ranges::find(WritebackTitles, program_id) != WritebackTitles.end();
+/// (The Duskbloods' rainbow-noise characters, Kirby's garbled loading text, #2422, Fortune's
+/// Weave's striped sky and white bloom after menus, #1951). OpenGL gets no write-backs (its
+/// staging maps cannot wait for the GPU); Fortune's Weave is off there entirely, stale-page
+/// uploads included.
+[[nodiscard]] constexpr bool WritebackDefault(u64 program_id, Settings::RendererBackend backend) {
+    return program_id == DuskbloodsNetworkTestProgramId ||
+           program_id == KirbyForgottenLandNs2eProgramId ||
+           (program_id == FireEmblemFortunesWeaveProgramId &&
+            backend == Settings::RendererBackend::Vulkan);
 }
 
 [[nodiscard]] inline bool WritebackDefault() {
-    return WritebackDefault(Settings::GetCurrentProgramID());
+    return WritebackDefault(Settings::GetCurrentProgramID(),
+                            Settings::values.renderer_backend.GetValue());
 }
 
 [[nodiscard]] inline bool AnyWritebackOn() {
