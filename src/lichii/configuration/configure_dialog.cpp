@@ -1417,8 +1417,8 @@ void ConfigureDialog::BuildSettings() {
          QStringLiteral("mkw_60fps"), QStringLiteral("mkw_60fps_fallback"),
          QStringLiteral("mkw_dynamic_fps"), QStringLiteral("hyrule_dynamic_fps"),
          QStringLiteral("hyrule_30fps"), QStringLiteral("fe_60fps"),
-         QStringLiteral("fe_60fps_fallback"), QStringLiteral("frame_gen_dump_flow"),
-         QStringLiteral("use_asynchronous_gpu_emulation"), QStringLiteral("bg_button")});
+         QStringLiteral("frame_gen_dump_flow"), QStringLiteral("use_asynchronous_gpu_emulation"),
+         QStringLiteral("bg_button")});
 
     settings_page->SetAdvancedSections(
         audio,
