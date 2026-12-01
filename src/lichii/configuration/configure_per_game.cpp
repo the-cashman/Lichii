@@ -1092,14 +1092,19 @@ void ConfigurePerGame::BuildSettings() {
              1,
              {QStringLiteral("hyrule_dynamic_fps")},
              tr("Title-specific settings")},
+            {tr("Fire Emblem: Fortune's Weave"),
+             tr("Advanced native modes"),
+             1,
+             {QStringLiteral("fe_60fps_fallback")},
+             tr("Title-specific settings")},
             {tr("The Legend of Zelda: Ocarina of Time"),
              {},
              1,
              {QStringLiteral("ocarina_fsr"), QStringLiteral("oot_anti_aliasing")},
              tr("Title-specific settings")},
         },
-        {QStringLiteral("mkw_30fps"), QStringLiteral("mkw_60fps"),
-         QStringLiteral("hyrule_30fps")});
+        {QStringLiteral("mkw_30fps"), QStringLiteral("mkw_60fps"), QStringLiteral("hyrule_30fps"),
+         QStringLiteral("fe_60fps")});
     if (resolution_locked) {
         settings_page->SetAdvancedBuilder(
             graphics, [this, graphics, resolution_lock_reason, resolution_lock_badge] {
@@ -1204,6 +1209,9 @@ void ConfigurePerGame::BuildNativeModes(int category) {
     } else if (title_id == 0x04003F40232DE000ULL) {
         game = tr("Hyrule Warriors: Age of Imprisonment");
         modes = {{&Settings::values.hyrule_30fps, tr("30 FPS mode")}};
+    } else if (title_id == 0x04007EF01F8AE000ULL) {
+        game = tr("Fire Emblem: Fortune's Weave");
+        modes = {{&Settings::values.fe_60fps, tr("60 FPS mode")}};
     } else {
         return;
     }
