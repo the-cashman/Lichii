@@ -59,9 +59,7 @@ target frame rate, as nxnative's host does. No game code is patched.
 
 2. **Present path** (`UpdateFortuneWeaveFrameTarget` in `nx2_gsv.h`): after each present, reads
    the object pointer and the current target, remembers the value the game wrote when it changes
-   mode, and writes the emulator's target when it differs:
-   - 60 with the fallback off;
-   - 60, or 30 when frames stop fitting, with the fallback on.
+   mode, and writes the emulator's target when it differs: 60, or 30 while frames stop fitting.
 
    The 30/60 choice comes from the existing `Nx2FrameInterval::Controller`, which measures the
    time between presents and already drives Hyrule Warriors' dynamic FPS. Fortune's Weave
@@ -77,11 +75,9 @@ target frame rate, as nxnative's host does. No game code is patched.
    band, and drop again. Hyrule Warriors keeps 1.2 because its action gameplay values the extra
    20 FPS over the 10–17% slowdown.
 
-3. **Settings** (Game Settings > Graphics):
-   - the native game modes card has `Fire Emblem: Fortune's Weave: 60 FPS mode` (`fe_60fps`, off
-     by default);
-   - Advanced has `...: drop to 30 FPS when slow` (`fe_60fps_fallback`, on by default, only with
-     the 60 FPS mode).
+3. **Settings** (Game Settings > Graphics): the native game modes card has
+   `Fire Emblem: Fortune's Weave: 60 FPS mode` (`fe_60fps`, off by default). The 30 FPS fallback
+   is always on while the mode is on; there is no separate setting for it.
 
 ## Limits
 
@@ -89,10 +85,8 @@ target frame rate, as nxnative's host does. No game code is patched.
   (nxnative reports 55 of 59 with its narrower window), which is enough. A build that changes
   the pattern and is not `DB93B0125F485060` logs `target frame rate not found` and leaves the
   game at its own rate.
-- The game steps by its target whatever the real frame time, so with the fallback off a PC that
-  can't hold 60 runs in slow motion. The fallback is the safe default. It measures about a
-  second of presents before it drops, so a scene that becomes heavy at once can play briefly in
-  slow motion.
+- The fallback measures about a second of presents before it drops, so a scene that becomes
+  heavy at once can play briefly in slow motion.
 - 120 FPS is not implemented. The game would also need its display rate and present interval
   changed; nxnative does this through its general frame-step controller, not this field alone.
 - Movies are not capped separately. nxnative's tests with this field at 60 played the AV1
