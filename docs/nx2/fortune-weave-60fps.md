@@ -77,10 +77,11 @@ target frame rate, as nxnative's host does. No game code is patched.
    band, and drop again. Hyrule Warriors keeps 1.2 because its action gameplay values the extra
    20 FPS over the 10–17% slowdown.
 
-3. **Settings** (Graphics > Advanced):
-   - `Fire Emblem: Fortune's Weave: 60 FPS mode` (`fe_60fps`, off by default);
-   - `...: drop to 30 FPS when slow` (`fe_60fps_fallback`, on by default, only with the 60 FPS
-     mode).
+3. **Settings** (Game Settings > Graphics):
+   - the native game modes card has `Fire Emblem: Fortune's Weave: 60 FPS mode` (`fe_60fps`, off
+     by default);
+   - Advanced has `...: drop to 30 FPS when slow` (`fe_60fps_fallback`, on by default, only with
+     the 60 FPS mode).
 
 ## Limits
 
