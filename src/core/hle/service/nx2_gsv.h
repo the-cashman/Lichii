@@ -2454,10 +2454,10 @@ private:
 
     // Fire Emblem: Fortune's Weave's target frame rate (loader/nso.cpp). The game steps its logic
     // by 60 / target and presents at display / target, so 60 makes gameplay run at 60 fps with its
-    // normal speed. The game sets 60 for the title and menus and 30 where gameplay starts. With
-    // the fallback, 30 is written while 60 can't be held: frames take twice as long, but the game
-    // still runs at normal speed. The game writes the field itself when it changes modes, so the
-    // value it wrote is kept and put back when the mode is turned off.
+    // normal speed. The game sets 60 for the title and menus and 30 where gameplay starts. While
+    // 60 can't be held, 30 is written: frames take twice as long, but the game still runs at
+    // normal speed. The game writes the field itself when it changes modes, so the value it wrote
+    // is kept and put back when the mode is turned off.
     struct FortuneWeaveTarget {
         // Fortune's Weave's logic runs at the step the target gives it, so a frame rate that is
         // 10-17% short is a 10-17% slowdown. This turn-based game prefers normal speed, so the
@@ -2527,23 +2527,20 @@ private:
             LOG_INFO(Service, "nx2:vi2 Fire Emblem: Fortune's Weave 60 FPS mode on");
         }
 
-        u32 target = 60;
-        if (Settings::values.fe_60fps_fallback.GetValue()) {
-            const u32 speed =
-                Settings::values.use_speed_limit.GetValue() ? Settings::SpeedLimit() : 100;
-            const Nx2FrameInterval::Controller::Duration nominal{
-                1000.0 / 60.0 * 100.0 / (speed == 0 ? 100 : speed)};
-            const u32 previous = m_fe_target.controller.Interval();
-            const u32 interval = m_fe_target.controller.Update(now, nominal);
-            if (interval != previous) {
-                LOG_DEBUG(Service,
-                          "nx2:vi2 present #{}: Fire Emblem: Fortune's Weave target {} -> {} fps",
-                          m_presents, previous == 1 ? 60 : 30, interval == 1 ? 60 : 30);
-                m_fe_target.probes += previous == 2 ? 1 : 0;
-            }
-            // The controller's interval is vblanks a frame: 1 is 60 FPS, 2 is 30 FPS.
-            target = interval == 1 ? 60 : 30;
+        const u32 speed =
+            Settings::values.use_speed_limit.GetValue() ? Settings::SpeedLimit() : 100;
+        const Nx2FrameInterval::Controller::Duration nominal{1000.0 / 60.0 * 100.0 /
+                                                             (speed == 0 ? 100 : speed)};
+        const u32 previous = m_fe_target.controller.Interval();
+        const u32 interval = m_fe_target.controller.Update(now, nominal);
+        if (interval != previous) {
+            LOG_DEBUG(Service,
+                      "nx2:vi2 present #{}: Fire Emblem: Fortune's Weave target {} -> {} fps",
+                      m_presents, previous == 1 ? 60 : 30, interval == 1 ? 60 : 30);
+            m_fe_target.probes += previous == 2 ? 1 : 0;
         }
+        // The controller's interval is vblanks a frame: 1 is 60 FPS, 2 is 30 FPS.
+        const u32 target = interval == 1 ? 60 : 30;
         m_fe_target.at_thirty += target == 30 ? 1 : 0;
         if (++m_fe_target.presents == 600) {
             LOG_INFO(Service,
