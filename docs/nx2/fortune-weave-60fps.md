@@ -163,7 +163,37 @@ Read from the code of build `DB93B0125F485060`:
 ### Measured
 
 RX 7900 XT (RADV), Ryzen 7 5700X3D, Linux; headless gamescope at 120 Hz; a scripted battle (four
-enemy phases with fights); n = 1 run per row unless noted. Internal resolution -> output, FSR 4.
+enemy phases with fights); n = 1 run per row unless noted.
+
+**This branch** (docked 1x, `nx2_frame_rate_limit` 60, which the mode raised to 120 Hz; frame
+rate from the emulator's 600-present log lines over the 260 s battle):
+
+| Mode | FPS | 600-present windows (min-max FPS) | GPU busy |
+|---|---|---|---|
+| dynamic (`fe_dynamic_fps`) | 80.6 | 34 (72.5-108.4) | 69 % |
+| fixed 120 with the usual half-rate fallback | 60.8 (sat at the 60 fallback) | 25 | 64 % |
+| fixed 120, fallback 119 (`EDEN_NX2_FE_TARGET=120:119`, about what the build does unheld) | 82.3 | 36 | |
+
+The dynamic mode reached 98 % of the build's unheld rate; how high it goes depends on how fast
+the emulator runs the game.
+
+**After the rebase onto `nx2` and the review fixes** (same setup; FPS from the 600-present log
+lines from the start of the battle to the end of the run; game speed from guest call-stack timing
+against two 60 FPS mode runs at 60 Hz, as under **Game speed** below, with a local sampler build
+of the same code; the two reference runs differ by 0.3 % pooled, up to 4 % in a single phase):
+
+| Mode | Vsync | FPS | Game speed vs the 60 FPS mode |
+|---|---|---|---|
+| dynamic | 120 Hz (raised from 60) | 81.6 (the previous version, counted the same way: 80.5) | not measured cleanly: at this frame rate the scripted battle diverged from the references in two of four phases; the two that matched gave slopes of 0.995 and 1.038 |
+| 60 FPS mode, `nx2_frame_rate_limit` 120 | 120 Hz | 59.5 (each present held to 1/60) | slope 1.010 / 1.008, median ratio 1.002 / 0.998 |
+| dynamic capped at 60 by the FPS limit (the 30 to 60 range a build without the result list patch gets) | 60 Hz | 59.5 | slope 1.027 / 1.024, median ratio 1.017 / 1.009 (1-2.7 % behind) |
+
+The logs show `result list step kept fractional`, the vsync rates above, `dynamic FPS mode on
+(30 to 120 fps)` (or `(30 to 60 fps)` with `120 fps asked for, at most 60: the FPS limit`) and
+`60 FPS mode on`.
+
+**A development tree with other, unrelated performance changes** (FSR 4 upscaling, internal
+resolution -> output; frame times from a per-present log):
 
 | Mode | Resolution | FPS | p95 / p99 frame (ms) | GPU busy |
 |---|---|---|---|---|
@@ -174,8 +204,8 @@ enemy phases with fights); n = 1 run per row unless noted. Internal resolution -
 | fixed 100 | docked 1x | 98.4 | 12.2 / 16.6 | 72 % |
 | fixed 120 | handheld 1x, 2 runs | 113.8 / 114.0 | 11.2 / 15.2 | 69 % |
 
-At 1x the limit is the CPU side (the GPU command recording thread and the game's main core), not
-the GPU. The dynamic mode's frame-to-frame changes were smaller than a fixed 100's (frames
+On that tree, at 1x, the limit is the CPU side (the GPU command recording thread and the game's
+main core), not the GPU. The dynamic mode's frame-to-frame changes were smaller than a fixed 100's (frames
 differing from the previous one by more than 4 ms: 3.7 % vs 6.6 % docked) at about 7 % more FPS.
 With `EDEN_NX2_FE_SWING=3000:70` the rate alternated between about 66 and 105 FPS every 3 s and
 the carried error stayed within +-0.6 ms.
