@@ -241,6 +241,22 @@ The logs show `result list step kept fractional`, the vsync rates above, `dynami
 (30 to 120 fps)` (or `(30 to 60 fps)` with `120 fps asked for, at most 60: the FPS limit`) and
 `60 FPS mode on`.
 
+**Second review round**, the dynamic mode's game speed again (same setup and sampler build; n = 1
+per row): in each run 3 of the 4 enemy phases matched the reference runs (950-1100 event pairs),
+and the fourth diverged.
+
+| Mode | FPS | Game speed vs the 60 FPS mode (matched phases) |
+|---|---|---|
+| dynamic, docked 1x | 78.2 | slope 0.989 / 0.990: events about 1 % sooner |
+| dynamic, handheld 1x | 79.3 | slope 0.988 / 0.990 |
+| fixed 80 (`EDEN_NX2_FE_TARGET=80:79`), a control at the same rate | 75.8 | only phase 1 matched (slope 0.983 / 0.977) |
+
+Two dynamic runs at this rate also matched each other (slope 1.000). Events about 1 % sooner fits
+the `app::time::Manager` effect above (an inference: this timing can't tell the two clocks apart).
+At about 80 FPS every event of a phase also comes about 1.3 s sooner after the End Phase input in
+all these runs, the fixed 80 one included; that offset is constant through the phase, so it is the
+input's timing, not the game's speed.
+
 **A development tree with other, unrelated performance changes** (FSR 4 upscaling, internal
 resolution -> output; frame times from a per-present log):
 
