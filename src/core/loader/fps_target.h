@@ -4,6 +4,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <optional>
@@ -24,6 +25,71 @@ struct Target {
     u32 readers{};
     u32 stores_of_thirty{};
 };
+
+/// Fortune's Weave's frame rate above the 60 FPS mode's 60: the top rate the target goes up to
+/// and the rate the fallback drops to (top 0: not above 60, the 60 FPS mode or off). Dynamic: the
+/// target follows the measured frame rate between fallback (min) and top (max), so the game's
+/// step (60 / target) tracks real time while the rate floats (core/hle/service/nx2_fe_dynamic.h).
+/// Needs a guest vsync of at least the top rate.
+struct Forced {
+    u32 top{};
+    u32 fallback{};
+    bool dynamic{};
+};
+
+/// The fe_dynamic_fps setting's range.
+inline constexpr Forced DynamicDefault{120, 30, true};
+
+/// EDEN_NX2_FE_TARGET, for testing: <fps>[:<fallback fps>] (e.g. 100, or 120:90; fallback
+/// default half; top 0 when out of 30..240), or dynamic[:<min>:<max>] (default 30:120).
+inline Forced ParseForced(const char* text) {
+    if (text == nullptr) {
+        return {};
+    }
+    if (std::strncmp(text, "dynamic", 7) == 0) {
+        unsigned long low = DynamicDefault.fallback;
+        unsigned long high = DynamicDefault.top;
+        const char* rest = text + 7;
+        if (*rest == ':') {
+            char* end = nullptr;
+            low = std::strtoul(rest + 1, &end, 10);
+            if (end != nullptr && *end == ':') {
+                high = std::strtoul(end + 1, nullptr, 10);
+            }
+        }
+        if (low < 20 || high > 240 || low >= high) {
+            return DynamicDefault;
+        }
+        return {static_cast<u32>(high), static_cast<u32>(low), true};
+    }
+    char* end = nullptr;
+    const unsigned long top = std::strtoul(text, &end, 10);
+    if (top < 30 || top > 240) {
+        return {};
+    }
+    unsigned long fallback = top / 2;
+    if (end != nullptr && *end == ':') {
+        const unsigned long value = std::strtoul(end + 1, nullptr, 10);
+        if (value >= 20 && value < top) {
+            fallback = value;
+        }
+    }
+    return {static_cast<u32>(top), static_cast<u32>(fallback)};
+}
+
+/// The mode in effect: EDEN_NX2_FE_TARGET when set, else the fe_dynamic_fps setting's 30..120,
+/// else none (top 0).
+inline Forced SelectMode(const Forced& env, bool dynamic_setting) {
+    if (env.top != 0) {
+        return env;
+    }
+    return dynamic_setting ? DynamicDefault : Forced{};
+}
+
+inline Forced Mode(bool dynamic_setting) {
+    static const Forced env = ParseForced(std::getenv("EDEN_NX2_FE_TARGET"));
+    return SelectMode(env, dynamic_setting);
+}
 
 namespace detail {
 

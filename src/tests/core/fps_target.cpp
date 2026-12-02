@@ -223,3 +223,52 @@ TEST_CASE("FPS target ignores a GOT slot that points outside the module", "[core
     image.Store(30);
     CHECK_FALSE(image.Find());
 }
+
+TEST_CASE("EDEN_NX2_FE_TARGET parses a top rate and an optional fallback rate", "[core][fps_target]") {
+    using Loader::FpsTarget::ParseForced;
+    CHECK(ParseForced(nullptr).top == 0);
+    CHECK(ParseForced("").top == 0);
+    CHECK(ParseForced("29").top == 0);
+    CHECK(ParseForced("241").top == 0);
+    const auto plain = ParseForced("120");
+    CHECK(plain.top == 120);
+    CHECK(plain.fallback == 60);
+    const auto pair = ParseForced("120:90");
+    CHECK(pair.top == 120);
+    CHECK(pair.fallback == 90);
+    // A fallback at or above the top rate, or below 20, keeps the half rate.
+    CHECK(ParseForced("100:100").fallback == 50);
+    CHECK(ParseForced("100:10").fallback == 50);
+    CHECK(ParseForced("90:x").fallback == 45);
+    CHECK_FALSE(ParseForced("120:90").dynamic);
+}
+
+TEST_CASE("EDEN_NX2_FE_TARGET=dynamic parses its range", "[core][fps_target]") {
+    using Loader::FpsTarget::ParseForced;
+    const auto plain = ParseForced("dynamic");
+    CHECK(plain.dynamic);
+    CHECK(plain.top == 120);
+    CHECK(plain.fallback == 30);
+    const auto range = ParseForced("dynamic:40:144");
+    CHECK(range.dynamic);
+    CHECK(range.top == 144);
+    CHECK(range.fallback == 40);
+    // A range that makes no sense keeps 30..120.
+    const auto bad = ParseForced("dynamic:120:60");
+    CHECK(bad.top == 120);
+    CHECK(bad.fallback == 30);
+}
+
+TEST_CASE("Fortune's Weave mode: the env var overrides the dynamic setting", "[core][fps_target]") {
+    using Loader::FpsTarget::ParseForced;
+    using Loader::FpsTarget::SelectMode;
+    CHECK(SelectMode({}, false).top == 0);
+    const auto setting = SelectMode({}, true);
+    CHECK(setting.dynamic);
+    CHECK(setting.top == 120);
+    CHECK(setting.fallback == 30);
+    const auto fixed = SelectMode(ParseForced("100"), true);
+    CHECK_FALSE(fixed.dynamic);
+    CHECK(fixed.top == 100);
+    CHECK(SelectMode(ParseForced("dynamic:40:90"), false).top == 90);
+}

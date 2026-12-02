@@ -20,8 +20,9 @@ inline u32 Nx2ConfiguredFpsLimit() {
 }
 
 /// Rate of the nx2:vi2 vsync event the game starts frames on: Settings frame_rate_limit, or
-/// EDEN_NX2_VSYNC_HZ=<rate> for experiments.
-inline u32 Nx2VsyncRateHz(bool online_locked) {
+/// EDEN_NX2_VSYNC_HZ=<rate> for experiments. A mode that needs a faster event raises the setting to
+/// at_least; the online speed lock and EDEN_NX2_VSYNC_HZ stay as they are.
+inline u32 Nx2VsyncRateHz(bool online_locked, u32 at_least = 0) {
     if (online_locked) {
         return Settings::OnlineFrameRate;
     }
@@ -29,8 +30,9 @@ inline u32 Nx2VsyncRateHz(bool online_locked) {
         const char* text = std::getenv("EDEN_NX2_VSYNC_HZ");
         return text ? (std::max)(std::strtoll(text, nullptr, 10), 1LL) : 0LL;
     }();
-    return forced != 0 ? static_cast<u32>(forced)
-                       : (std::max<u32>)(Settings::values.frame_rate_limit.GetValue(), 1);
+    return forced != 0
+               ? static_cast<u32>(forced)
+               : (std::max)({u32{Settings::values.frame_rate_limit.GetValue()}, u32{1}, at_least});
 }
 
 /// TotK's Switch 2 Edition asks for swap interval 2 once a frame, its present included, takes
