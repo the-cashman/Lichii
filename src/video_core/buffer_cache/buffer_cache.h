@@ -21,6 +21,7 @@
 #include <fmt/ranges.h>
 
 #include "common/range_sets.inc"
+#include "common/nx2_ab.h"
 #include "common/nx2_frame_log.h"
 #include "video_core/buffer_cache/buffer_cache_base.h"
 #include "video_core/buffer_cache/multi_range_refresh.h"
@@ -371,6 +372,22 @@ bool BufferCache<P>::OnCPUWrite(DAddr device_addr, u64 size) {
     }
     WriteMemory(device_addr, size);
     return false;
+}
+
+/// EDEN_NX2_READBACK_UNREAD=<n> (bazzite, fe-stalls): GPU writes in a row without a guest read
+/// after which a read-back page stops getting early downloads (MaxUnreadWrites, default 4).
+/// Fortune's Weave writes ~30 pages of one buffer 3-6 times at the start of each frame and reads
+/// one or two of them ~10 ms later, a different one each frame: every page passes 4 unread writes,
+/// so none gets early downloads and each such read records its own download behind all the GPU
+/// work recorded since (~4 ms wait, ~3 ms per frame). "ab:<arm>:<n>" sets it in that EDEN_NX2_AB
+/// arm only (in-session A/B).
+inline u16 Nx2ReadBackUnreadWrites(u16 fallback) {
+    static const Common::Nx2Ab::Switch sw = Common::Nx2Ab::Parse(std::getenv("EDEN_NX2_READBACK_UNREAD"));
+    static const u16 value = [] {
+        const unsigned long n = sw.value.empty() ? 0 : std::strtoul(sw.value.c_str(), nullptr, 10);
+        return static_cast<u16>((std::min)(n, 0xfffful));
+    }();
+    return value != 0 && sw.Active() ? value : fallback;
 }
 
 /// EDEN_NX2_READ_WIDEN=<KiB>: DownloadMemoryForRead's reach on each side of a read (0: off,
@@ -1157,7 +1174,7 @@ void BufferCache<P>::NoteReadBackWrite(DAddr device_addr, u64 size) {
                                                 &ReadBackPage::page);
              it != read_back_pages.end() && it->page < end; ++it) {
             it->written = true;
-            if (it->unread_writes < MaxUnreadWrites) {
+            if (it->unread_writes < Nx2ReadBackUnreadWrites(MaxUnreadWrites)) {
                 ++it->unread_writes;
             } else {
                 // The guest no longer reads it after its writes.
