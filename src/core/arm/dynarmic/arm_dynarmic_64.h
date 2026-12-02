@@ -124,6 +124,9 @@ private:
     friend class DynarmicCallbacks64;
 
     void MakeJit(Common::PageTable* page_table, std::size_t address_space_bits);
+    /// m_jit->Run(), taking EDEN_NX2_GUEST_SAMPLE's samples on the way.
+    Dynarmic::HaltReason RunJit(Kernel::KThread* thread);
+    bool m_guest_sampled{};
     std::optional<DynarmicCallbacks64> m_cb{};
     std::size_t m_core_index{};
     std::shared_ptr<Dynarmic::A64::SharedCodeCache> m_shared_code_cache;
