@@ -49,6 +49,7 @@ struct Config {
     s64 decay_ns{50'000};
     s64 max_hold_ns{8'000'000};
     s64 margin_ns{0};
+    s64 ab_ms{0};
 };
 
 namespace Detail {
@@ -85,6 +86,13 @@ inline Config Parse() {
     config.decay_ns = static_cast<s64>(EnvDouble("EDEN_NX2_PACE_DECAY_US", 50.0) * 1000.0);
     config.max_hold_ns = static_cast<s64>(EnvDouble("EDEN_NX2_PACE_MAXHOLD_MS", 8.0) * 1e6);
     config.margin_ns = static_cast<s64>(EnvDouble("EDEN_NX2_PACE_MARGIN_MS", 0.0) * 1e6);
+    config.ab_ms = static_cast<s64>(EnvDouble("EDEN_NX2_PACE_HOLD_AB_MS", 0.0));
+    if (config.ab_ms > 0) {
+        LOG_INFO(Render_Vulkan,
+                 "EDEN_NX2_PACE_HOLD_AB_MS={}: presenter hold in odd periods of the steady clock "
+                 "only (EDEN_NX2_PRESENT_LOG times are that clock)",
+                 config.ab_ms);
+    }
     LOG_INFO(Render_Vulkan,
              "EDEN_NX2_PACE: {} {:.1f} Hz (range {:.0f}-{:.0f}), guest cap {}, presenter hold {}, "
              "decay {} us/frame, max hold {:.1f} ms, margin {:.1f} ms",
@@ -119,6 +127,18 @@ inline s64 GuestIntervalNs() {
 /// Whether the presenter holds presents to its grid (needs the present thread).
 inline bool HoldsPresents() {
     return Get().enabled && Get().hold;
+}
+
+/// EDEN_NX2_PACE_HOLD_AB_MS=<ms> (in-session A/B of the presenter hold): whether a frame ready at
+/// `now` is held, i.e. it falls in an odd period of the steady clock. Always true without it.
+inline bool HoldInPeriod(Clock::time_point now) {
+    const s64 ab_ms = Get().ab_ms;
+    if (ab_ms <= 0) {
+        return true;
+    }
+    const s64 ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
+    return (ms / ab_ms) % 2 == 1;
 }
 
 /**
@@ -245,6 +265,11 @@ public:
         hold = std::min(hold, max_hold_ns);
         last = ready + std::chrono::nanoseconds{hold};
         return {*last, false};
+    }
+
+    /// Forgets the grid (the next frame starts a new one).
+    void Reset() {
+        last.reset();
     }
 
 private:
