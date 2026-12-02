@@ -88,7 +88,7 @@ struct State {
                            "front_queue_empty_ns,back_idle_ns,submits,drain_ringfull_ns,drain_acquire_ns,"
                            "drain_other_ns,back_cpu_ns,back_delay_ns,front_cpu_ns,front_delay_ns,"
                            "worker_cpu_ns,worker_delay_ns,gpu_tick\n"
-                           "# E,kind,ns,arg (1 submit, 2 front state, 3 back idle, 4 reached)\n"
+                           "# E,kind,ns,arg (1 submit, 2 front state, 3 back idle, 4 reached, 6 cpu read)\n"
                            "# T,frame,ns,cntpct,thread_id,priority,core,cpu_ticks,presenter\n");
         std::fflush(file);
         LOG_INFO(HW_GPU, "EDEN_NX2_FRAME_LOG: writing {}", path);

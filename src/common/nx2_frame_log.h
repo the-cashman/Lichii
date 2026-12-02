@@ -81,6 +81,10 @@ enum class EventKind : u32 {
     BackIdle = 3,    ///< the back went idle (arg 1) or got work (arg 0)
     Reached = 4,     ///< a present's fences reached (arg: 1 on the scheduler owner, 0 handed off)
     VsyncWait = 5,   ///< a vsync tick, per event: threads waiting | signalled before << 8 | event << 16
+    /// [fe-stalls] a guest read of GPU-written memory (GPU::OnCPURead), stamped at its start:
+    /// duration us (20 bits) | sync-op wait us << 20 | flags << 40 (1 no wait needed, 2 waited for
+    /// a landing, 4 in flight, 8 async read-back) | (address >> 12, 20 bits) << 44
+    CpuRead = 6,
 };
 
 namespace detail {
