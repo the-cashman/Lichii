@@ -3,10 +3,17 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <cstdio>
 #include <cstdlib>
+#include <mutex>
+#include <string>
 #include <string_view>
+#include <thread>
+#include <vector>
 #if defined(_M_X64) || defined(__x86_64__)
 #include <immintrin.h>
 #endif
@@ -19,7 +26,9 @@
 #include "core/core_timing.h"
 #include "core/hardware_properties.h"
 #include "core/hle/kernel/k_process.h"
+#include "core/hle/kernel/k_thread.h"
 #include "core/hle/kernel/nx2_thread_stats.h"
+#include "core/memory.h"
 #include "dynarmic/interface/A64/config.h"
 #include "video_core/nx2_stutter_trace.h"
 
@@ -41,6 +50,98 @@ std::array<Dynarmic::A64::UserConfig::Counters, Hardware::NUM_CPU_CORES> g_jit_c
 std::array<Dynarmic::A64::UserConfig::Counters, Hardware::NUM_CPU_CORES> g_jit_traced{};
 // Code invalidations of any core: each core's cached code page is stale after one.
 std::atomic<u64> g_code_invalidations{0};
+
+// EDEN_NX2_GUEST_SAMPLE=<path prefix>: guest call-stack sampling. A sampler thread halts every
+// application core's JIT each EDEN_NX2_GUEST_SAMPLE_US (default 1000) microseconds; the halted core
+// writes one line to <prefix>.core<N> and runs on: "mono_ns tid pc lr sp fp-chain-return-addresses"
+// (hex, CLOCK_MONOTONIC ns). Host profilers see JIT'd guest code only as its leaf block; this gives
+// the guest callers (frame-pointer walk, as Core::GetBacktrace) of a hitch in game code.
+constexpr Dynarmic::HaltReason GuestSampleHalt = Dynarmic::HaltReason::UserDefined7;
+
+class GuestSampler {
+public:
+    static GuestSampler& Get() {
+        static GuestSampler s;
+        return s;
+    }
+    bool Enabled() const {
+        return m_prefix != nullptr;
+    }
+    void Add(Dynarmic::A64::Jit* jit) {
+        std::scoped_lock lk{m_mutex};
+        m_jits.push_back(jit);
+        if (!m_thread.joinable()) {
+            m_thread = std::thread([this] { Loop(); });
+            m_thread.detach();
+        }
+    }
+    void Remove(Dynarmic::A64::Jit* jit) {
+        std::scoped_lock lk{m_mutex};
+        std::erase(m_jits, jit);
+    }
+    void Write(size_t core, Kernel::KThread* thread, const Dynarmic::A64::Jit& jit) {
+        if (core >= m_files.size()) {
+            return;
+        }
+        FILE*& f = m_files[core];
+        if (f == nullptr) {
+            const std::string path = std::string{m_prefix} + ".core" + std::to_string(core);
+            f = std::fopen(path.c_str(), "w");
+            if (f == nullptr) {
+                return;
+            }
+            std::setvbuf(f, nullptr, _IOFBF, 1 << 20);
+        }
+        const u64 now = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                              std::chrono::steady_clock::now().time_since_epoch())
+                                              .count());
+        u64 fp = jit.GetRegister(29);
+        std::fprintf(f, "%llu %llx %llx %llx %llx", static_cast<unsigned long long>(now),
+                     static_cast<unsigned long long>(thread ? thread->GetThreadId() : 0),
+                     static_cast<unsigned long long>(jit.GetPC()),
+                     static_cast<unsigned long long>(jit.GetRegister(30)),
+                     static_cast<unsigned long long>(jit.GetSP()));
+        if (thread != nullptr && thread->GetOwnerProcess() != nullptr) {
+            auto& memory = thread->GetOwnerProcess()->GetMemory();
+            for (int i = 0; i < 48; i++) {
+                if (fp == 0 || (fp % 8) != 0 || !memory.IsValidVirtualAddressRange(fp, 16)) {
+                    break;
+                }
+                const u64 lr = memory.Read64(fp + 8);
+                fp = memory.Read64(fp);
+                std::fprintf(f, " %llx", static_cast<unsigned long long>(lr));
+            }
+        }
+        std::fputc('\n', f);
+    }
+
+private:
+    GuestSampler() {
+        const char* prefix = std::getenv("EDEN_NX2_GUEST_SAMPLE");
+        if (prefix != nullptr && prefix[0] != '\0' && std::string_view{prefix} != "0") {
+            m_prefix = prefix;
+        }
+        if (const char* us = std::getenv("EDEN_NX2_GUEST_SAMPLE_US")) {
+            m_period_us = std::max(50, std::atoi(us));
+        }
+    }
+    void Loop() {
+        while (true) {
+            std::this_thread::sleep_for(std::chrono::microseconds(m_period_us));
+            std::scoped_lock lk{m_mutex};
+            for (auto* jit : m_jits) {
+                jit->HaltExecution(GuestSampleHalt);
+            }
+        }
+    }
+
+    const char* m_prefix = nullptr;
+    int m_period_us = 1000;
+    std::mutex m_mutex;
+    std::vector<Dynarmic::A64::Jit*> m_jits;
+    std::thread m_thread;
+    std::array<FILE*, Hardware::NUM_CPU_CORES> m_files{};
+};
 
 void TraceJit(size_t core) {
     const auto& now = g_jit_counters[core];
@@ -625,15 +726,33 @@ void ArmDynarmic64::MakeJit(Common::PageTable* page_table, std::size_t address_s
     }
 #endif
     m_jit.emplace(config);
+    if (GuestSampler::Get().Enabled() && m_core_index < Hardware::NUM_CPU_CORES) {
+        GuestSampler::Get().Add(&*m_jit);
+        m_guest_sampled = true;
+    }
+}
+
+Dynarmic::HaltReason ArmDynarmic64::RunJit(Kernel::KThread* thread) {
+    Dynarmic::HaltReason hr = m_jit->Run();
+    while (m_guest_sampled && Dynarmic::Has(hr, GuestSampleHalt)) {
+        GuestSampler::Get().Write(m_core_index, thread, *m_jit);
+        hr = static_cast<Dynarmic::HaltReason>(static_cast<u32>(hr) &
+                                               ~static_cast<u32>(GuestSampleHalt));
+        if (static_cast<u32>(hr) != 0) {
+            break;
+        }
+        hr = m_jit->Run();
+    }
+    return hr;
 }
 
 HaltReason ArmDynarmic64::RunThread(Kernel::KThread* thread) {
     m_jit->ClearExclusiveState();
     if (m_core_index >= g_jit_counters.size()) {
-        return TranslateHaltReason(m_jit->Run());
+        return TranslateHaltReason(RunJit(thread));
     }
     if (!Kernel::Nx2ThreadStats::g_enabled) {
-        const Dynarmic::HaltReason hr = m_jit->Run();
+        const Dynarmic::HaltReason hr = RunJit(thread);
         if (VideoCommon::StutterTrace::Enabled()) {
             TraceJit(m_core_index);
         }
@@ -643,7 +762,7 @@ HaltReason ArmDynarmic64::RunThread(Kernel::KThread* thread) {
     auto& timing = m_system.CoreTiming();
     Stats::BeginRun();
     const u64 start = timing.GetClockTicks();
-    const Dynarmic::HaltReason hr = m_jit->Run();
+    const Dynarmic::HaltReason hr = RunJit(thread);
     const u64 end = timing.GetClockTicks();
     const Stats::Exit exit = Dynarmic::Has(hr, SupervisorCall) ? Stats::Exit::Svc
                              : Dynarmic::Has(hr, BreakLoop)    ? Stats::Exit::Interrupt
@@ -699,7 +818,11 @@ ArmDynarmic64::ArmDynarmic64(System& system, bool uses_wall_clock, Kernel::KProc
     MakeJit(&page_table_impl, page_table.GetAddressSpaceWidth());
 }
 
-ArmDynarmic64::~ArmDynarmic64() = default;
+ArmDynarmic64::~ArmDynarmic64() {
+    if (m_guest_sampled) {
+        GuestSampler::Get().Remove(&*m_jit);
+    }
+}
 
 void ArmDynarmic64::SetTpidrroEl0(u64 value) {
     m_cb->m_tpidrro_el0 = value;
