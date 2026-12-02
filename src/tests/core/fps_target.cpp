@@ -452,7 +452,11 @@ TEST_CASE("Fortune's Weave mode: above 60 only with the result list patch, never
     CHECK(Limit(DynamicDefault, true, 90) == Forced{90, 30, true});
     CHECK(Limit(DynamicDefault, true, 144) == DynamicDefault);
     CHECK(Limit(DynamicDefault, true, 30) == Forced{30, 30, false});
-    CHECK(Limit(DynamicDefault, true, 20) == Forced{30, 30, false});
+    // Below 30 no target fits (the game's slowest step is 2.0): the mode is off, and only the
+    // present path's hold to the limit applies.
+    CHECK(Limit(DynamicDefault, true, 29) == Forced{});
+    CHECK(Limit(DynamicDefault, true, 20) == Forced{});
+    CHECK(Limit(ParseForced("120"), false, 20) == Forced{});
     CHECK(Limit(ParseForced("120:90"), true, 100) == Forced{100, 90, false});
     CHECK(Limit(ParseForced("120:110"), true, 100) == Forced{100, 50, false});
     CHECK(Limit(ParseForced("120"), true, 45) == Forced{45, 30, false});

@@ -3,6 +3,7 @@
 
 #include <cmath>
 #include <functional>
+#include <memory>
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -138,4 +139,72 @@ TEST_CASE("FE dynamic: no target above 60 without the result list patch",
         CHECK(highest == 60);
         CHECK(lowest_error < 0.0); // the payback case was exercised
     }
+}
+
+namespace {
+// Game time over a run, as the two parts of the game count it: the step logic adds 1000 / target
+// per frame; app::time::Manager adds the real frame time for a frame at least step + 0.1 60 Hz
+// frames long, else the step.
+struct Clocks {
+    double real{};
+    double logic{};
+    double manager{};
+    u32 shorter_than_step{};
+};
+
+Clocks RunClocks(Controller& c, int frames, const std::function<double(int)>& work) {
+    Clocks clocks;
+    auto step = c.Update(0.0);
+    double release = step.release_ms;
+    u32 target = step.target;
+    for (int i = 0; i < frames; ++i) {
+        step = c.Update(release + work(i));
+        const double frame = step.release_ms - release;
+        const double credited = 1000.0 / target;
+        clocks.real += frame;
+        clocks.logic += credited;
+        clocks.manager +=
+            frame >= credited + 1000.0 / 600.0 ? (std::max)(credited, frame) : credited;
+        clocks.shorter_than_step += frame < credited - 1e-9 ? 1 : 0;
+        release = step.release_ms;
+        target = step.target;
+    }
+    return clocks;
+}
+
+// Work times from a fixed sequence: mostly around base, with a tail.
+std::function<double(int)> Jittery(double base, double spread) {
+    auto state = std::make_shared<u64>(12345);
+    return [state, base, spread](int) {
+        *state = *state * 6364136223846793005ULL + 1442695040888963407ULL;
+        const double u = static_cast<double>(*state >> 11) / 9007199254740992.0;
+        return base + spread * u * u * u; // a cubed uniform: a long, thin tail
+    };
+}
+} // namespace
+
+TEST_CASE("FE dynamic: frames shorter than their step count the step in both clocks",
+          "[core][nx2_fe_dynamic]") {
+    // Even work at a rate that isn't an integer: the targets round, so some frames are shorter
+    // than their step, but no frame comes near app::time::Manager's late threshold, and both
+    // clocks keep real time.
+    Controller c{30, 120};
+    const auto clocks = RunClocks(c, 6000, [](int) { return 9.1; });
+    CHECK(clocks.shorter_than_step > 0);
+    CHECK(std::abs(clocks.logic - clocks.real) / clocks.real < 0.0005);
+    CHECK(std::abs(clocks.manager - clocks.real) / clocks.real < 0.0005);
+}
+
+TEST_CASE("FE dynamic: late frames run app::time::Manager ahead by their lateness",
+          "[core][nx2_fe_dynamic]") {
+    // Jittery work: frames past the 80th percentile run late. The step logic is paid back and
+    // keeps real time; app::time::Manager counted the late frames' real length and gets the
+    // payback as well. This is the known limit of keeping the step logic on time.
+    Controller c{30, 120};
+    const auto clocks = RunClocks(c, 12000, Jittery(7.0, 8.0));
+    const double logic = clocks.logic / clocks.real - 1.0;
+    const double manager = clocks.manager / clocks.real - 1.0;
+    CHECK(std::abs(logic) < 0.002);
+    CHECK(manager > 0.0);
+    CHECK(manager < 0.03);
 }
