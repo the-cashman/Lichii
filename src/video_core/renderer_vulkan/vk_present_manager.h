@@ -7,6 +7,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <condition_variable>
 #include <mutex>
 #include <boost/container/deque.hpp>
@@ -54,6 +55,12 @@ struct Frame {
     u32 game_frame_presents{1};
     /// When the composite handed this frame to the presenter (steady clock ns; present log).
     s64 composite_ns{};
+    /// EDEN_NX2_LUMA_LOG: a grid of the frame's pixels, copied with its swapchain copy, read back
+    /// once present_done signals (GetRenderFrame), for the presented seq luma_seq (0 = none).
+    vk::Buffer luma_buffer;
+    u64 luma_seq{};
+    s64 luma_composite_ns{};
+    VkFormat luma_format{VK_FORMAT_UNDEFINED};
 #ifdef EGLANTINE_STREAMLINE
     // DLSS Frame Generation: the guest frame presented and where the guest image is in the frame.
     bool frame_gen{};
@@ -141,6 +148,10 @@ private:
     /// nothing), then starts the game's next frame.
     void WaitForDisplay();
 
+    /// EDEN_NX2_LUMA_LOG: records the copy of the frame's pixel grid / writes its line.
+    void RecordLumaProbe(Frame* frame, vk::CommandBuffer cmdbuf);
+    void WriteLumaProbe(Frame* frame);
+
     /// With EDEN_DKB_FRAME_TRACE=1 and frame generation on, logs the presents of every 10 s.
     void LogPacing(const Frame* frame, std::chrono::steady_clock::duration took,
                    std::chrono::steady_clock::time_point now);
@@ -182,6 +193,9 @@ private:
     } pacing_log;
     /// EDEN_NX2_PRESENT_LOG (null when off) and EDEN_NX2_PACE's release grid.
     std::unique_ptr<Nx2PresentLog> present_log;
+    /// EDEN_NX2_LUMA_LOG=<path> (null when off): per presented frame, the luminance of a 24x14
+    /// grid of its pixels (black / partly drawn frame detector, oot-bench fefence/luma.py).
+    std::FILE* luma_log{};
     Tegra::Nx2Pace::PresentGrid pace_grid;
     u64 present_seq{1};
     /// See TakeBlockedTime. Atomic: a composite can also run from a syncpoint action on
