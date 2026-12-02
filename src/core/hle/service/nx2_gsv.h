@@ -20,6 +20,7 @@
 #include <limits>
 #include <atomic>
 #include <deque>
+#include <filesystem>
 #include <functional>
 #include <map>
 #include <optional>
@@ -3467,13 +3468,43 @@ private:
 
     // EDEN_NX2_FRAME_CAPTURE=<dir>: every 120th present, save what the renderer shows as
     // nx2-frame-<n>.tga in <dir> (lets hidden test runs check the output; idea from changes.patch).
+    // EDEN_NX2_FRAME_CAPTURE_GATE=<file>: only while that file exists; each present then also
+    // appends "present,steady_ns,fe_target,captured" to <dir>/captures.csv (to time animations;
+    // captured 0: the previous capture was still being written).
     void CaptureFrame() {
         static const char* const directory = std::getenv("EDEN_NX2_FRAME_CAPTURE");
         static const u64 every = [] {
             const char* value = std::getenv("EDEN_NX2_FRAME_CAPTURE_EVERY");
             return value != nullptr ? (std::max)(u64{1}, static_cast<u64>(std::strtoull(value, nullptr, 10))) : u64{120};
         }();
-        if (directory == nullptr || (m_presents % every) != 1 % every || m_capture_pending->exchange(true)) {
+        static const char* const gate = std::getenv("EDEN_NX2_FRAME_CAPTURE_GATE");
+        if (directory == nullptr || (m_presents % every) != 1 % every) {
+            return;
+        }
+        if (gate != nullptr) {
+            std::error_code error;
+            if (!std::filesystem::exists(gate, error)) {
+                return;
+            }
+        }
+        const bool busy = m_capture_pending->exchange(true);
+        if (gate != nullptr) {
+            static std::FILE* const log = [] {
+                std::FILE* f = std::fopen(fmt::format("{}/captures.csv", directory).c_str(), "a");
+                if (f != nullptr) {
+                    std::setvbuf(f, nullptr, _IOLBF, 1 << 16);
+                }
+                return f;
+            }();
+            if (log != nullptr) {
+                const auto now = std::chrono::steady_clock::now().time_since_epoch();
+                std::fprintf(log, "%llu,%lld,%u,%d\n", static_cast<unsigned long long>(m_presents),
+                             static_cast<long long>(
+                                 std::chrono::duration_cast<std::chrono::nanoseconds>(now).count()),
+                             m_fe_target.last, busy ? 0 : 1);
+            }
+        }
+        if (busy) {
             return;
         }
         const auto layout = Layout::DefaultFrameLayout(1280, 720);
