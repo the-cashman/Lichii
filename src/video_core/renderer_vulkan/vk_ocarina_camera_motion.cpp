@@ -13,6 +13,7 @@
 
 #include "common/logging.h"
 #include "common/settings.h"
+#include "video_core/ocarina_camera.h"
 #include "video_core/fsr.h"
 #include "video_core/renderer_vulkan/vk_compute_pass.h"
 #include "video_core/renderer_vulkan/vk_fsr3_upscaler.h"
@@ -47,50 +48,6 @@ namespace Vulkan {
 namespace {
 
 using Matrix = std::array<f32, 16>;
-
-/// Reproject depth from the current clip space directly into the previous camera's clip space.
-std::optional<Matrix> ClipToPreviousClip(const Matrix& current, const Matrix& previous) {
-    std::array<std::array<f64, 8>, 4> rows{};
-    for (size_t i = 0; i < 4; ++i) {
-        std::copy_n(current.begin() + i * 4, 4, rows[i].begin());
-        rows[i][i + 4] = 1.0;
-    }
-    for (size_t col = 0; col < 4; ++col) {
-        const auto pivot = std::max_element(rows.begin() + col, rows.end(),
-            [col](const auto& a, const auto& b) { return std::abs(a[col]) < std::abs(b[col]); });
-        std::swap(rows[col], *pivot);
-        const f64 divisor = rows[col][col];
-        if (!std::isfinite(divisor) || std::abs(divisor) < 1e-10) {
-            return std::nullopt;
-        }
-        for (f64& value : rows[col]) {
-            value /= divisor;
-        }
-        for (size_t row = 0; row < 4; ++row) {
-            if (row == col) {
-                continue;
-            }
-            const f64 scale = rows[row][col];
-            for (size_t i = 0; i < 8; ++i) {
-                rows[row][i] -= scale * rows[col][i];
-            }
-        }
-    }
-    Matrix result{};
-    for (size_t row = 0; row < 4; ++row) {
-        for (size_t col = 0; col < 4; ++col) {
-            f64 value{};
-            for (size_t i = 0; i < 4; ++i) {
-                value += previous[row * 4 + i] * rows[i][col + 4];
-            }
-            result[row * 4 + col] = static_cast<f32>(value);
-        }
-    }
-    if (!std::ranges::all_of(result, [](f32 value) { return std::isfinite(value); })) {
-        return std::nullopt;
-    }
-    return result;
-}
 
 constexpr VkFormat MOTION_FORMAT = VK_FORMAT_R16G16_SFLOAT;
 constexpr std::array BINDINGS{
@@ -1091,7 +1048,16 @@ bool OcarinaUpscaler::Record(VkImageView color, VkImageView depth, VkImageView t
         }
         return false;
     }
-    const auto transform = ClipToPreviousClip(current, previous);
+    const auto recorded = state.last_frame
+                              ? VideoCommon::OcarinaClipToPreviousClip(current,
+                                                                       state.last_view_projection)
+                              : std::nullopt;
+    const bool reset = VideoCommon::OcarinaHistoryReset(state.last_frame, frame, recorded);
+    // The history, and the actors in it, are projected through the camera it was recorded with, so a
+    // frame that keeps it never mixes that camera with the guest's own previous one.
+    const Matrix& history_camera = reset ? previous : state.last_view_projection;
+    const auto transform =
+        reset ? VideoCommon::OcarinaClipToPreviousClip(current, previous) : recorded;
     const f32 projection_y = std::hypot(current[4], current[5], current[6]);
     if (!transform || !std::isfinite(projection_y) || projection_y < 0.01f) {
         return false;
@@ -1109,7 +1075,7 @@ bool OcarinaUpscaler::Record(VkImageView color, VkImageView depth, VkImageView t
     auto& resources = **slot;
     const VkSampler sampler = state.PointSampler();
     const ActorTransforms actor_transforms{
-        current, previous, mesh.current_origin, mesh.previous_origin,
+        current, history_camera, mesh.current_origin, mesh.previous_origin,
         {static_cast<f32>(extent.width), static_cast<f32>(extent.height)}, jitter,
     };
     // Without Link's pose (dialogue, cutscenes, first person) the motion comes from the camera alone.
@@ -1153,9 +1119,6 @@ bool OcarinaUpscaler::Record(VkImageView color, VkImageView depth, VkImageView t
         bias_image = *effects.bias;
     }
 
-    const bool reset = !state.last_frame || frame != *state.last_frame + 1 ||
-                       !std::ranges::equal(previous, state.last_view_projection,
-                                           [](f32 a, f32 b) { return std::abs(a - b) < 0.001f; });
 #ifdef EGLANTINE_STREAMLINE
     if (state.dlss && !state.dlss->Upscale({
             .color = {*resources.color_view, *resources.color, LIVE_COLOR_FORMAT, COLOR_RANGE,
@@ -1165,7 +1128,7 @@ bool OcarinaUpscaler::Record(VkImageView color, VkImageView depth, VkImageView t
                                COLOR_RANGE, VK_IMAGE_ASPECT_COLOR_BIT},
             .render_size = extent,
             .upscale_size = output_extent,
-            .jitter = {0.0f, 0.0f},
+            .jitter = jitter,
             .motion_vector_scale = {1.0f, 1.0f},
             .reset = reset,
             .depth_inverted = false,
@@ -1194,7 +1157,7 @@ bool OcarinaUpscaler::Record(VkImageView color, VkImageView depth, VkImageView t
             .render_size = extent,
             .upscale_size = output_extent,
             .frame_time_ms = elapsed,
-            .reset = reset || elapsed > 250.0f,
+            .reset = reset || elapsed > VideoCommon::OcarinaHistoryStallMs,
             .sharpen = sharpness > 0.0f,
             .sharpness = sharpness,
             .vertical_fov = 2.0f * std::atan(1.0f / projection_y),
@@ -1208,7 +1171,7 @@ bool OcarinaUpscaler::Record(VkImageView color, VkImageView depth, VkImageView t
                          "Ocarina FSR 4 evaluated frame={} {}x{} -> {}x{} reset={} effects={} "
                          "jitter=({:.3f},{:.3f})",
                          frame, extent.width, extent.height, output_extent.width,
-                         output_extent.height, reset || elapsed > 250.0f,
+                         output_extent.height, reset || elapsed > VideoCommon::OcarinaHistoryStallMs,
                          bias_image != VK_NULL_HANDLE, jitter[0], jitter[1]);
             }
         }
@@ -1220,7 +1183,8 @@ bool OcarinaUpscaler::Record(VkImageView color, VkImageView depth, VkImageView t
         const f32 sharpness = FSR::RcasSharpnessFromStops(
             static_cast<f32>(Settings::values.fsr_sharpening_slider.GetValue()) / 100.0f);
         // Taking over from FSR 4: FSR 3.1 has no history of the frames FSR 4 drew.
-        const bool fsr_reset = reset || elapsed > 250.0f || state.output_fsr4;
+        const bool fsr_reset =
+            reset || elapsed > VideoCommon::OcarinaHistoryStallMs || state.output_fsr4;
         state.fsr->Upscale({
             .color = *resources.color_view,
             .depth = depth,

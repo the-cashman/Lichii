@@ -7,6 +7,7 @@
 #include "common/common_types.h"
 #include "core/hle/kernel/memory_types.h"
 #include "core/hle/kernel/slab_helpers.h"
+#include "core/hle/result.h"
 
 namespace Kernel {
 
@@ -17,7 +18,7 @@ public:
     static constexpr size_t BufferSize = PageSize;
 
 public:
-    void Initialize(Core::System& system);
+    Result Initialize(Core::System& system);
 };
 
 class KPageBuffer final : public KSlabAllocated<KPageBuffer> {

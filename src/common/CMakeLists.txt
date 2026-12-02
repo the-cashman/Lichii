@@ -149,6 +149,7 @@ add_library(
     adpf.cpp
     adpf.h
     thread_queue_list.h
+    thread_reservation.h
     thread_worker.h
     threadsafe_queue.h
     time_zone.cpp
@@ -177,6 +178,8 @@ add_library(
     nextendo.h
     nextendo_game_catalog.cpp
     nextendo_game_catalog.h
+    nextendo_switch2.cpp
+    nextendo_switch2.h
     npln_patch_catalog.cpp
     npln_patch_catalog.h
     npln_patch_manifest.cpp

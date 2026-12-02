@@ -338,7 +338,14 @@ Core::SystemResultStatus EmulationSession::InitializeEmulation(const std::string
     // Complete initialization.
     m_system.GPU().Start();
     m_system.GetCpuManager().OnGpuReady();
-    m_system.RegisterExitCallback([&] { HaltEmulation(); });
+    m_system.RegisterExitCallback([&] {
+        if (m_system.GPU().HasSyncRequestFailed()) {
+            m_is_running = false;
+            m_cv.notify_one();
+            return;
+        }
+        HaltEmulation();
+    });
 
     m_system.RegisterApplicationChangedCallback(
         [&](u64 changed_program_id) { RequestDiskShaderCacheReload(changed_program_id); });
@@ -372,11 +379,14 @@ void EmulationSession::ShutdownEmulation() {
 
     // Shutdown the main emulated process
     if (m_load_result == Core::SystemResultStatus::Success) {
+        const auto result = m_system.GPU().HasSyncRequestFailed()
+                                ? Core::SystemResultStatus::ErrorVideoCore
+                                : Core::SystemResultStatus::Success;
         m_system.DetachDebugger();
         m_system.ShutdownMainProcess();
         m_load_result = Core::SystemResultStatus::ErrorNotInitialized;
         m_window.reset();
-        OnEmulationStopped(Core::SystemResultStatus::Success);
+        OnEmulationStopped(result);
         return;
     }
 
@@ -461,7 +471,9 @@ void EmulationSession::ReloadDiskShaderCache(u64 program_id) {
     const bool was_paused = m_is_paused;
 
     m_system.Pause();
-    m_system.GPU().WaitForIdle();
+    if (!m_system.GPU().WaitForIdle()) {
+        return;
+    }
     m_system.GPU().ObtainContext();
 
     LoadDiskCacheProgress(VideoCore::LoadCallbackStage::Prepare, 0, 0);

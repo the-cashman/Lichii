@@ -36,10 +36,13 @@ submission page has the full description and author terms.
 The title-to-hub map lives in `import_gamebanana.py`. Add only confirmed
 title and platform matches. The Breath of the Wild entry uses Switch hub
 `6386`, not Wii U hub `5866`. Shared hubs do not establish compatibility for
-another edition. The shared Kirby and the Forgotten Land hub imports only to
-the Switch 1 title. It takes files uploaded before August 27, 2025 UTC, or
-files whose listing or file metadata explicitly identifies Switch 1 or
-`01004D300C5AE000`. Conflicting Switch 2 labels disqualify the listing or file.
+another edition. For Kirby and the Forgotten Land, the Switch 1 title takes
+files uploaded before August 27, 2025 UTC, or files whose listing or file
+metadata explicitly identifies Switch 1 or `01004D300C5AE000`. Conflicting
+Switch 2 labels disqualify the listing or file. The Switch 2 Edition takes
+only submissions named for Switch 2 with no conflicting Switch 1 listing
+labels, and excludes files labeled Switch 1. A mixed-edition submission
+without a Switch 2 title label is not imported for Switch 2.
 Pokémon Legends: Z-A is mapped only to its canonical Switch title ID. No
 Switch 2 Xenoblade title is mapped.
 
@@ -51,8 +54,9 @@ for the recorded `Retry-After` deadline before rerunning online. If no usable
 deadline was sent, the cooldown is one hour. Do not switch endpoints or routes
 to get around a block. The importer skips a profile if its response is empty
 or identifies itself as the ordinary public submission page. It does not read
-listing data from HTML. Unexpected HTML, login, and challenge pages stop the
-run.
+listing data from HTML. A profile response mislabeled `text/html` is accepted
+only if the body is JSON and its submission ID and canonical URL match the
+requested profile. Unexpected HTML, login, and challenge pages stop the run.
 
 Pass `--offline` with the same scratch root and feed limit to stage only the
 listings already cached after an interrupted run. This makes no network

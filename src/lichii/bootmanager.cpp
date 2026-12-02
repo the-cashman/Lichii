@@ -150,7 +150,6 @@ GRenderWindow::GRenderWindow(MainWindow* parent,
 
     mouse_update_timer.setInterval(default_mouse_update_timeout);
     connect(&mouse_update_timer, &QTimer::timeout, this, &GRenderWindow::UpdateMouse);
-    mouse_update_timer.start();
 }
 
 void GRenderWindow::ExecuteProgram(std::size_t program_index) {
@@ -186,18 +185,9 @@ bool GRenderWindow::IsShown() const {
     return !isMinimized();
 }
 
-// On Qt 5.0+, this correctly gets the size of the framebuffer (pixels).
-//
-// Older versions get the window size (density independent pixels),
-// and hence, do not support DPI scaling ("retina" displays).
-// The result will be a viewport that is smaller than the extent of the window.
 void GRenderWindow::OnFramebufferSizeChanged() {
-    // Screen changes potentially incur a change in screen DPI, hence we should update the
-    // framebuffer size
-    const qreal pixel_ratio = windowPixelRatio();
-    const u32 width = this->width() * pixel_ratio;
-    const u32 height = this->height() * pixel_ratio;
-    UpdateCurrentFramebufferLayout(width, height);
+    const auto framebuffer_size = size() * windowPixelRatio();
+    UpdateCurrentFramebufferLayout(framebuffer_size.width(), framebuffer_size.height());
 }
 
 void GRenderWindow::BackupGeometry() {
@@ -789,14 +779,18 @@ bool GRenderWindow::InitRenderTarget() {
     OnFramebufferSizeChanged();
     BackupGeometry();
 
-    if (Settings::values.renderer_backend.GetValue() == Settings::RendererBackend::OpenGL_GLSL ||
-        Settings::values.renderer_backend.GetValue() == Settings::RendererBackend::OpenGL_GLASM ||
-        Settings::values.renderer_backend.GetValue() == Settings::RendererBackend::OpenGL_SPIRV)
-        return LoadOpenGL();
+    if ((Settings::values.renderer_backend.GetValue() == Settings::RendererBackend::OpenGL_GLSL ||
+         Settings::values.renderer_backend.GetValue() == Settings::RendererBackend::OpenGL_GLASM ||
+         Settings::values.renderer_backend.GetValue() == Settings::RendererBackend::OpenGL_SPIRV) &&
+        !LoadOpenGL()) {
+        return false;
+    }
+    mouse_update_timer.start();
     return true;
 }
 
 void GRenderWindow::ReleaseRenderTarget() {
+    mouse_update_timer.stop();
     if (child_widget) {
         layout()->removeWidget(child_widget);
         child_widget->deleteLater();

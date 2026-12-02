@@ -83,3 +83,57 @@ TEST_CASE("Native texture descriptors preserve the requested GOB order",
     atlas.format.Assign(TextureFormat::A8B8G8R8);
     CHECK_FALSE(VideoCommon::ImageInfo{atlas}.maxwell_gob_layout);
 }
+
+TEST_CASE("Xenoblade Chronicles 2's hinted uploads take the Maxwell GOB order",
+          "[video_core][texture_layout]") {
+    using namespace Tegra::Texture;
+    TICEntry tic{.raw = {}};
+    tic.r_type.Assign(ComponentType::UNORM);
+    tic.g_type.Assign(ComponentType::UNORM);
+    tic.b_type.Assign(ComponentType::UNORM);
+    tic.a_type.Assign(ComponentType::UNORM);
+    tic.texture_type.Assign(TextureType::Texture2D);
+    tic.header_version.Assign(TICHeaderVersion::BlockLinear);
+    tic.width_minus_one.Assign(1519);
+    tic.height_minus_1.Assign(679);
+    tic.raw[1] |= u64{1} << 24;
+
+    // The UI atlases the reported grid comes from.
+    for (const auto format : {TextureFormat::DXT1, TextureFormat::DXT45, TextureFormat::DXN2,
+                              TextureFormat::R8}) {
+        tic.format.Assign(format);
+        const VideoCommon::ImageInfo info{tic};
+        CHECK_FALSE(info.maxwell_gob_layout);
+        CHECK(VideoCommon::IsMaxwellGobUpload(info, tic));
+    }
+
+    // sRGB conversion picks a different pixel format over the same stored blocks.
+    tic.srgb_conversion.Assign(1);
+    for (const auto format : {TextureFormat::DXT1, TextureFormat::DXT45}) {
+        tic.format.Assign(format);
+        CHECK(VideoCommon::IsMaxwellGobUpload(VideoCommon::ImageInfo{tic}, tic));
+    }
+    tic.srgb_conversion.Assign(0);
+
+    // Colour targets, whose bytes the GPU writes in the layout it samples them back with.
+    for (const auto format : {TextureFormat::A8B8G8R8, TextureFormat::B10G11R11}) {
+        tic.format.Assign(format);
+        CHECK_FALSE(VideoCommon::IsMaxwellGobUpload(VideoCommon::ImageInfo{tic}, tic));
+    }
+
+    // The colour grading volumes of the merged LUT fix keep their own rule.
+    tic.format.Assign(TextureFormat::A8B8G8R8);
+    tic.texture_type.Assign(TextureType::Texture3D);
+    tic.width_minus_one.Assign(15);
+    tic.height_minus_1.Assign(15);
+    tic.depth_minus_1.Assign(15);
+    CHECK(VideoCommon::IsMaxwellGobUpload(VideoCommon::ImageInfo{tic}, tic));
+
+    // A header without the hint keeps the Switch 2 order.
+    tic.format.Assign(TextureFormat::DXT45);
+    tic.texture_type.Assign(TextureType::Texture2D);
+    tic.width_minus_one.Assign(1519);
+    tic.height_minus_1.Assign(679);
+    tic.raw[1] &= ~(u64{1} << 24);
+    CHECK_FALSE(VideoCommon::IsMaxwellGobUpload(VideoCommon::ImageInfo{tic}, tic));
+}

@@ -5,7 +5,7 @@
 
 #include <QTreeView>
 
-class GameListModel;
+class QPainter;
 
 class GameTree : public QTreeView {
     Q_OBJECT
@@ -13,21 +13,16 @@ class GameTree : public QTreeView {
 public:
     explicit GameTree(QWidget* parent = nullptr);
 
-    void SetModel(GameListModel* model);
-
-    QModelIndex GetFilterResult() const;
-    int FilterClosedResultCount(GameListModel* model);
-    void ApplyFilter(const QString& edit_filter_text, GameListModel* model);
+    void SetModel(QAbstractItemModel* model);
+    void UpdateIconSize();
 
     void SaveInterfaceLayout();
     void LoadInterfaceLayout();
 
-    void UpdateColumnVisibility(GameListModel* model);
+    void UpdateColumnVisibility();
 
-signals:
-    void ItemExpandedChanged(const QModelIndex& item);
-    void FilterResultReady(int visible, int total);
-
-private slots:
-    void OnItemExpanded(const QModelIndex& item);
+protected:
+    void drawRow(QPainter* painter, const QStyleOptionViewItem& option,
+                 const QModelIndex& index) const override;
+    void resizeEvent(QResizeEvent* event) override;
 };

@@ -19,6 +19,7 @@
 
 #include "common/hex_util.h"
 #include "common/logging.h"
+#include "common/nextendo_switch2.h"
 #include "common/settings.h"
 #include "common/uuid.h"
 #include "core/core.h"
@@ -160,6 +161,18 @@ std::optional<Common::Nextendo::Account> LinkedAccount(const Common::UUID& profi
         return std::nullopt;
     }
     return Common::Nextendo::LoadAccount(profile);
+}
+
+std::optional<std::string> Switch2Nickname(u64 program_id, const Common::UUID& profile,
+                                           std::size_t size) {
+    if (Common::Nextendo::FindSwitch2Title(program_id) == nullptr) {
+        return std::nullopt;
+    }
+    const auto account = LinkedAccount(profile);
+    if (!account || account->username.empty()) {
+        return std::nullopt;
+    }
+    return Common::Nextendo::ProfileNickname(account->username, size);
 }
 
 std::string BuildIdToken(Core::System& system, const Common::Nextendo::Account& account) {

@@ -130,12 +130,10 @@ StagingBufferRef StagingBufferPool::Request(size_t size, MemoryUsage usage, bool
     return GetStagingBuffer(size, usage, deferred);
 }
 
-void StagingBufferPool::FreeDeferred(StagingBufferRef& ref) {
+void StagingBufferPool::FreeDeferred(StagingBufferRef& ref) noexcept {
     StagingBuffers& cache_level = GetCache(ref.usage)[ref.log2_level];
-    auto node = cache_level.deferred.extract(ref.index);
-    ASSERT(!node.empty());
-    node.mapped().tick = scheduler.CurrentTick();
-    cache_level.entries.push_back(std::move(node.mapped()));
+    const bool retired = cache_level.RetireDeferred(ref.index, scheduler.CurrentTick());
+    ASSERT(retired);
 }
 
 void StagingBufferPool::TickFrame() {
@@ -341,10 +339,12 @@ void StagingBufferPool::ReleaseMemory() {
 }
 
 void StagingBufferPool::ReleaseIdleBuffers() {
+    const auto is_free = [this](u64 tick) { return scheduler.IsFree(tick); };
     for (StagingBuffersCache* const cache : {&device_local_cache, &upload_cache, &download_cache}) {
         for (StagingBuffers& staging : *cache) {
-            std::erase_if(staging.entries, [this](const StagingBuffer& entry) {
-                return scheduler.IsFree(entry.tick);
+            staging.ReapRetired(is_free);
+            std::erase_if(staging.entries, [&is_free](const StagingBuffer& entry) {
+                return is_free(entry.tick);
             });
             staging.delete_index = 0;
             staging.iterate_index = 0;
@@ -359,6 +359,7 @@ void StagingBufferPool::ReleaseCache(MemoryUsage usage) {
 void StagingBufferPool::ReleaseLevel(StagingBuffersCache& cache, size_t log2) {
     constexpr size_t deletions_per_tick = 16;
     auto& staging = cache[log2];
+    staging.ReapRetired([this](u64 tick) { return scheduler.IsFree(tick); });
     auto& entries = staging.entries;
     const size_t old_size = entries.size();
 

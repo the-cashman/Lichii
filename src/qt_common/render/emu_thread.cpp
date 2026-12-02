@@ -94,7 +94,9 @@ void EmuThread::ReloadDiskShaderCache(u64 program_id) {
     auto& gpu = system.GPU();
 
     system.Pause();
-    gpu.WaitForIdle();
+    if (!gpu.WaitForIdle()) {
+        return;
+    }
     gpu.ObtainContext();
 
     emit ShaderCacheReloadStarted();

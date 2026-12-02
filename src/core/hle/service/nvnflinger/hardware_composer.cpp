@@ -72,7 +72,9 @@ u32 HardwareComposer::ComposeLocked(f32* out_speed_scale, Display& display,
     }
 
     // Wait for the previous composite, bounding the number of in-flight composites.
-    nvdisp.WaitForComposite();
+    if (!nvdisp.WaitForComposite()) {
+        return 1;
+    }
 
     // Determine the number of vsync periods to wait before composing again.
     std::optional<s32> swap_interval{};

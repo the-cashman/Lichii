@@ -2147,8 +2147,14 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass, Common::ThreadWork
             write_mask |= mask[i] ? mask_table[i] : 0;
         }
         write_mask &= ColorOutputMask(index);
+        // Blending is never applied to an integer target: Vulkan ignores the state there, and Metal
+        // rejects the pipeline outright for it. Mask it off so every driver builds the same state.
+        const auto format{VideoCore::Surface::TryPixelFormatFromRenderTargetFormat(
+            static_cast<Tegra::RenderTargetFormat>(key.state.color_formats[index]))};
+        const bool blend_enabled{blend.enable != 0 &&
+                                 !(format && VideoCore::Surface::IsPixelFormatInteger(*format))};
         cb_attachments.push_back({
-            .blendEnable = blend.enable != 0,
+            .blendEnable = blend_enabled,
             .srcColorBlendFactor = MaxwellToVK::BlendFactor(blend.SourceRGBFactor()),
             .dstColorBlendFactor = MaxwellToVK::BlendFactor(blend.DestRGBFactor()),
             .colorBlendOp = MaxwellToVK::BlendEquation(blend.EquationRGB()),

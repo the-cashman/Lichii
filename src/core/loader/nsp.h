@@ -50,6 +50,7 @@ public:
     ResultStatus ReadUpdateRaw(FileSys::VirtualFile& out_file) override;
     ResultStatus ReadProgramId(u64& out_program_id) override;
     ResultStatus ReadProgramIds(std::vector<u64>& out_program_ids) override;
+    std::optional<u64> ReadSwitch2ProgramId(u64 program_id) const override;
     ResultStatus ReadIcon(std::vector<u8>& buffer) override;
     ResultStatus ReadOriginalIcon(std::vector<u8>& buffer) const;
     ResultStatus ReadTitle(std::string& title) override;

@@ -116,7 +116,8 @@ private:
 
     void CopyToSwapchain(Frame* frame);
 
-    void CopyToSwapchainImpl(Frame* frame);
+    /// Sets `submitted` once the copy is queued: the frame's fence retires it from then on.
+    void CopyToSwapchainImpl(Frame* frame, bool& submitted);
 
     // Returns false after discarding the frame if creation or transfer cannot proceed.
     bool RecreateSwapchain(Frame* frame);

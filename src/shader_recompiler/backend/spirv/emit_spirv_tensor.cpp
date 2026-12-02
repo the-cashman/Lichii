@@ -238,6 +238,99 @@ bool CanRoundHalfNatively(const Profile& profile, const Info& info) {
     return profile.fp16_float_controls_shared_with_fp64 && profile.support_fp64_rounding_rte &&
            profile.support_fp64_denorm_preserve;
 }
+
+// uvec4 a 32-lane subgroup in the software helpers' staging array: A's 16 rows and B's 8
+// columns of 8 words, 2 uvec4 each.
+constexpr u32 StagedVectorsPerWarp = 48;
+constexpr u32 StagedColumnsVector = 32;
+
+// Whether every HMMA sits at the top level of the structured program, so that every lane of a warp
+// reaches the subgroup barriers of the staged helper. Calls inside an If, or after a loop, keep
+// the shuffles. From Eglantine PR 758 (EDEN_NX2_HMMA_SHARED_B, unmerged).
+bool HasUniformMatrixCalls(const IR::Program& program) {
+    const IR::AbstractSyntaxNode* last_call{};
+    for (const auto& node : program.syntax_list) {
+        if (node.type != IR::AbstractSyntaxNode::Type::Block) {
+            continue;
+        }
+        for (const auto& inst : node.data.block->Instructions()) {
+            if (inst.GetOpcode() == IR::Opcode::TensorMulAdd) {
+                last_call = &node;
+            }
+        }
+    }
+    if (!last_call) {
+        return false;
+    }
+    u32 nesting{};
+    for (const auto& node : program.syntax_list) {
+        switch (node.type) {
+        case IR::AbstractSyntaxNode::Type::Block:
+            if (nesting) {
+                for (const auto& inst : node.data.block->Instructions()) {
+                    if (inst.GetOpcode() == IR::Opcode::TensorMulAdd) {
+                        return false;
+                    }
+                }
+            }
+            if (&node == last_call) {
+                return nesting == 0;
+            }
+            break;
+        case IR::AbstractSyntaxNode::Type::If:
+            ++nesting;
+            break;
+        case IR::AbstractSyntaxNode::Type::EndIf:
+            if (nesting == 0) {
+                return false;
+            }
+            --nesting;
+            break;
+        default:
+            return false;
+        }
+    }
+    return false;
+}
+
+// Whether the software helpers read their operands from a staging array in shared memory: each
+// lane stores its six fragment words and reads the rows and columns it multiplies as four uvec4 a
+// K=8 group, where 32 subgroup shuffles a call cost more (Apple GPUs: Ocarina's output network
+// takes 47 ms through shuffles, 8 ms staged). Each warp must be one 32-lane subgroup, and a module
+// with explicit workgroup layout would need the array in its Block layout, which no such host
+// needs yet.
+bool UsesStagedSoftwareHmma(const EmitContext& ctx, const IR::Program& program) {
+    if (!ctx.profile.software_hmma_through_shared_memory || program.stage != Stage::Compute ||
+        ctx.profile.max_subgroup_size != GUEST_WARP_LANES || ctx.uses_explicit_workgroup_layout ||
+        program.workgroup_size[0] == 0 || program.workgroup_size[0] % GUEST_WARP_LANES != 0) {
+        return false;
+    }
+    const u32 invocations = program.workgroup_size[0] * program.workgroup_size[1] *
+                            program.workgroup_size[2];
+    const u32 stage_bytes = invocations / GUEST_WARP_LANES * StagedVectorsPerWarp * 16;
+    if (ctx.profile.max_compute_shared_memory_size != 0 &&
+        program.shared_memory_size + stage_bytes > ctx.profile.max_compute_shared_memory_size) {
+        return false;
+    }
+    return HasUniformMatrixCalls(program);
+}
+
+void DefineSoftwareHmmaStage(EmitContext& ctx, const IR::Program& program) {
+    const u32 invocations = program.workgroup_size[0] * program.workgroup_size[1] *
+                            program.workgroup_size[2];
+    const Id array = ctx.TypeArray(
+        ctx.U32[4], ctx.Const(invocations / GUEST_WARP_LANES * StagedVectorsPerWarp));
+    ctx.software_hmma_stage = ctx.AddGlobalVariable(
+        ctx.TypePointer(spv::StorageClass::Workgroup, array), spv::StorageClass::Workgroup);
+    ctx.Name(ctx.software_hmma_stage, "hmma_stage");
+    if (ctx.profile.supported_spirv >= 0x00010400) {
+        ctx.interfaces.push_back(ctx.software_hmma_stage);
+    }
+    const Id input_u32 = ctx.TypePointer(spv::StorageClass::Input, ctx.U32[1]);
+    ctx.tensor_subgroup_id = ctx.AddGlobalVariable(input_u32, spv::StorageClass::Input);
+    ctx.Decorate(ctx.tensor_subgroup_id, spv::Decoration::BuiltIn, spv::BuiltIn::SubgroupId);
+    ctx.interfaces.push_back(ctx.tensor_subgroup_id);
+}
 } // Anonymous namespace
 
 void DefineSoftwareMatrixFunctions(EmitContext& ctx, const IR::Program& program) {
@@ -265,13 +358,20 @@ void DefineSoftwareMatrixFunctions(EmitContext& ctx, const IR::Program& program)
             needed[depth == 16] = true;
         }
     }
+    const bool staged = (needed[0] || needed[1]) && UsesStagedSoftwareHmma(ctx, program);
+    if (staged) {
+        DefineSoftwareHmmaStage(ctx, program);
+    }
     for (u32 variant = 0; variant < 2; ++variant) {
         if (!needed[variant]) continue;
         ctx.AddCapability(spv::Capability::GroupNonUniform);
-        ctx.AddCapability(spv::Capability::GroupNonUniformShuffle);
-        if (!ctx.SupportsSubgroups() ||
-            ctx.profile.has_broken_spirv_subgroup_shuffle)
-            throw NotImplementedException("Software HMMA requires subgroup shuffle support");
+        if (!staged) {
+            ctx.AddCapability(spv::Capability::GroupNonUniformShuffle);
+            if (!ctx.SupportsSubgroups() || ctx.profile.has_broken_spirv_subgroup_shuffle)
+                throw NotImplementedException("Software HMMA requires subgroup shuffle support");
+        } else if (!ctx.SupportsSubgroups()) {
+            throw NotImplementedException("Software HMMA requires subgroup support");
+        }
         const Id u32ty = ctx.U32[1], f32ty = ctx.F32[1];
         ctx.native_half_rounding = CanRoundHalfNatively(ctx.profile, program.info);
         const Id f16ty = ctx.native_half_rounding ? ctx.TypeFloat(16) : Id{};
@@ -341,19 +441,74 @@ void DefineSoftwareMatrixFunctions(EmitContext& ctx, const IR::Program& program)
         const Id col_base = ctx.OpShiftLeftLogical(u32ty, and_(lane, 3), imm(3));
         const Id a_base = add(warp_base, row_base);
         const Id b_base = add(warp_base, col_base);
+        // Staged: the first uvec4 of the rows this lane multiplies (g and g + 8) and of its
+        // columns (2t and 2t + 1); the second holds the upper K=8 group.
+        std::array<Id, 2> stage_rows{}, stage_columns{};
+        const Id stage_u32 = staged ? ctx.TypePointer(spv::StorageClass::Workgroup, u32ty) : Id{};
+        const Id stage_u32x4 =
+            staged ? ctx.TypePointer(spv::StorageClass::Workgroup, ctx.U32[4]) : Id{};
+        if (staged) {
+            const Id g = ctx.OpShiftRightLogical(u32ty, row_base, imm(2));
+            const Id t = and_(lane, 3);
+            // The array holds one region per 32 invocations. A host running subgroups narrower
+            // than 32 lanes would have more subgroups than regions, and SubgroupId would index past
+            // the array; the ceiling turns that into wrong values in one pass instead of an
+            // out-of-bounds workgroup access.
+            const u32 warps = program.workgroup_size[0] * program.workgroup_size[1] *
+                              program.workgroup_size[2] / GUEST_WARP_LANES;
+            const Id warp = ctx.OpUMin(u32ty, ctx.OpLoad(u32ty, ctx.tensor_subgroup_id),
+                                       imm(warps - 1));
+            const Id base = ctx.OpIMul(u32ty, warp, imm(StagedVectorsPerWarp));
+            stage_rows[0] = add(base, ctx.OpShiftLeftLogical(u32ty, g, imm(1)));
+            stage_rows[1] = add(stage_rows[0], imm(16));
+            stage_columns[0] = add(add(base, imm(StagedColumnsVector)),
+                                   ctx.OpShiftLeftLogical(u32ty, t, imm(2)));
+            stage_columns[1] = add(stage_columns[0], imm(2));
+            // Lane (g, t) holds word t of A rows g and g + 8 for k 0-7 and 8-15, and of B column g.
+            const Id own_column = add(stage_rows[0], imm(StagedColumnsVector));
+            const std::array<std::pair<Id, Id>, 6> stores{{
+                {stage_rows[0], inputs[0]},
+                {stage_rows[1], inputs[1]},
+                {add(stage_rows[0], imm(1)), inputs[2]},
+                {add(stage_rows[1], imm(1)), inputs[3]},
+                {own_column, inputs[4]},
+                {add(own_column, imm(1)), inputs[5]},
+            }};
+            for (const auto& [vector, value] : stores) {
+                ctx.StoreShared(ctx.OpAccessChain(stage_u32, ctx.software_hmma_stage, vector, t),
+                                value);
+            }
+            SubgroupBarrier(ctx);
+        }
         // Unrolling a K=8 group lets its shuffles overlap, which latency-bound small dispatches
         // need; unrolling all of K=16 raises register pressure and slows large dispatches.
-        const auto emit_group = [&](auto pick) {
+        const auto emit_group = [&](auto pick, Id group) {
+            std::array<Id, 2> rows{}, columns{};
+            if (staged) {
+                const auto load = [&](Id vector) {
+                    return ctx.LoadShared(ctx.U32[4],
+                                          ctx.OpAccessChain(stage_u32x4, ctx.software_hmma_stage,
+                                                            add(vector, group)));
+                };
+                for (u32 i = 0; i < 2; ++i) {
+                    rows[i] = load(stage_rows[i]);
+                    columns[i] = load(stage_columns[i]);
+                }
+            }
             for (u32 component = 0; component < 4; ++component) {
-                const Id b = pick(inputs[4], inputs[5]);
+                const Id b = staged ? Id{} : pick(inputs[4], inputs[5]);
                 std::array<Id, 2> bs;
                 for (u32 col = 0; col < 2; ++col)
-                    bs[col] = unpack(ctx.OpGroupNonUniformShuffle(
-                        u32ty, imm(3), b, add(b_base, imm(component + col * 4))));
+                    bs[col] = unpack(staged ? ctx.OpCompositeExtract(u32ty, columns[col], component)
+                                            : ctx.OpGroupNonUniformShuffle(
+                                                  u32ty, imm(3), b,
+                                                  add(b_base, imm(component + col * 4))));
                 for (u32 row = 0; row < 2; ++row) {
-                    const Id as = unpack(ctx.OpGroupNonUniformShuffle(
-                        u32ty, imm(3), pick(inputs[row], inputs[row + 2]),
-                        add(a_base, imm(component))));
+                    const Id as = unpack(
+                        staged ? ctx.OpCompositeExtract(u32ty, rows[row], component)
+                               : ctx.OpGroupNonUniformShuffle(u32ty, imm(3),
+                                                              pick(inputs[row], inputs[row + 2]),
+                                                              add(a_base, imm(component))));
                     for (u32 col = 0; col < 2; ++col) {
                         Id value = ctx.OpLoad(f32ty, accumulators[row * 2 + col]);
                         for (u32 half = 0; half < 2; ++half) {
@@ -370,7 +525,7 @@ void DefineSoftwareMatrixFunctions(EmitContext& ctx, const IR::Program& program)
                 ctx.OpStore(accumulator, round_half(ctx.OpLoad(f32ty, accumulator)));
         };
         if (variant == 0) {
-            emit_group([](Id low, Id) { return low; });
+            emit_group([](Id low, Id) { return low; }, imm(0));
         } else {
             const Id header = ctx.OpLabel(), body = ctx.OpLabel(), next = ctx.OpLabel(),
                      end = ctx.OpLabel();
@@ -382,12 +537,17 @@ void DefineSoftwareMatrixFunctions(EmitContext& ctx, const IR::Program& program)
             ctx.OpBranchConditional(more, body, end);
             ctx.AddLabel(body);
             const Id upper = ctx.OpIEqual(ctx.U1, group, imm(1));
-            emit_group([&](Id low, Id high) { return ctx.OpSelect(u32ty, upper, high, low); });
+            emit_group([&](Id low, Id high) { return ctx.OpSelect(u32ty, upper, high, low); },
+                       group);
             ctx.OpBranch(next);
             ctx.AddLabel(next);
             ctx.OpStore(counter, add(group, imm(1)));
             ctx.OpBranch(header);
             ctx.AddLabel(end);
+        }
+        if (staged) {
+            // The next call's stores must not overtake this call's loads.
+            SubgroupBarrier(ctx);
         }
         std::array<Id, 2> packed;
         for (u32 row = 0; row < 2; ++row)

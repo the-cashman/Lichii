@@ -5175,20 +5175,20 @@ void EmitX64::EmitVectorSignedSaturatedShiftLeft64(EmitContext& ctx, IR::Inst* i
 
 template<typename T>
     requires std::is_signed_v<T>
-static bool VectorSignedSaturatedShiftLeftUnsigned(VectorArray<T>& dst, const VectorArray<T>& data, u8 shift_amount) {
+static bool VectorSignedSaturatedShiftLeftUnsigned(VectorArray<std::make_unsigned_t<T>>& dst, const VectorArray<T>& data, u8 shift_amount) {
     using U = std::make_unsigned_t<T>;
     bool qc_flag = false;
     for (size_t i = 0; i < dst.size(); i++) {
-        auto const element = data[i];
-        auto const shifted = U(element) << U(T(shift_amount));
-        auto const shifted_test = shifted >> U(T(shift_amount));
-        auto result = 0;
-        if (element > 0 && shifted_test != U(element))
-            result = T((std::numeric_limits<U>::max)());
-        if (element > 0 && shifted_test == U(element))
-            result = shifted;
-        qc_flag |= element < 0 || (element > 0 && shifted_test != U(element));
-        dst[i] = result;
+        const T element = data[i];
+        if (element < 0) {
+            dst[i] = 0;
+            qc_flag = true;
+            continue;
+        }
+        const U shifted = static_cast<U>(static_cast<U>(element) << shift_amount);
+        const bool overflow = (shifted >> shift_amount) != static_cast<U>(element);
+        dst[i] = overflow ? (std::numeric_limits<U>::max)() : shifted;
+        qc_flag |= overflow;
     }
     return qc_flag;
 }

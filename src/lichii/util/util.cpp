@@ -9,9 +9,10 @@
 #include "applets/qt_profile_select.h"
 #include "core/frontend/applets/profile_select.h"
 #include "core/hle/service/acc/profile_manager.h"
+#include "lichii/spotlight/theme.h"
+#include "lichii/util/util.h"
 #include "qt_common/config/uisettings.h"
 #include "qt_common/qt_common.h"
-#include "lichii/util/util.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -26,9 +27,29 @@ QFont GetMonospaceFont() {
     return font;
 }
 
+bool RunningUnderGamescope() {
+    static const bool gamescope =
+        !qEnvironmentVariableIsEmpty("GAMESCOPE_WAYLAND_DISPLAY") ||
+        qEnvironmentVariable("XDG_CURRENT_DESKTOP")
+            .split(u':')
+            .contains(QStringLiteral("gamescope"), Qt::CaseInsensitive);
+    return gamescope;
+}
+
 QIcon MenuIcon(const char* name) {
     QIcon icon;
-    if (UISettings::values.theme != "lichii") {
+    if (!UISettings::IsLichiiTheme()) {
+        return icon;
+    }
+    if (Spotlight::IsLight()) {
+        const auto path = QStringLiteral(":/lichii/icons/menu_%1%2.png");
+        for (const qreal ratio : {1.0, 2.0}) {
+            QPixmap mask(
+                path.arg(QLatin1String(name), ratio == 2.0 ? QStringLiteral("@2x") : QString{}));
+            mask.setDevicePixelRatio(ratio);
+            icon.addPixmap(Spotlight::TintPixmap(mask, Spotlight::Color::TextMuted()));
+            icon.addPixmap(Spotlight::TintPixmap(mask, Spotlight::Color::MenuInk()), QIcon::Active);
+        }
         return icon;
     }
     icon.addFile(QStringLiteral(":/lichii/icons/menu_%1.png").arg(QLatin1String(name)));

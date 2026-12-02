@@ -102,7 +102,12 @@ Loader::ResultStatus NAX::Parse(std::string_view path) {
     if (header->magic != Common::MakeMagic('N', 'A', 'X', '0')) {
         return Loader::ResultStatus::ErrorBadNAXHeader;
     }
-    if (file->GetSize() < NAX_HEADER_PADDING_SIZE + header->file_size) {
+    const auto held = file->GetHeldSize();
+    if (held < NAX_HEADER_PADDING_SIZE || header->file_size > held - NAX_HEADER_PADDING_SIZE) {
+        LOG_WARNING(Loader,
+                    "Refused the NAX file {}: it declares {} bytes after its header, the file "
+                    "holds {} in all",
+                    GetLogName(*file), header->file_size, held);
         return Loader::ResultStatus::ErrorIncorrectNAXFileSize;
     }
 

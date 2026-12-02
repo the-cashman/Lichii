@@ -42,6 +42,7 @@ INSPECTABLE = {".zip", ".rar", ".7z", ".ips", ".ips32", ".pchtxt"}
 CDN_HOST = re.compile(r"(?:files2?|archive|filecache[0-9]{1,3})\.gamebanana\.com")
 REDIRECT = (301, 302, 303, 307, 308)
 KIRBY_ORIGINAL = "01004D300C5AE000"
+KIRBY_EDITION = "04004D300C5AE001"
 KIRBY_EDITION_SPLIT = "2025-08-27T00:00:00Z"
 KIRBY_SWITCH_1 = re.compile(rf"(?<![A-Z0-9])(?:switch[ _-]*1|{KIRBY_ORIGINAL})(?![A-Z0-9])", re.IGNORECASE)
 GAMES = {
@@ -64,6 +65,7 @@ GAMES = {
     "01001F5010DFA000": ("Pokémon Legends: Arceus", 15053),
     "0100F43008C44000": ("Pokémon Legends: Z-A", 23582),
     KIRBY_ORIGINAL: ("Kirby and the Forgotten Land", 15908),
+    KIRBY_EDITION: ("Kirby and the Forgotten Land - Nintendo Switch 2 Edition", 15908),
 }
 SWITCH_2 = re.compile(r"(?<![A-Z0-9])(?:switch[ _-]*2|nsw?2|sw2|nx2)(?![A-Z0-9])", re.IGNORECASE)
 WII_U = re.compile(r"(?<![A-Z0-9])(?:wii[ _-]*u|cemu)(?![A-Z0-9])", re.IGNORECASE)
@@ -187,12 +189,25 @@ class Upstream:
             data = response.read(2 * MIB + 1)
         if len(data) > 2 * MIB:
             raise ImportFailure(f"{endpoint}: JSON response exceeds 2 MiB")
-        if not data.strip() or content_type != "application/json" or data.lstrip().startswith(b"<"):
+        body = data.lstrip()
+        if not body or content_type != "application/json" or body.startswith(b"<"):
             ordinary = False
             if missing_ok and content_type == "text/html":
-                page = endpoint.removeprefix("/Mod/").removesuffix("/ProfilePage")
-                ordinary = ordinary_profile_html(data, f"{ORIGIN}/mods/{page}")
-            if missing_ok and (not data.strip() or ordinary):
+                match = re.fullmatch(r"/Mod/([1-9][0-9]{0,18})/ProfilePage", endpoint)
+                if match:
+                    page = f"{ORIGIN}/mods/{match[1]}"
+                    if body.startswith(b"{"):
+                        try:
+                            value = json_object(data, endpoint)
+                        except ImportFailure:
+                            value = {}
+                        if (positive_int(value.get("_idRow")) == int(match[1])
+                                and value.get("_sProfileUrl") == page):
+                            write_cache(path, data)
+                            return value
+                    else:
+                        ordinary = ordinary_profile_html(data, page)
+            if missing_ok and (not body or ordinary):
                 reason = "ordinary HTML profile page" if ordinary else "empty response"
                 print(f"{endpoint}: {reason} instead of JSON, skipped", file=sys.stderr)
                 write_cache(path, b"null")
@@ -424,9 +439,11 @@ def mod_entry(profile, mod_id, game_id, inspector, title_id):
     tags = " ".join(single_line(row(tag).get("_sName") if isinstance(tag, dict) else tag, 80)
                     for tag in tags) if isinstance(tags, list) else ""
     edition_labels = f"{name} {tagline} {category} {parent_category} {tags}"
-    kirby_original_listing = title_id == KIRBY_ORIGINAL and bool(
+    kirby_original_listing = title_id in (KIRBY_ORIGINAL, KIRBY_EDITION) and bool(
         KIRBY_SWITCH_1.search(f"{edition_labels} {description}")
     )
+    if title_id == KIRBY_EDITION and (kirby_original_listing or not SWITCH_2.search(name)):
+        return None
     wrong_editions = []
     if title_id.startswith("0100"):
         wrong_editions.append(SWITCH_2)
@@ -457,6 +474,8 @@ def mod_entry(profile, mod_id, game_id, inspector, title_id):
         file_description = plain_text(item.get("_sDescription"), 240)
         if (any(pattern.search(file["name"]) for pattern in wrong_editions)
                 or (SWITCH_2 in wrong_editions and SWITCH_2_ONLY.search(file_description))
+                or (title_id == KIRBY_EDITION
+                    and KIRBY_SWITCH_1.search(f"{file['name']} {file_description}"))
                 or (title_id == KIRBY_ORIGINAL and not kirby_original_listing
                     and file["uploaded_at"] >= KIRBY_EDITION_SPLIT
                     and not KIRBY_SWITCH_1.search(f"{file['name']} {file_description}"))):

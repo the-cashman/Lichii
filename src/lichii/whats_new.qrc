@@ -1,0 +1,10 @@
+<!--
+SPDX-License-Identifier: GPL-2.0-or-later
+-->
+
+<RCC>
+    <qresource prefix="/whats-new">
+        <file alias="releases.json">../../dist/whats-new/releases.json</file>
+        <file alias="next.json">../../dist/whats-new/next.json</file>
+    </qresource>
+</RCC>

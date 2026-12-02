@@ -87,7 +87,11 @@ constexpr FS::FileAccessMode ModeFlagsToFileAccessMode(OpenMode mode) {
 
 } // Anonymous namespace
 
-RealVfsFilesystem::RealVfsFilesystem() : VfsFilesystem(nullptr) {}
+RealVfsFilesystem::RealVfsFilesystem() : RealVfsFilesystem(MaxOpenFiles()) {}
+
+RealVfsFilesystem::RealVfsFilesystem(std::size_t max_open_files_)
+    : VfsFilesystem(nullptr), max_open_files(max_open_files_) {}
+
 RealVfsFilesystem::~RealVfsFilesystem() {
     in_dtor = true;
 }
@@ -327,8 +331,7 @@ void RealVfsFilesystem::DropReference(FileReference& reference) {
 
     // Close the file.
     if (reference.file) {
-        reference.file.reset();
-        num_open_files--;
+        CloseFileLocked(reference);
     }
 }
 
@@ -342,13 +345,31 @@ void RealVfsFilesystem::CloseReferenceLocked(FileReference& reference) {
         return;
     }
     RemoveReferenceFromListLocked(reference);
-    reference.file.reset();
-    num_open_files--;
+    CloseFileLocked(reference);
     InsertReferenceIntoListLocked(reference);
 }
 
+void RealVfsFilesystem::CloseFileLocked(FileReference& reference) {
+    if (reference.wrote) {
+        const bool had_error = reference.file->HasError();
+        if (!reference.file->Close() || had_error) {
+            reference.pending_close_error = true;
+            for (const auto& observer : writeback_observers) {
+                if (IsWithinRoot(observer.path, reference.path)) {
+                    if (const auto failed = observer.failed.lock()) {
+                        failed->store(true);
+                    }
+                }
+            }
+        }
+    }
+    reference.file.reset();
+    reference.wrote = false;
+    num_open_files--;
+}
+
 void RealVfsFilesystem::EvictSingleReferenceLocked() {
-    if (num_open_files < MaxOpenFiles() || open_references.empty()) {
+    if (num_open_files < max_open_files || open_references.empty()) {
         return;
     }
 
@@ -446,7 +467,19 @@ std::size_t RealVfsFile::Write(const u8* data, std::size_t length, std::size_t o
     if (!reference->file || !reference->file->Seek(static_cast<s64>(offset))) {
         return 0;
     }
-    return reference->file->WriteSpan(std::span{data, length});
+    const auto written = reference->file->WriteSpan(std::span{data, length});
+    reference->wrote |= written != 0;
+    return written;
+}
+
+bool RealVfsFile::Flush() {
+    if (!IsWritable()) {
+        return true;
+    }
+    std::scoped_lock lk{base.list_lock};
+    const bool close_failed = std::exchange(reference->pending_close_error, false);
+    const bool flushed = !reference->file || (reference->file->Flush() && !reference->file->HasError());
+    return flushed && !close_failed;
 }
 
 bool RealVfsFile::Rename(std::string_view name) {
@@ -517,6 +550,15 @@ RealVfsDirectory::RealVfsDirectory(RealVfsFilesystem& base_, const std::string& 
 }
 
 RealVfsDirectory::~RealVfsDirectory() = default;
+
+std::shared_ptr<const std::atomic_bool> RealVfsDirectory::WatchWritebackErrors() {
+    auto failed = std::make_shared<std::atomic_bool>(false);
+    std::scoped_lock lk{base.list_lock};
+    std::erase_if(base.writeback_observers,
+                  [](const auto& observer) { return observer.failed.expired(); });
+    base.writeback_observers.push_back({path, failed});
+    return failed;
+}
 
 VirtualFile RealVfsDirectory::GetFileRelative(std::string_view relative_path) const {
     const auto full_path = FS::SanitizePath(path + '/' + std::string(relative_path));

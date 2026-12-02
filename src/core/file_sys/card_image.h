@@ -108,6 +108,7 @@ public:
 
     bool HasProgramNCA() const;
     VirtualFile GetProgramNCAFile() const;
+    VirtualDir GetProgramExeFS() const;
     const std::vector<std::shared_ptr<NCA>>& GetNCAs() const;
     std::shared_ptr<NCA> GetNCAByType(NCAContentType type) const;
     VirtualFile GetNCAFileByType(NCAContentType type) const;

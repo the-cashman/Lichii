@@ -1,0 +1,159 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: danieljesus <danieljesus@users.noreply.github.com>
+Date: Fri, 20 Nov 2026 22:54:32 +0100
+Subject: [PATCH 4/4] Convert modules that use cooperative matrices to the MSL
+ version they need.
+
+A device may keep an MSL version below 3.1 for its shaders (a build with
+MVK_USE_MSL_2_4, for instance), while SPIRV-Cross needs MSL 3.1 for
+cooperative matrices. SPIRVToMSLConversionOptions now carries the MSL
+version to convert a module that declares the CooperativeMatrixKHR
+capability with, set where the device supports cooperative matrices.
+Only such modules are converted to it, and the library compiled from one
+uses the matching Metal language version (SPIRVToMSLConversionResultInfo
+records the MSL version a module was converted to). Every other module
+keeps the device's MSL version and compiles as before.
+
+---
+ MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm    | 18 +++++++++++++-----
+ .../MoltenVK/GPUObjects/MVKShaderModule.mm     |  8 ++++++++
+ .../SPIRVToMSLConverter.cpp                    | 14 +++++++++++++-
+ .../SPIRVToMSLConverter.h                      |  7 +++++++
+ 4 files changed, 41 insertions(+), 6 deletions(-)
+
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+index 071ff71b..7ffd0008 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+@@ -2017,6 +2017,9 @@ static void addCommonImplicitBuffersToShaderConfig(SPIRVToMSLConversionConfigura
+ 	auto& mtlFeats = getMetalFeatures();
+ 	auto& mvkCfg = getMVKConfig();
+     shaderConfig.options.mslOptions.msl_version = mtlFeats.mslVersion;
++	shaderConfig.options.cooperativeMatrixMSLVersion = (mtlFeats.cooperativeMatrix
++														 ? SPIRV_CROSS_NAMESPACE::CompilerMSL::Options::make_msl_version(3, 1)
++														 : 0);
+     shaderConfig.options.mslOptions.texel_buffer_texture_width = mtlFeats.maxTextureDimension;
+     shaderConfig.options.mslOptions.r32ui_linear_texture_alignment = (uint32_t)_device->getVkFormatTexelBufferAlignment(VK_FORMAT_R32_UINT, this);
+ 	shaderConfig.options.mslOptions.texture_buffer_native = true;
+@@ -2459,6 +2462,9 @@ static void addCommonImplicitBuffersToShaderConfig(SPIRVToMSLConversionConfigura
+ 	shaderConfig.options.entryPointName = pCreateInfo->stage.pName;
+ 	shaderConfig.options.entryPointStage = spv::ExecutionModelGLCompute;
+     shaderConfig.options.mslOptions.msl_version = mtlFeats.mslVersion;
++	shaderConfig.options.cooperativeMatrixMSLVersion = (mtlFeats.cooperativeMatrix
++														 ? SPIRV_CROSS_NAMESPACE::CompilerMSL::Options::make_msl_version(3, 1)
++														 : 0);
+     shaderConfig.options.mslOptions.texel_buffer_texture_width = mtlFeats.maxTextureDimension;
+     shaderConfig.options.mslOptions.r32ui_linear_texture_alignment = (uint32_t)_device->getVkFormatTexelBufferAlignment(VK_FORMAT_R32_UINT, this);
+ 	shaderConfig.options.mslOptions.texture_buffer_native = true;
+@@ -2948,7 +2954,8 @@ void serialize(Archive & archive, SPIRVToMSLConversionOptions& opt) {
+ 				opt.tessPatchKind,
+ 				opt.numTessControlPoints,
+ 				opt.shouldFlipVertexY,
+-				opt.shouldFixupClipSpace);
++				opt.shouldFixupClipSpace,
++				opt.cooperativeMatrixMSLVersion);
+ 	}
+ 
+ 	template<class Archive>
+@@ -2997,7 +3004,8 @@ void serialize(Archive & archive, SPIRVToMSLConversionResultInfo& scr) {
+ 				scr.needsInputThreadgroupMem,
+ 				scr.needsDispatchBaseBuffer,
+ 				scr.needsViewRangeBuffer,
+-				scr.usesPhysicalStorageBufferAddressesCapability);
++				scr.usesPhysicalStorageBufferAddressesCapability,
++				scr.mslVersion);
+ 	}
+ 
+ 	template<class Archive>
+@@ -3149,12 +3157,12 @@ void mvkValidateCeralArchiveDefinitions() {
+ 	missingBytes += mvkValidateCerealArchiveSize<SPIRV_CROSS_NAMESPACE::MSLConstexprSampler>();
+ 	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVWorkgroupSizeDimension>(3);
+ 	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVEntryPoint>(20);						// Contains string
+-	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionOptions>(23);			// Contains string
++	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionOptions>(27);			// Contains string
+ 	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLShaderInterfaceVariable>(3);
+ 	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLResourceBinding>(2);
+ 	missingBytes += mvkValidateCerealArchiveSize<mvk::DescriptorBinding>();
+-	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionConfiguration>(103);	// Contains collection
+-	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionResultInfo>(42);		// Contains collection
++	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionConfiguration>(107);	// Contains collection
++	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionResultInfo>(38);		// Contains collection
+ 	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLSpecializationMacroInfo>(22);			// Contains string
+ 	missingBytes += mvkValidateCerealArchiveSize<MVKShaderModuleKey>();
+ 	missingBytes += mvkValidateCerealArchiveSize<MVKCompressor<std::string>>(20);				// Contains collection
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKShaderModule.mm b/MoltenVK/MoltenVK/GPUObjects/MVKShaderModule.mm
+index a75dfb68..1fe881e4 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKShaderModule.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKShaderModule.mm
+@@ -565,6 +565,14 @@ static uint32_t getWorkgroupDimensionSize(const SPIRVWorkgroupSizeDimension& wgD
+ 			@autoreleasepool {
+ 				auto mtlCompileOptions = getDevice()->getMTLCompileOptions(shaderConversionResults.entryPoint.fpFastMathFlags,
+ 																		   shaderConversionResults.isPositionInvariant);
++				// A module converted to a higher MSL version than the device's (cooperative matrices).
++				if (shaderConversionResults.mslVersion >= SPIRV_CROSS_NAMESPACE::CompilerMSL::Options::make_msl_version(3, 1)) {
++					if (@available(macOS 14.0, iOS 17.0, tvOS 17.0, *)) {
++						if (mtlCompileOptions.languageVersion < MTLLanguageVersion3_1) {
++							mtlCompileOptions.languageVersion = MTLLanguageVersion3_1;
++						}
++					}
++				}
+ 				if (!specializationMacroDef.empty()) {
+ 					size_t macro_count = specializationMacroDef.size();
+ 					NSString *macro_names[macro_count];
+diff --git a/MoltenVKShaderConverter/MoltenVKShaderConverter/SPIRVToMSLConverter.cpp b/MoltenVKShaderConverter/MoltenVKShaderConverter/SPIRVToMSLConverter.cpp
+index dabc640a..35e6e4c9 100644
+--- a/MoltenVKShaderConverter/MoltenVKShaderConverter/SPIRVToMSLConverter.cpp
++++ b/MoltenVKShaderConverter/MoltenVKShaderConverter/SPIRVToMSLConverter.cpp
+@@ -54,6 +54,7 @@ MVK_PUBLIC_SYMBOL bool SPIRVToMSLConversionOptions::matches(const SPIRVToMSLConv
+ 	if (numTessControlPoints != other.numTessControlPoints) { return false; }
+ 	if (shouldFlipVertexY != other.shouldFlipVertexY) { return false; }
+ 	if (shouldFixupClipSpace != other.shouldFixupClipSpace) { return false; }
++	if (cooperativeMatrixMSLVersion != other.cooperativeMatrixMSLVersion) { return false; }
+ 	return true;
+ }
+ 
+@@ -295,7 +296,18 @@ MVK_PUBLIC_SYMBOL bool SPIRVToMSLConverter::convert(SPIRVToMSLConversionConfigur
+ 
+ 		// Establish the MSL options for the compiler
+ 		// This needs to be done in two steps...for CompilerMSL and its superclass.
+-		pMSLCompiler->set_msl_options(shaderConfig.options.mslOptions);
++		// A module that uses cooperative matrices may need a higher MSL version than the others.
++		auto mslOpts = shaderConfig.options.mslOptions;
++		if (shaderConfig.options.cooperativeMatrixMSLVersion > mslOpts.msl_version) {
++			for (auto cap : pMSLCompiler->get_declared_capabilities()) {
++				if (cap == CapabilityCooperativeMatrixKHR) {
++					mslOpts.msl_version = shaderConfig.options.cooperativeMatrixMSLVersion;
++					break;
++				}
++			}
++		}
++		pMSLCompiler->set_msl_options(mslOpts);
++		conversionResult.resultInfo.mslVersion = mslOpts.msl_version;
+ 
+ 		auto scOpts = pMSLCompiler->get_common_options();
+ 		scOpts.vertex.flip_vert_y = shaderConfig.options.shouldFlipVertexY;
+diff --git a/MoltenVKShaderConverter/MoltenVKShaderConverter/SPIRVToMSLConverter.h b/MoltenVKShaderConverter/MoltenVKShaderConverter/SPIRVToMSLConverter.h
+index d7d20558..02189c44 100644
+--- a/MoltenVKShaderConverter/MoltenVKShaderConverter/SPIRVToMSLConverter.h
++++ b/MoltenVKShaderConverter/MoltenVKShaderConverter/SPIRVToMSLConverter.h
+@@ -43,6 +43,12 @@ namespace mvk {
+ 		spv::ExecutionModel entryPointStage = spv::ExecutionModelMax;
+ 		spv::ExecutionMode tessPatchKind = spv::ExecutionModeMax;
+ 		uint32_t numTessControlPoints = 0;
++		/**
++		 * The MSL version to convert a module that declares the CooperativeMatrixKHR capability with,
++		 * when higher than mslOptions.msl_version, or zero if cooperative matrices are not supported.
++		 * This allows a device to keep a lower MSL version for its other shaders.
++		 */
++		uint32_t cooperativeMatrixMSLVersion = 0;
+ 		bool shouldFlipVertexY = true;
+ 		bool shouldFixupClipSpace = false;
+ 
+@@ -260,6 +266,7 @@ namespace mvk {
+ 		bool needsDispatchBaseBuffer = false;
+ 		bool needsViewRangeBuffer = false;
+ 		bool usesPhysicalStorageBufferAddressesCapability = false;
++		uint32_t mslVersion = 0;	/**< The MSL version the module was converted to. */
+ 		std::map<uint32_t, MSLSpecializationMacroInfo> specializationMacros;
+ 
+ 	} SPIRVToMSLConversionResultInfo;

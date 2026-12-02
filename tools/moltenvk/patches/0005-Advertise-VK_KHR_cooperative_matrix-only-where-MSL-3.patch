@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: danieljesus <danieljesus@users.noreply.github.com>
+Date: Fri, 20 Nov 2026 22:52:19 +0100
+Subject: [PATCH 3/4] Advertise VK_KHR_cooperative_matrix only where MSL 3.1 is
+ available.
+
+SPIRV-Cross converts cooperative matrices to MSL simdgroup matrices and
+requires MSL 3.1 to do so. The feature was enabled on every Apple7 GPU,
+so on macOS 13 and iOS 16, where Metal offers MSL 3.0 at most, a shader
+using it failed to convert. Require the OS versions that introduced
+MSL 3.1.
+
+The extension itself was advertised wherever the OS met its minimum
+version, including on GPUs and OS versions where the feature is off.
+Disable it there, as for the other extensions that depend on a Metal
+feature.
+
+---
+ MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
+index 848a779a..e35a992b 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
+@@ -2546,7 +2546,8 @@
+ 		_metalFeatures.samplerClampToBorder = !MVK_TVOS || mvkOSVersionIsAtLeast(16.0);
+ 		_metalFeatures.samplerMirrorClampToEdge = !MVK_TVOS || mvkOSVersionIsAtLeast(16.0);
+ 		_metalFeatures.simdReduction = true;
+-		_metalFeatures.cooperativeMatrix = true;
++		// SPIRV-Cross converts cooperative matrices to MSL 3.1 simdgroup matrices.
++		_metalFeatures.cooperativeMatrix = mvkOSVersionIsAtLeast(14.0, 17.0, 1.0);
+ 	}
+ 
+ 	if (supportsMTLGPUFamily(Apple10)) {
+@@ -3447,6 +3448,9 @@ static uint32_t mvkGetEntryProperty(io_registry_entry_t entry, CFStringRef prope
+ 	if (!_metalFeatures.maximalReconvergence) {
+ 		pWritableExtns->vk_KHR_shader_maximal_reconvergence.enabled = false;
+ 	}
++	if (!_metalFeatures.cooperativeMatrix) {
++		pWritableExtns->vk_KHR_cooperative_matrix.enabled = false;
++	}
+ 	if (!_metalFeatures.quadControlFlow || !_metalFeatures.quadPermute) {
+ 		pWritableExtns->vk_KHR_shader_quad_control.enabled = false;
+ 	}

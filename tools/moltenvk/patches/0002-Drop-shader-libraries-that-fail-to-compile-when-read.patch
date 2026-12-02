@@ -1,0 +1,77 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: danieljesus <danieljesus@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 11:10:47 +0100
+Subject: [PATCH 2/2] Drop shader libraries that fail to compile when reading
+ pipeline cache data.
+
+Pipeline cache data written before the previous change can hold a shader library whose MSL does
+not compile, and so can data from any MoltenVK whose Metal compiler accepted MSL that this one
+rejects. readData() compiled each library it read, and one failure failed vkCreatePipelineCache()
+for the whole cache, every time.
+
+A library that does not compile is now removed from the cache as it is read, and its compile
+error no longer counts against the pipeline cache when the read was otherwise successful. A
+warning says how many were dropped, and the cache is marked dirty so the next
+vkGetPipelineCacheData() writes it without them.
+---
+ MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm    | 18 +++++++++++++++++-
+ MoltenVK/MoltenVK/GPUObjects/MVKShaderModule.h |  3 +++
+ 2 files changed, 20 insertions(+), 1 deletion(-)
+
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+index 28872540..92f2903b 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+@@ -2733,6 +2733,11 @@ bool next() {
+ 		reader(pcUUID);			// Pipeline cache UUID
+ 		if ( !mvkAreEqual(pcUUID, dvcProps.pipelineCacheUUID, VK_UUID_SIZE) ) { return; }
+ 
++		// A shader library that does not compile is dropped from the cache, rather than failing the
++		// whole pipeline cache with its compile error. Data written before such libraries were
++		// left out of serialization can still hold one.
++		const VkResult resultBeforeLibraries = getConfigurationResult();
++		uint32_t droppedLibraryCount = 0;
+ 		bool done = false;
+ 		while ( !done ) {
+ 			reader(cacheEntryType);
+@@ -2755,7 +2760,12 @@ bool next() {
+ 					// Add the shader library to the staging cache.
+ 					MVKShaderLibraryCache* slCache = getShaderLibraryCache(smKey);
+ 					addPerformanceInterval(getPerformanceStats().pipelineCache.readPipelineCache, startTime);
+-					slCache->addShaderLibrary(&shaderConversionConfig, resultInfo, compressedMSL);
++					MVKShaderLibrary* shLib = slCache->addShaderLibrary(&shaderConversionConfig, resultInfo, compressedMSL);
++					if ( !shLib->isCompiled() ) {
++						slCache->_shaderLibraries.pop_back();
++						shLib->destroy();
++						droppedLibraryCount++;
++					}
+ 
+ 					break;
+ 				}
+@@ -2766,6 +2776,12 @@ bool next() {
+ 				}
+ 			}
+ 		}
++		if (droppedLibraryCount) {
++			// Only the compile errors of the dropped libraries were reported since the read began.
++			if (resultBeforeLibraries == VK_SUCCESS) { clearConfigurationResult(); }
++			MVKLogWarn("Dropped %u shader libraries from pipeline cache data because their MSL did not compile.", droppedLibraryCount);
++			markDirty();
++		}
+ 
+ 	} catch (cereal::Exception& ex) {
+ 		setConfigurationResult(reportError(VK_ERROR_INITIALIZATION_FAILED, "Error reading pipeline cache data: %s", ex.what()));
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKShaderModule.h b/MoltenVK/MoltenVK/GPUObjects/MVKShaderModule.h
+index c76c3d12..a8e9ad25 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKShaderModule.h
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKShaderModule.h
+@@ -91,6 +91,9 @@ class MVKShaderLibrary : public MVKBaseDeviceObject {
+ 
+ public:
+ 
++	/** Returns whether the MSL of this library compiled into a Metal library. */
++	bool isCompiled() const { return _mtlLibrary != nil; }
++
+ 	/** Returns the Vulkan API opaque object controlling this object. */
+ 	MVKVulkanAPIObject* getVulkanAPIObject() override { return _owner->getVulkanAPIObject(); };
+ 

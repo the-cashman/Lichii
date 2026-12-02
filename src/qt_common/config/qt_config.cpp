@@ -75,6 +75,19 @@ void QtConfig::SaveAllValues() {
     SaveQtValues();
 }
 
+bool QtConfig::IsAutoGraphicsPreset() {
+    BeginGroup(Settings::TranslateCategory(Settings::Category::Ui));
+    const bool enabled = ReadBooleanSetting("spotlight_auto_graphics_preset", false);
+    EndGroup();
+    return enabled;
+}
+
+void QtConfig::SetAutoGraphicsPreset(bool enabled) {
+    BeginGroup(Settings::TranslateCategory(Settings::Category::Ui));
+    WriteBooleanSetting("spotlight_auto_graphics_preset", enabled);
+    EndGroup();
+}
+
 void QtConfig::SaveLastSeenRelease(u32 build) {
     UISettings::values.last_seen_release = build;
     BeginGroup(Settings::TranslateCategory(Settings::Category::Ui));

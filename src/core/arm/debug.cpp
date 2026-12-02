@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cstring>
+#include <span>
 
 #include "common/demangle.h"
 #include "core/arm/debug.h"
@@ -84,7 +85,8 @@ constexpr std::array<u64, 2> SegmentBases{
     0x7100000000ULL,
 };
 
-void SymbolicateBacktrace(Kernel::KProcess* process, std::vector<BacktraceEntry>& out) {
+void SymbolicateBacktraces(Kernel::KProcess* process,
+                            std::span<std::vector<BacktraceEntry>> backtraces) {
     auto modules = FindModules(process);
 
     const bool is_64 = process->Is64Bit();
@@ -95,36 +97,42 @@ void SymbolicateBacktrace(Kernel::KProcess* process, std::vector<BacktraceEntry>
                                  Symbols::GetSymbols(module.first, process->GetMemory(), is_64));
     }
 
-    for (auto& entry : out) {
-        VAddr base = 0;
-        for (auto iter = modules.rbegin(); iter != modules.rend(); ++iter) {
-            const auto& module{*iter};
-            if (entry.original_address >= module.first) {
-                entry.module = module.second;
-                base = module.first;
-                break;
+    for (auto& out : backtraces) {
+        for (auto& entry : out) {
+            VAddr base = 0;
+            for (auto iter = modules.rbegin(); iter != modules.rend(); ++iter) {
+                const auto& module{*iter};
+                if (entry.original_address >= module.first) {
+                    entry.module = module.second;
+                    base = module.first;
+                    break;
+                }
             }
-        }
 
-        entry.offset = entry.original_address - base;
-        entry.address = SegmentBases[is_64] + entry.offset;
+            entry.offset = entry.original_address - base;
+            entry.address = SegmentBases[is_64] + entry.offset;
 
-        if (entry.module.empty()) {
-            entry.module = "unknown";
-        }
+            if (entry.module.empty()) {
+                entry.module = "unknown";
+            }
 
-        const auto symbol_set = symbols.find(entry.module);
-        if (symbol_set != symbols.end()) {
-            const auto symbol = Symbols::GetSymbolName(symbol_set->second, entry.offset);
-            if (symbol) {
-                entry.name = Common::DemangleSymbol(*symbol);
+            const auto symbol_set = symbols.find(entry.module);
+            if (symbol_set != symbols.end()) {
+                const auto symbol = Symbols::GetSymbolName(symbol_set->second, entry.offset);
+                if (symbol) {
+                    entry.name = Common::DemangleSymbol(*symbol);
+                }
             }
         }
     }
 }
 
-std::vector<BacktraceEntry> GetAArch64Backtrace(Kernel::KProcess* process,
-                                                const Kernel::Svc::ThreadContext& ctx) {
+void SymbolicateBacktrace(Kernel::KProcess* process, std::vector<BacktraceEntry>& out) {
+    SymbolicateBacktraces(process, std::span{&out, 1});
+}
+
+std::vector<BacktraceEntry> WalkAArch64(Kernel::KProcess* process,
+                                        const Kernel::Svc::ThreadContext& ctx) {
     std::vector<BacktraceEntry> out;
     auto& memory = process->GetMemory();
     auto pc = ctx.pc, lr = ctx.lr, fp = ctx.fp;
@@ -143,14 +151,18 @@ std::vector<BacktraceEntry> GetAArch64Backtrace(Kernel::KProcess* process,
         lr = memory.Read64(fp + 8);
         fp = memory.Read64(fp);
     }
-
-    SymbolicateBacktrace(process, out);
-
     return out;
 }
 
-std::vector<BacktraceEntry> GetAArch32Backtrace(Kernel::KProcess* process,
+std::vector<BacktraceEntry> GetAArch64Backtrace(Kernel::KProcess* process,
                                                 const Kernel::Svc::ThreadContext& ctx) {
+    std::vector<BacktraceEntry> out = WalkAArch64(process, ctx);
+    SymbolicateBacktrace(process, out);
+    return out;
+}
+
+std::vector<BacktraceEntry> WalkAArch32(Kernel::KProcess* process,
+                                        const Kernel::Svc::ThreadContext& ctx) {
     std::vector<BacktraceEntry> out;
     auto& memory = process->GetMemory();
     auto pc = ctx.pc, lr = ctx.lr, fp = ctx.fp;
@@ -169,9 +181,13 @@ std::vector<BacktraceEntry> GetAArch32Backtrace(Kernel::KProcess* process,
         lr = memory.Read32(fp + 4);
         fp = memory.Read32(fp);
     }
+    return out;
+}
 
+std::vector<BacktraceEntry> GetAArch32Backtrace(Kernel::KProcess* process,
+                                                const Kernel::Svc::ThreadContext& ctx) {
+    std::vector<BacktraceEntry> out = WalkAArch32(process, ctx);
     SymbolicateBacktrace(process, out);
-
     return out;
 }
 
@@ -361,6 +377,19 @@ std::vector<BacktraceEntry> GetBacktraceFromContext(Kernel::KProcess* process,
 std::vector<BacktraceEntry> GetBacktrace(const Kernel::KThread* thread) {
     Kernel::Svc::ThreadContext ctx = thread->GetContext();
     return GetBacktraceFromContext(thread->GetOwnerProcess(), ctx);
+}
+
+std::vector<std::vector<BacktraceEntry>> GetBacktraces(
+    Kernel::KProcess* process, std::span<const Kernel::KThread* const> threads) {
+    std::vector<std::vector<BacktraceEntry>> backtraces;
+    backtraces.reserve(threads.size());
+    for (const Kernel::KThread* const thread : threads) {
+        const Kernel::Svc::ThreadContext ctx = thread->GetContext();
+        backtraces.push_back(process->Is64Bit() ? WalkAArch64(process, ctx)
+                                                : WalkAArch32(process, ctx));
+    }
+    SymbolicateBacktraces(process, backtraces);
+    return backtraces;
 }
 
 } // namespace Core

@@ -45,6 +45,7 @@ public:
     // Common (Can be safely called on both types)
     VirtualFile GetRomFS() const;
     VirtualDir GetExeFS() const;
+    VirtualDir GetProgramExeFS() const;
 
     // Type 0 Only (Collection of NCAs + Certificate + Ticket + Meta XML)
     std::vector<std::shared_ptr<NCA>> GetNCAsCollapsed() const;

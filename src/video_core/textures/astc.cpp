@@ -18,6 +18,7 @@
 
 #include "common/alignment.h"
 #include "common/common_types.h"
+#include "common/scope_exit.h"
 #include <ranges>
 #include "video_core/textures/astc.h"
 #include "video_core/textures/workers.h"
@@ -2007,6 +2008,10 @@ void Decompress(std::span<const uint8_t> data, uint32_t width, uint32_t height, 
     Common::ThreadWorker& workers{GetThreadWorkers()};
 
     for (u32 z = 0; z < depth; ++z) {
+        // Also when queueing a row throws: the rows already queued use the caller's buffers.
+        SCOPE_EXIT {
+            workers.WaitForRequests();
+        };
         const u32 depth_offset = z * height * width * 4;
         for (u32 y_index = 0; y_index < rows; ++y_index) {
             auto decompress_stride = [data, width, height, block_width, block_height, output, rows,
@@ -2034,7 +2039,6 @@ void Decompress(std::span<const uint8_t> data, uint32_t width, uint32_t height, 
             };
             workers.QueueWork(std::move(decompress_stride));
         }
-        workers.WaitForRequests();
     }
 }
 

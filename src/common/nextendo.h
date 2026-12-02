@@ -47,8 +47,10 @@ constexpr std::string_view FriendsPath = "/api/friends";
 constexpr std::string_view PresencePath = "/api/presence";
 // Public, signed with GameCatalogKey (nextendo_game_catalog.h).
 constexpr std::string_view GameCatalogPath = "/service-catalog/v1/game-catalog";
-constexpr std::string_view Scopes = "identity game.matchmaking friends presence";
-// What a sign-in asks for after nextendo.network refuses the social scopes for the app.
+// nextrupees.user is the online service of Ocarina of Time on Switch 2 (nextendo_switch2.h).
+constexpr std::string_view Scopes = "identity game.matchmaking friends presence nextrupees.user";
+// What a sign-in asks for at least. When nextendo.network refuses scopes for the app, the next
+// sign-in leaves out the ones its refusal names, else every one beyond these.
 constexpr std::string_view OnlineScopes = "identity game.matchmaking";
 constexpr u16 CallbackPort = 47823;
 
@@ -93,6 +95,7 @@ struct Account {
 // True when the sign-in granted friends and presence. Older sign-ins didn't and need a new one;
 // online play works without them.
 bool HasSocialScopes(const Account& account);
+bool HasGrantedScope(const Account& account, std::string_view scope);
 
 constexpr u64 AnimalCrossingNewHorizons = 0x01006F8002326000;
 
@@ -209,7 +212,9 @@ struct SignInResult {
 // saved and the result has an error and an empty account; it also asks the server to revoke the new
 // refresh token, but only logs a failed revoke, so the token may stay valid there until it expires.
 // A session that a renewal signed out in the meantime (the site ended it, or refused its refresh
-// token) doesn't count: the new sign-in replaces it.
+// token) doesn't count: the new sign-in replaces it. A scope the app may not use makes the
+// authorize page fail without coming back to Lichii, so the sign-in checks the page first and
+// retries with OnlineScopes if it refuses the default scopes.
 SignInResult SignIn(std::string_view client_id, const Common::UUID& profile,
                     const std::function<void(const std::string&)>& open_url, std::stop_token stop);
 
@@ -321,5 +326,36 @@ struct ProfilePull {
 // the public GET /api/avatar, its picture, even an unchanged one when force is set. nullopt when
 // the profile signed in again or out meanwhile. Blocks on the request.
 std::optional<ProfilePull> PullProfile(std::string_view client_id, const UUID& profile, bool force);
+
+// Public: the player count of every game with Nextendo servers, as on the Status page.
+constexpr std::string_view OnlineCountsPath = "/api/online-counts";
+// With the friends scope: the players and lobbies of each game.
+constexpr std::string_view LiveStatusPath = "/api/status/live";
+
+struct OnlineGame {
+    std::string name;
+    // The titles that share the game's servers and count, such as Pokémon Scarlet and Violet.
+    std::vector<u64> titles;
+    u32 players{};
+};
+
+// /api/online-counts. nullopt when it isn't the expected JSON.
+std::optional<std::vector<OnlineGame>> ParseOnlineCounts(std::string_view body);
+// nullopt when nextendo.network can't be reached or is over the request budget. Blocks.
+std::optional<std::vector<OnlineGame>> FetchOnlineCounts(std::string_view client_id);
+
+struct LiveGame {
+    std::vector<u64> titles;
+    u32 lobbies{};
+    // The account's friends playing it.
+    std::vector<std::string> friends;
+};
+
+// /api/status/live's games. nullopt when it isn't the expected JSON.
+std::optional<std::vector<LiveGame>> ParseLiveStatus(std::string_view body);
+// nullopt unless the profile is signed in with the friends scope and nextendo.network answers.
+// Never drops the scope on a refusal: the counts alone still work. Blocks.
+std::optional<std::vector<LiveGame>> FetchLiveStatus(std::string_view client_id,
+                                                     const Common::UUID& profile);
 
 } // namespace Common::Nextendo

@@ -144,6 +144,10 @@ void ConfigureDebug::ApplyConfiguration() {
     Settings::values.gpu_log_level =
         static_cast<Settings::GpuLogLevel>(ui->gpu_log_level->currentIndex());
     Settings::values.gpu_log_shader_dumps = ui->gpu_log_shader_dumps->isChecked();
+    ApplyRuntimeState();
+}
+
+void ConfigureDebug::ApplyRuntimeState() {
     Debugger::ToggleConsole();
     Common::Log::Filter filter;
     filter.ParseFilterString(Settings::values.log_filter.GetValue());

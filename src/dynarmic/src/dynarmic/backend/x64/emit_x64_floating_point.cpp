@@ -1054,8 +1054,8 @@ void EmitX64::EmitFPRecipStepFused64(EmitContext& ctx, IR::Inst* inst) {
 /// 8-15   exact (!= 0)
 template<typename FPT>
 static u64 EmitFPRoundThunk(u64 input, FP::FPSR& fpsr, FP::FPCR fpcr, u32 extra_args) {
-    auto const exact = ((extra_args >> 16) & 0xff) != 0;
-    auto const rounding_mode = FP::RoundingMode((extra_args >> 8) & 0xff);
+    const bool exact = (extra_args >> 8) != 0;
+    const auto rounding_mode = FP::RoundingMode(extra_args & 0xff);
     return FP::FPRoundInt<FPT>(FPT(input), fpcr, rounding_mode, exact, fpsr);
 }
 
@@ -1065,8 +1065,8 @@ static void EmitFPRound(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, siz
     auto const round_imm = ConvertRoundingModeToX64Immediate(rounding_mode);
     if (fsize != 16 && code.HasHostFeature(HostFeature::SSE41) && round_imm && !exact) {
         fsize == 64
-            ? FPTwoOp<64>(code, ctx, inst, [&](Xbyak::Xmm result) { code.roundsd(result, result, *round_imm); })
-            : FPTwoOp<32>(code, ctx, inst, [&](Xbyak::Xmm result) { code.roundss(result, result, *round_imm); });
+            ? FPTwoOp<64>(code, ctx, inst, [&](Xbyak::Xmm result) { code.roundsd(result, result, *round_imm | 8); })
+            : FPTwoOp<32>(code, ctx, inst, [&](Xbyak::Xmm result) { code.roundss(result, result, *round_imm | 8); });
     } else {
         auto args = ctx.reg_alloc.GetArgumentInfo(inst);
         // See EmitFPRoundThunk
@@ -1526,12 +1526,13 @@ void EmitX64::EmitFPSingleToHalf(EmitContext& ctx, IR::Inst* inst) {
     const auto rounding_mode = static_cast<FP::RoundingMode>(args[1].GetImmediateU8());
     const auto round_imm = ConvertRoundingModeToX64Immediate(rounding_mode);
 
-    if (code.HasHostFeature(HostFeature::F16C) && !ctx.FPCR().AHP() && !ctx.FPCR().FZ16()) {
+    if (code.HasHostFeature(HostFeature::F16C) && round_imm &&
+        !ctx.FPCR().AHP() && !ctx.FPCR().FZ16() && !ctx.FPCR().DN()) {
         const Xbyak::Xmm result = ctx.reg_alloc.UseScratchXmm(code, args[0]);
 
-        if (ctx.FPCR().DN()) {
-            ForceToDefaultNaN<32>(code, result);
-        }
+        // F16C narrows four lanes. Only the low lane may contribute to FPSR here.
+        code.vxorps(xmm0, xmm0, xmm0);
+        code.vmovss(result, xmm0, result);
         code.vcvtps2ph(result, result, u8(*round_imm));
 
         ctx.reg_alloc.DefineValue(code, inst, result);

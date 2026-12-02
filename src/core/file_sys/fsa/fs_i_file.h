@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include "common/logging.h"
 #include "common/overflow.h"
 #include "core/file_sys/errors.h"
 #include "core/file_sys/fs_file.h"
@@ -139,22 +140,38 @@ private:
     }
 
     Result DoFlush() {
-        // Exists for SDK compatibiltity -- No need to flush file.
+        R_UNLESS(backend->Flush(), ResultUnknown);
         R_SUCCEED();
     }
 
+    // A failed write or resize is reported to the game. It used to succeed, so a game saving to a
+    // full host disk believed the save had landed while the file stayed empty, and its previous
+    // save, already deleted to make room, was gone at the next boot.
     Result DoWrite(s64 offset, const void* buffer, size_t size, const WriteOption& option) {
+        const auto old_size = backend->GetSize();
         const std::size_t written = backend->Write(static_cast<const u8*>(buffer), size, offset);
-
-        ASSERT_MSG(written == size,
-                   "Could not write all bytes to file (requested={:016X}, actual={:016X}).", size,
-                   written);
-
+        if (written != size) {
+            LOG_ERROR(Service_FS, "Wrote {:#x} of {:#x} bytes at {:#x} in {}", written, size,
+                      offset, backend->GetFullPath());
+            // Only a write past the end needs room on the host disk.
+            R_UNLESS(offset + static_cast<s64>(size) <= static_cast<s64>(old_size),
+                     ResultNotEnoughFreeSpace);
+            R_THROW(ResultUnknown);
+        }
+        if (option.HasFlushFlag()) {
+            R_RETURN(this->DoFlush());
+        }
         R_SUCCEED();
     }
 
     Result DoSetSize(s64 size) {
-        backend->Resize(size);
+        const auto old_size = backend->GetSize();
+        if (!backend->Resize(size)) {
+            LOG_ERROR(Service_FS, "Could not resize {} from {:#x} to {:#x} bytes",
+                      backend->GetFullPath(), old_size, size);
+            R_UNLESS(size <= static_cast<s64>(old_size), ResultNotEnoughFreeSpace);
+            R_THROW(ResultUnknown);
+        }
         R_SUCCEED();
     }
 

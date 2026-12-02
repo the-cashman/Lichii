@@ -19,6 +19,8 @@ public:
     void SaveAllValues() override;
     void SaveLastSeenRelease(u32 build);
     bool SetAddonEnabled(u64 title_id, const std::string& name, bool enabled);
+    bool IsAutoGraphicsPreset();
+    void SetAutoGraphicsPreset(bool enabled);
 
     void ReadQtControlPlayerValues(std::size_t player_index);
     void SaveQtControlPlayerValues(std::size_t player_index);

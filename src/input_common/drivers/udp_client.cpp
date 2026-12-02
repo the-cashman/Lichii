@@ -21,21 +21,31 @@ using boost::asio::ip::udp;
 
 namespace InputCommon::CemuhookUDP {
 
+static constexpr auto KEEPALIVE_INTERVAL = std::chrono::seconds(3);
+static constexpr auto PAD_TIMEOUT = std::chrono::seconds(5);
+
+// EmulatedConsole::SetTouchParams reads UDP touch without a guid, port or pad. Touch from pad 0
+// of the first server is reported here too, like the mouse's touch_identifier.
+constexpr PadIdentifier touch_identifier = {
+    .guid = Common::UUID{},
+    .port = 0,
+    .pad = 0,
+};
+
 struct SocketCallback {
     std::function<void(Response::Version)> version;
     std::function<void(Response::PortInfo)> port_info;
     std::function<void(Response::PadData)> pad_data;
+    std::function<std::optional<std::chrono::steady_clock::time_point>()> expire_pads{};
 };
 
 class Socket {
 public:
-    using clock = std::chrono::system_clock;
+    using clock = std::chrono::steady_clock;
 
     explicit Socket(const std::string& host, u16 port, SocketCallback callback_)
-        : callback(std::move(callback_)), timer(io_context)
-        , socket(io_context, udp::endpoint(udp::v4(), 0))
-        , client_id(Common::Random::Random32(0))
-    {
+        : callback(std::move(callback_)), timer(io_context), pad_timer(io_context),
+          socket(io_context, udp::endpoint(udp::v4(), 0)), client_id(Common::Random::Random32(0)) {
         boost::system::error_code ec{};
         auto ipv4 = boost::asio::ip::make_address_v4(host, ec);
         if (ec.value() != boost::system::errc::success) {
@@ -55,7 +65,7 @@ public:
     }
 
     void StartSend(const clock::time_point& from) {
-        timer.expires_at(from + std::chrono::seconds(3));
+        timer.expires_at(from + KEEPALIVE_INTERVAL);
         timer.async_wait([this](const boost::system::error_code& error) { HandleSend(error); });
     }
 
@@ -65,6 +75,22 @@ public:
             [this](const boost::system::error_code& error, std::size_t bytes_transferred) {
                 HandleReceive(error, bytes_transferred);
             });
+    }
+
+    void SchedulePadExpiry(clock::time_point deadline) {
+        if (pad_timer_armed) {
+            return;
+        }
+        pad_timer_armed = true;
+        pad_timer.expires_at(deadline);
+        pad_timer.async_wait([this](const boost::system::error_code& error) {
+            pad_timer_armed = false;
+            if (!error) {
+                if (const auto next = callback.expire_pads()) {
+                    SchedulePadExpiry(*next);
+                }
+            }
+        });
     }
 
 private:
@@ -95,7 +121,10 @@ private:
         StartReceive();
     }
 
-    void HandleSend(const boost::system::error_code&) {
+    void HandleSend(const boost::system::error_code& error) {
+        if (error) {
+            return;
+        }
         boost::system::error_code _ignored{};
         // Send a request for getting port info for the pad
         const Request::PortInfo port_info{4, {0, 1, 2, 3}};
@@ -118,6 +147,8 @@ private:
     SocketCallback callback;
     boost::asio::io_context io_context;
     boost::asio::basic_waitable_timer<clock> timer;
+    boost::asio::basic_waitable_timer<clock> pad_timer;
+    bool pad_timer_armed{};
     udp::socket socket;
 
 
@@ -142,11 +173,12 @@ static void SocketLoop(Socket* socket) {
 
 UDPClient::UDPClient(std::string input_engine_) : InputEngine(std::move(input_engine_)) {
     LOG_INFO(Input, "Udp Initialization started");
+    PreSetController(touch_identifier);
     ReloadSockets();
 }
 
 UDPClient::~UDPClient() {
-    Reset();
+    StopSockets();
 }
 
 UDPClient::ClientConnection::ClientConnection() = default;
@@ -154,7 +186,10 @@ UDPClient::ClientConnection::ClientConnection() = default;
 UDPClient::ClientConnection::~ClientConnection() = default;
 
 void UDPClient::ReloadSockets() {
-    Reset();
+    StopSockets();
+    for (std::size_t index = 0; index < pads.size(); ++index) {
+        ReleasePad(index);
+    }
 
     std::stringstream servers_ss(Settings::values.udp_input_servers.GetValue());
     std::string server_token;
@@ -186,7 +221,7 @@ void UDPClient::ReloadSockets() {
 
 std::size_t UDPClient::GetClientNumber(std::string_view host, u16 port) const {
     for (std::size_t client = 0; client < clients.size(); client++) {
-        if (clients[client].active == -1) {
+        if (!clients[client].socket) {
             continue;
         }
         if (clients[client].host == host && clients[client].port == port) {
@@ -224,32 +259,30 @@ void UDPClient::OnPortInfo([[maybe_unused]] Response::PortInfo data) {
 }
 
 void UDPClient::OnPadData(Response::PadData data, std::size_t client) {
-    const std::size_t pad_index = (client * PADS_PER_CLIENT) + data.info.id;
-
-    if (pad_index >= pads.size()) {
+    if (data.info.id >= PADS_PER_CLIENT) {
         LOG_ERROR(Input, "Invalid pad id {}", data.info.id);
         return;
     }
 
+    const std::size_t pad_index = (client * PADS_PER_CLIENT) + data.info.id;
+    auto& pad = pads[pad_index];
+    const bool was_connected = pad.connected;
     LOG_TRACE(Input, "PadData packet received");
-    if (data.packet_counter == pads[pad_index].packet_sequence) {
+    if (was_connected && data.packet_counter == pad.packet_sequence) {
         LOG_WARNING(
             Input,
             "PadData packet dropped because its stale info. Current count: {} Packet count: {}",
-            pads[pad_index].packet_sequence, data.packet_counter);
-        pads[pad_index].connected = false;
+            pad.packet_sequence, data.packet_counter);
         return;
     }
 
-    clients[client].active = 1;
-    pads[pad_index].connected = true;
-    pads[pad_index].packet_sequence = data.packet_counter;
-
     const auto now = std::chrono::steady_clock::now();
-    const auto time_difference = static_cast<u64>(
-        std::chrono::duration_cast<std::chrono::microseconds>(now - pads[pad_index].last_update)
-            .count());
-    pads[pad_index].last_update = now;
+    const auto time_difference =
+        was_connected
+            ? std::chrono::duration_cast<std::chrono::microseconds>(now - pad.last_update).count()
+            : 0;
+    pad.packet_sequence = data.packet_counter;
+    pad.last_update = now;
 
     // Gyroscope values are not it the correct scale from better joy.
     // Dividing by 312 allows us to make one full turn = 1 turn
@@ -263,7 +296,7 @@ void UDPClient::OnPadData(Response::PadData data, std::size_t client) {
         .accel_x = data.accel.x,
         .accel_y = -data.accel.z,
         .accel_z = data.accel.y,
-        .delta_timestamp = time_difference,
+        .delta_timestamp = static_cast<u64>(time_difference),
     };
     const PadIdentifier identifier = GetPadIdentifier(pad_index);
     SetMotion(identifier, 0, motion);
@@ -291,15 +324,21 @@ void UDPClient::OnPadData(Response::PadData data, std::size_t client) {
             static_cast<f32>(std::clamp(static_cast<u16>(touch_pad.y), min_y, max_y) - min_y) /
             static_cast<f32>(max_y - min_y);
 
-        if (touch_pad.is_active) {
-            SetAxis(identifier, touch_axis_x_id, x);
-            SetAxis(identifier, touch_axis_y_id, y);
-            SetButton(identifier, touch_button_id, true);
-            continue;
+        const auto set_touch = [&](const PadIdentifier& touch_pad_identifier) {
+            if (touch_pad.is_active) {
+                SetAxis(touch_pad_identifier, touch_axis_x_id, x);
+                SetAxis(touch_pad_identifier, touch_axis_y_id, y);
+                SetButton(touch_pad_identifier, touch_button_id, true);
+                return;
+            }
+            SetAxis(touch_pad_identifier, touch_axis_x_id, 0);
+            SetAxis(touch_pad_identifier, touch_axis_y_id, 0);
+            SetButton(touch_pad_identifier, touch_button_id, false);
+        };
+        set_touch(identifier);
+        if (pad_index == 0) {
+            set_touch(touch_identifier);
         }
-        SetAxis(identifier, touch_axis_x_id, 0);
-        SetAxis(identifier, touch_axis_y_id, 0);
-        SetButton(identifier, touch_button_id, false);
     }
 
     SetAxis(identifier, static_cast<int>(PadAxes::LeftStickX),
@@ -327,26 +366,64 @@ void UDPClient::OnPadData(Response::PadData data, std::size_t client) {
     SetButton(identifier, static_cast<int>(PadButton::TouchHardPress), data.touch_hard_press != 0);
 
     SetBattery(identifier, GetBatteryLevel(data.info.battery));
+    if (!was_connected) {
+        pad.connected = true;
+        clients[client].socket->SchedulePadExpiry(now + PAD_TIMEOUT);
+    }
+}
+
+void UDPClient::ReleasePad(std::size_t pad_index) {
+    if (!pads[pad_index].connected.exchange(false)) {
+        return;
+    }
+    ResetControllerInput(GetPadIdentifier(pad_index));
+    if (pad_index == 0) {
+        // OnPadData mirrors this pad's touch to the console touchscreen
+        ResetControllerInput(touch_identifier);
+    }
+}
+
+std::optional<std::chrono::steady_clock::time_point> UDPClient::ExpirePads(std::size_t client) {
+    const auto now = std::chrono::steady_clock::now();
+    const auto first_pad = client * PADS_PER_CLIENT;
+    std::optional<std::chrono::steady_clock::time_point> next;
+    for (std::size_t index = first_pad; index < first_pad + PADS_PER_CLIENT; ++index) {
+        const auto& pad = pads[index];
+        if (!pad.connected) {
+            continue;
+        }
+        const auto deadline = pad.last_update + PAD_TIMEOUT;
+        if (deadline <= now) {
+            ReleasePad(index);
+        } else if (!next || deadline < *next) {
+            next = deadline;
+        }
+    }
+    return next;
 }
 
 void UDPClient::StartCommunication(std::size_t client, const std::string& host, u16 port) {
     SocketCallback callback{
-        [this](Response::Version version) { OnVersion(version); },
-        [this](Response::PortInfo info) { OnPortInfo(info); },
-        [this, client](Response::PadData data) { OnPadData(data, client); }
+        .version = [this](Response::Version version) { OnVersion(version); },
+        .port_info = [this](Response::PortInfo info) { OnPortInfo(info); },
+        .pad_data = [this, client](Response::PadData data) { OnPadData(data, client); },
+        .expire_pads = [this, client] { return ExpirePads(client); },
     };
     LOG_INFO(Input, "Starting communication with UDP input server on {}:{}", host, port);
-    clients[client].uuid = GetHostUUID(host);
-    clients[client].host = host;
-    clients[client].port = port;
-    clients[client].active = 0;
-    clients[client].socket = std::make_unique<Socket>(host, port, callback);
-    clients[client].thread = std::thread{SocketLoop, clients[client].socket.get()};
+    auto& connection = clients[client];
+    {
+        std::scoped_lock lock{clients_mutex};
+        connection.uuid = GetHostUUID(host);
+        connection.host = host;
+        connection.port = port;
+    }
     for (std::size_t index = 0; index < PADS_PER_CLIENT; ++index) {
         const PadIdentifier identifier = GetPadIdentifier(client * PADS_PER_CLIENT + index);
         PreSetController(identifier);
         PreSetMotion(identifier, 0);
     }
+    connection.socket = std::make_unique<Socket>(host, port, std::move(callback));
+    connection.thread = std::thread{SocketLoop, connection.socket.get()};
 }
 
 PadIdentifier UDPClient::GetPadIdentifier(std::size_t pad_index) const {
@@ -369,13 +446,13 @@ Common::UUID UDPClient::GetHostUUID(const std::string& host) const {
     return Common::UUID{hex_host};
 }
 
-void UDPClient::Reset() {
+void UDPClient::StopSockets() {
     for (auto& client : clients) {
         if (client.thread.joinable()) {
-            client.active = -1;
             client.socket->Stop();
             client.thread.join();
         }
+        client.socket.reset();
     }
 }
 
@@ -384,24 +461,19 @@ std::vector<Common::ParamPackage> UDPClient::GetInputDevices() const {
     if (!Settings::values.enable_udp_controller) {
         return devices;
     }
-    for (std::size_t client = 0; client < clients.size(); client++) {
-        if (clients[client].active != 1) {
+    std::scoped_lock lock{clients_mutex};
+    for (std::size_t pad_index = 0; pad_index < pads.size(); ++pad_index) {
+        if (!pads[pad_index].connected) {
             continue;
         }
-        for (std::size_t index = 0; index < PADS_PER_CLIENT; ++index) {
-            const std::size_t pad_index = client * PADS_PER_CLIENT + index;
-            if (!pads[pad_index].connected) {
-                continue;
-            }
-            const auto pad_identifier = GetPadIdentifier(pad_index);
-            Common::ParamPackage identifier{};
-            identifier.Set("engine", GetEngineName());
-            identifier.Set("display", fmt::format("UDP Controller {}", pad_identifier.pad));
-            identifier.Set("guid", pad_identifier.guid.RawString());
-            identifier.Set("port", static_cast<int>(pad_identifier.port));
-            identifier.Set("pad", static_cast<int>(pad_identifier.pad));
-            devices.emplace_back(identifier);
-        }
+        const auto pad_identifier = GetPadIdentifier(pad_index);
+        Common::ParamPackage identifier{};
+        identifier.Set("engine", GetEngineName());
+        identifier.Set("display", fmt::format("UDP Controller {}", pad_identifier.pad));
+        identifier.Set("guid", pad_identifier.guid.RawString());
+        identifier.Set("port", static_cast<int>(pad_identifier.port));
+        identifier.Set("pad", static_cast<int>(pad_identifier.pad));
+        devices.emplace_back(identifier);
     }
     return devices;
 }

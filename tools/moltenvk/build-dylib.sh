@@ -18,12 +18,18 @@ moltenvk_repo="${MOLTENVK_REPO:-V380-Ori/Ryujinx.MoltenVK}"
 moltenvk_tag="${MOLTENVK_TAG:-v1.4.1-ryujinx}"
 # MoltenVK 1.4.1 targets macOS 11, which Xcode 27 no longer accepts; Lichii ships for macOS 15.
 deployment_target="${MACOSX_DEPLOYMENT_TARGET:-12.0}"
-# fetchDependencies builds its projects with xcodebuild, which takes the target from the
-# environment over the project's own setting.
 export MACOSX_DEPLOYMENT_TARGET="$deployment_target"
 parallel="${PARALLEL:-3}"
 
 mkdir -p "$work" "$(dirname "$output")"
+# Absolute, because fetchDependencies runs from "$work/src" and reads the xcconfig below by this path.
+work=$(CDPATH='' cd -- "$work" && pwd)
+# fetchDependencies builds its projects with xcodebuild, and a project's own setting (11.0 in
+# ExternalDependencies.xcodeproj) wins over the environment: Xcode 27 then stops on it. An xcconfig
+# named by XCODE_XCCONFIG_FILE overrides every project setting. It replaces any XCODE_XCCONFIG_FILE the
+# caller set.
+printf 'MACOSX_DEPLOYMENT_TARGET = %s\n' "$deployment_target" > "$work/deployment-target.xcconfig"
+export XCODE_XCCONFIG_FILE="$work/deployment-target.xcconfig"
 if [ -d "$work/src/.git" ]; then
     # The checkout is reused, so it has to be the one this run asked for.
     origin=$(git -C "$work/src" remote get-url origin)
@@ -33,6 +39,10 @@ if [ -d "$work/src/.git" ]; then
         echo "       use another work directory" >&2
         exit 1
     fi
+    # Back to the tag's tracked files, so the edits below, the patches included, apply to them
+    # again. Untracked files stay (fetchDependencies' External/ is reused on purpose), so on reuse
+    # `git apply` below fails for a patch that adds a file: use a fresh work directory for that.
+    git -C "$work/src" checkout -q -- .
 else
     git clone --depth 1 --branch "$moltenvk_tag" "https://github.com/$moltenvk_repo.git" "$work/src"
 fi
@@ -44,6 +54,13 @@ echo "$spirv_cross" > "$work/src/ExternalRevisions/SPIRV-Cross_repo_revision"
 # them makes this the same source set the fork's release was built from.
 rm -f "$work/src/MoltenVK/MoltenVK/GPUObjects/MVKDescriptor.h" \
       "$work/src/MoltenVK/MoltenVK/GPUObjects/MVKDescriptor.mm"
+
+# Fixes to the tag that its own release lacks, in name order (README.md says what each does).
+patches=$(CDPATH='' cd -- "$(dirname -- "$0")/patches" && pwd)
+for patch in "$patches"/*.patch; do
+    echo "applying $(basename "$patch")"
+    git -C "$work/src" apply "$patch"
+done
 
 (
     cd "$work/src"

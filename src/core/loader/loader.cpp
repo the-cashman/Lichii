@@ -375,6 +375,10 @@ std::ostream& operator<<(std::ostream& os, ResultStatus status) {
 AppLoader::AppLoader(FileSys::VirtualFile file_) : file(std::move(file_)) {}
 AppLoader::~AppLoader() = default;
 
+std::optional<u64> AppLoader::ReadSwitch2ProgramId(u64 program_id) const {
+    return Core::FindSwitch2Program(file, program_id, 0);
+}
+
 ResultStatus AppLoader::ReadDeveloper(std::string& developer) {
     FileSys::NACP control;
     if (const ResultStatus result = ReadControlData(control); result != ResultStatus::Success) {

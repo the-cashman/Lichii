@@ -302,6 +302,9 @@ void SetEdenPath(EdenPath eden_path, const Path& new_path) {
 /**
  * Gets the path of the current user's %APPDATA% directory (%USERPROFILE%/AppData/Roaming).
  *
+ * EDEN_APPDATA_ROAMING, if set to an absolute path, is used instead (tests keep their files away
+ * from the user's with it).
+ *
  * @returns The path of the current user's %APPDATA% directory.
  */
 [[nodiscard]] std::filesystem::path GetAppDataRoamingDirectory();

@@ -177,6 +177,9 @@ TEST_CASE("Absent global config receives the first-run profile and persists it",
         config = std::make_unique<FileConfig>(
             std::make_optional(Common::FS::PathToUTF8String(directory.path / u8"新用户-é.ini")));
     }
+    // When the last section ends by an exception, Catch runs the case once more with no section
+    // entered: there is no config then, and the checks below would read through a null pointer.
+    REQUIRE(config);
     CheckFreshProfile();
     CheckUnchangedProfile();
     CSimpleIniA saved;

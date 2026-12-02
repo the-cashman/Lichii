@@ -1,0 +1,18 @@
+[
+  {
+    "build": 341,
+    "date": "2026-11-17",
+    "summary": "Newer archived release.",
+    "changes": [
+      { "icon": "gamepad", "title": "Controller input", "body": "A controller change." }
+    ]
+  },
+  {
+    "build": 316,
+    "date": "2026-11-16",
+    "summary": "Older archived release.",
+    "changes": [
+      { "icon": "globe", "title": "Online play", "body": "A network change." }
+    ]
+  }
+]

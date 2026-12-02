@@ -49,6 +49,8 @@ object NativeConfig {
     @Synchronized
     external fun isPerGameConfigLoaded(): Boolean
 
+    external fun isResolutionScaleLocked(programId: String): Boolean
+
     /**
      * Saves per-game settings values in memory to disk.
      */

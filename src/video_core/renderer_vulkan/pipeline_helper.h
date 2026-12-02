@@ -738,7 +738,8 @@ inline void PushImageDescriptors(TextureCache& texture_cache,
             }
             ImageView& image_view{texture_cache.GetImageView(view->id)};
             const VkImageView vk_image_view{
-                image_view.StorageView(desc.type, desc.format, desc.is_byte_addressed)};
+                image_view.StorageView(desc.type, desc.format, desc.is_byte_addressed,
+                                       desc.read_format)};
             if (desc.is_written) {
                 texture_cache.MarkStorageWrite(view->id);
             }

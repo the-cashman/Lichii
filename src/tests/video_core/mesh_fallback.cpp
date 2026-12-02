@@ -14,6 +14,7 @@
 #include <utility>
 #include <vector>
 #include <catch2/catch_test_macros.hpp>
+#include <spirv/unified1/GLSL.std.450.h>
 #define SPV_ENABLE_UTILITY_CODE
 #include <spirv/unified1/spirv.hpp11>
 
@@ -212,6 +213,23 @@ TEST_CASE("Mesh fallback leaves native task and mesh programs as mesh shaders",
     REQUIRE(UsesStorageClass(task, spv::StorageClass::TaskPayloadWorkgroupEXT));
 }
 
+TEST_CASE("Native task programs bound their mesh workgroup count",
+          "[video_core][spirv][mesh_fallback][native_mesh_bounds]") {
+    const std::vector<u32> task{EmitProgram(Stage::Task, false, false)};
+    const auto instructions{Instructions(task)};
+    const auto emit{std::ranges::find(instructions, spv::Op::OpEmitMeshTasksEXT, &Instruction::op)};
+    REQUIRE(emit != instructions.end());
+    const auto clamp{std::ranges::find_if(instructions, [&](const Instruction& inst) {
+        return inst.op == spv::Op::OpExtInst && inst.operands[1] == emit->operands[0] &&
+               inst.operands[3] == GLSLstd450UMin;
+    })};
+    REQUIRE(clamp != instructions.end());
+    REQUIRE(std::ranges::any_of(instructions, [&](const Instruction& inst) {
+        return inst.op == spv::Op::OpConstant && inst.operands[1] == clamp->operands[5] &&
+               inst.operands[2] == 65535;
+    }));
+}
+
 TEST_CASE("Native task programs zero the mesh workgroup count before the guest runs",
           "[video_core][spirv][mesh_fallback]") {
     // A task that culls every thread never writes payload word 1, which OpEmitMeshTasksEXT reads.
@@ -331,6 +349,25 @@ bool HasBuiltIn(const std::vector<u32>& code, spv::BuiltIn builtin) {
     });
 }
 } // Anonymous namespace
+
+TEST_CASE("Native point, line and triangle programs can cull out-of-range primitives",
+          "[video_core][spirv][mesh_fallback][native_mesh_bounds]") {
+    for (const u32 topology : {0U, 1U, 4U}) {
+        MeshInfo mesh{TriangleMesh()};
+        mesh.topology = topology;
+        const auto code{EmitProgram(Stage::Mesh, false, false, MakeProfile(), false, false, mesh)};
+        Dump(code, "native-mesh-topology-" + std::to_string(topology));
+        REQUIRE(HasBuiltIn(code, spv::BuiltIn::CullPrimitiveEXT));
+        const auto instructions{Instructions(code)};
+        const auto outputs{std::ranges::find(instructions, spv::Op::OpSetMeshOutputsEXT,
+                                             &Instruction::op)};
+        REQUIRE(outputs != instructions.end());
+        CHECK(std::ranges::count_if(instructions, [&](const Instruction& inst) {
+                  return inst.op == spv::Op::OpUGreaterThanEqual &&
+                         inst.operands[3] == outputs->operands[0];
+              }) == mesh.PrimitiveVertices());
+    }
+}
 
 TEST_CASE("Mesh fallback blocks hold one index per point and two per line",
           "[video_core][spirv][mesh_fallback]") {
