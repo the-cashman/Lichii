@@ -1787,9 +1787,14 @@ void MainWindow::InitializeRecentFileMenuActions() {
 
 namespace {
 
+/// open_dialog, when given, points at the card while it is shown, so it can be answered from
+/// elsewhere (a SIGTERM accepts the close confirmation).
 bool ConfirmCard(QWidget* parent, const QString& title, const QString& text, const QString& action,
-                 const QString& icon) {
+                 const QString& icon, QPointer<QDialog>* open_dialog = nullptr) {
     Spotlight::ConfirmDialog dialog(parent, title, text, action, icon);
+    if (open_dialog != nullptr) {
+        *open_dialog = &dialog;
+    }
     auto* navigation = new ControllerNavigation(QtCommon::system->HIDCore(), &dialog);
     QObject::connect(navigation, &ControllerNavigation::TriggerKeyboardEvent, &dialog,
                      [&dialog](Qt::Key key) {
@@ -1797,6 +1802,9 @@ bool ConfirmCard(QWidget* parent, const QString& title, const QString& text, con
                              &dialog, new QKeyEvent(QEvent::KeyPress, key, Qt::NoModifier));
                      });
     const bool accepted = dialog.exec() == QDialog::Accepted;
+    if (open_dialog != nullptr) {
+        *open_dialog = nullptr;
+    }
     navigation->UnloadController();
     return accepted;
 }
@@ -2451,7 +2459,13 @@ void MainWindow::OnSigInterruptNotifierActivated() {
     // An external SIGTERM (Steam's "Exit game" in Game Mode, a session or bench ending) is a
     // stop that was already confirmed: close without the "Close Lichii?" card (confirmStop), which
     // nobody may be there to answer and which Steam's later SIGKILL would cut short. Closing from
-    // the UI still asks.
+    // the UI still asks. When that card is already open, its close() is still running (a second
+    // close() would return at once), so accept the card and let that close go on.
+    if (close_confirmation) {
+        LOG_INFO(Frontend, "SIGTERM: accepting the open close confirmation");
+        close_confirmation->accept();
+        return;
+    }
     if (!close_pending) {
         LOG_INFO(Frontend, "SIGTERM: closing without confirmation");
     }
@@ -7702,11 +7716,13 @@ bool MainWindow::ConfirmClose() {
 
     return ConfirmCard(this, tr("Close Lichii?"),
                        tr("The game is still running. Any unsaved progress will be lost."),
-                       tr("Close"), QStringLiteral("x"));
+                       tr("Close"), QStringLiteral("x"), &close_confirmation);
 }
 
 void MainWindow::closeEvent(QCloseEvent* event) {
     if (!close_pending && !ConfirmClose()) {
+        // A declined close leaves nothing pending: later closes ask again.
+        close_pending = false;
         event->ignore();
         return;
     }

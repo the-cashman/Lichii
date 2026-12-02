@@ -682,6 +682,8 @@ private:
     QMetaObject::Connection startup_qlaunch_connection;
     QMetaObject::Connection library_launch_connection;
     bool close_pending = false;
+    // The "Close Lichii?" card while it is shown (ConfirmClose)
+    QPointer<QDialog> close_confirmation;
     // The path to the game currently running
     QString current_game_path;
     QString current_game_title;
