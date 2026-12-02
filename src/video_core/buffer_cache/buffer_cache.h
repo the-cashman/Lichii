@@ -21,6 +21,7 @@
 #include <fmt/ranges.h>
 
 #include "common/range_sets.inc"
+#include "common/nx2_frame_log.h"
 #include "video_core/buffer_cache/buffer_cache_base.h"
 #include "video_core/buffer_cache/multi_range_refresh.h"
 #include "video_core/buffer_cache/uniform_stream_reuse.h"
@@ -1162,9 +1163,15 @@ void BufferCache<P>::NoteReadBackWrite(DAddr device_addr, u64 size) {
                 // The guest no longer reads it after its writes.
                 it->reads = 0;
             }
-            if (it->reads >= EarlyAfterReads &&
-                std::ranges::find(early_pages, it->page) == early_pages.end()) {
+            const bool early = it->reads >= EarlyAfterReads;
+            if (early && std::ranges::find(early_pages, it->page) == early_pages.end()) {
                 early_pages.push_back(it->page);
+            }
+            if (Common::Nx2FrameLog::Enabled()) [[unlikely]] {
+                Common::Nx2FrameLog::Event(
+                    Common::Nx2FrameLog::EventKind::ReadBackWrite, Common::Nx2FrameLog::Now(),
+                    ((it->page >> 12) & 0xfffff) | (u64{it->unread_writes} << 20) |
+                        (u64{it->reads} << 28) | (u64{early ? 1U : 0U} << 36));
             }
         }
     }
@@ -1182,8 +1189,14 @@ void BufferCache<P>::RecordEarlyDownloads() {
         }
         early_pages.clear();
         // Bounded: past it, the reads of these pages flush on demand.
-        if (pending_early_downloads >= MaxPendingEarlyDownloads ||
-            early_bytes_this_frame >= EarlyBytesPerFrame) {
+        const bool bounded = pending_early_downloads >= MaxPendingEarlyDownloads ||
+                             early_bytes_this_frame >= EarlyBytesPerFrame;
+        if (Common::Nx2FrameLog::Enabled()) [[unlikely]] {
+            Common::Nx2FrameLog::Event(Common::Nx2FrameLog::EventKind::EarlyDownload,
+                                       Common::Nx2FrameLog::Now(),
+                                       pages.size() | (u64{bounded ? 1U : 0U} << 32));
+        }
+        if (bounded) {
             return;
         }
         RecordReadDownload(pages, pages, true);
