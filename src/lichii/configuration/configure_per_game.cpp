@@ -1099,7 +1099,7 @@ void ConfigurePerGame::BuildSettings() {
              tr("Title-specific settings")},
         },
         {QStringLiteral("mkw_30fps"), QStringLiteral("mkw_60fps"), QStringLiteral("hyrule_30fps"),
-         QStringLiteral("fe_60fps")});
+         QStringLiteral("fe_60fps"), QStringLiteral("fe_dynamic_fps")});
     if (resolution_locked) {
         settings_page->SetAdvancedBuilder(
             graphics, [this, graphics, resolution_lock_reason, resolution_lock_badge] {
@@ -1206,7 +1206,8 @@ void ConfigurePerGame::BuildNativeModes(int category) {
         modes = {{&Settings::values.hyrule_30fps, tr("30 FPS mode")}};
     } else if (title_id == 0x04007EF01F8AE000ULL) {
         game = tr("Fire Emblem: Fortune's Weave");
-        modes = {{&Settings::values.fe_60fps, tr("60 FPS mode")}};
+        modes = {{&Settings::values.fe_60fps, tr("60 FPS mode")},
+                 {&Settings::values.fe_dynamic_fps, tr("Dynamic FPS up to 120")}};
     } else {
         return;
     }

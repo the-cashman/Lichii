@@ -38,6 +38,8 @@
 #include "common/settings.h"
 #include "common/thread.h"
 #include "core/core.h"
+#include "core/loader/fps_target.h"
+#include "core/hle/service/nx2_fe_dynamic.h"
 #include "core/arm/dynarmic/window_trace.h"
 #include "core/device_memory.h"
 #include "video_core/rasterizer_interface.h"
@@ -1972,8 +1974,12 @@ inline void Nx2RelayoutDecoderImage(Core::System& system, u64 address,
 // 32(handle, u32) -> one handle at word 3 then the result. Handles returned here are events (a
 // guess); everything else is auto-stubbed through the nx2: prefix.
 /// Rate of the nx2:vi2 vsync event the game starts frames on: Settings frame_rate_limit, or
-/// EDEN_NX2_VSYNC_HZ=<rate> for experiments.
-inline u32 Nx2VsyncRateHz(bool online_locked) {
+/// EDEN_NX2_VSYNC_HZ=<rate> for experiments; the online frame rate while the online speed lock
+/// holds. Fire Emblem: Fortune's Weave above 60 FPS (fe_dynamic_fps, EDEN_NX2_FE_TARGET) raises it
+/// to its top rate when the loader found the game's target frame rate (fe_target,
+/// Nx2FortuneWeaveTarget): the game can't start frames faster than the vsync event, and the mode
+/// holds each present itself (nx2_fe_dynamic.h).
+inline u32 Nx2VsyncRateHz(bool online_locked, bool fe_target = false) {
     if (online_locked) {
         return Settings::OnlineFrameRate;
     }
@@ -1981,8 +1987,22 @@ inline u32 Nx2VsyncRateHz(bool online_locked) {
         const char* text = std::getenv("EDEN_NX2_VSYNC_HZ");
         return text ? (std::max)(std::strtoll(text, nullptr, 10), 1LL) : 0LL;
     }();
-    return forced != 0 ? static_cast<u32>(forced)
-                       : (std::max<u32>)(Settings::values.frame_rate_limit.GetValue(), 1);
+    if (forced != 0) {
+        return static_cast<u32>(forced);
+    }
+    const u32 limit = (std::max<u32>)(Settings::values.frame_rate_limit.GetValue(), 1);
+    if (fe_target) {
+        return (std::max)(limit,
+                          Loader::FpsTarget::Mode(Settings::values.fe_dynamic_fps.GetValue()).top);
+    }
+    return limit;
+}
+
+/// Whether the process is Fire Emblem: Fortune's Weave with its target frame rate found by the
+/// loader (fixed once the game is loaded).
+inline bool Nx2FortuneWeaveTarget(const Kernel::KProcess* process) {
+    return process != nullptr && process->GetProgramId() == Settings::FortuneWeaveProgramId &&
+           process->GetFrameTargetAddress() != 0;
 }
 
 class INx2Vi2Session final : public ServiceFramework<INx2Vi2Session> {
@@ -2172,6 +2192,7 @@ private:
         // keeps the blocking path and its tick-based speed limiter.
         const bool queueable =
             system.IsMulticore() && frames_ahead == 0 && (w[18] & 0xf) == 0 &&
+            !(pacing && pacing->fe_dynamic) &&
             (~w[22] >= 192 ||
              system.Host1x().GetSyncpointManager().IsReadyGuest(~w[22], w[24]));
         std::optional<Nx2PresentReleases::Release> release;
@@ -2279,6 +2300,7 @@ private:
     struct PresentPacing {
         std::chrono::nanoseconds interval;
         bool capped; ///< #2178's cap for an otherwise unpaced game
+        bool fe_dynamic{}; ///< hold to m_fe_target.release (Fortune's Weave dynamic FPS)
     };
 
     /**
@@ -2486,11 +2508,45 @@ private:
         u32 presents{};
         u32 at_thirty{};
         u32 probes{};
+        // Dynamic FPS (fe_dynamic_fps, nx2_fe_dynamic.h)
+        std::optional<Nx2FeDynamic::Controller> dynamic;
+        std::optional<std::chrono::steady_clock::time_point> release; ///< hold this present until
+        std::chrono::nanoseconds hold{};
+        u64 target_sum{};
+        u32 target_min{}, target_max{};
     } m_fe_target;
+
+    /// Above 60 FPS: fe_dynamic_fps, or EDEN_NX2_FE_TARGET for testing (top 0: the 60 FPS mode).
+    /// Off while the online speed lock holds the game at 60 Hz (Settings::OnlineSpeedLocked).
+    static Loader::FpsTarget::Forced FortuneWeaveMode() {
+        if (Settings::OnlineSpeedLocked()) {
+            return {};
+        }
+        return Loader::FpsTarget::Mode(Settings::values.fe_dynamic_fps.GetValue());
+    }
+
+    /// EDEN_NX2_FE_SWING=<period ms>:<fps>, a test of the dynamic mode (period 0: off).
+    static std::pair<s64, u32> FortuneWeaveSwing() {
+        static const std::pair<s64, u32> swing = [] {
+            const char* text = std::getenv("EDEN_NX2_FE_SWING");
+            if (text == nullptr) {
+                return std::pair<s64, u32>{0, 0};
+            }
+            char* end = nullptr;
+            const s64 period = std::strtoll(text, &end, 10);
+            const u32 fps = end != nullptr && *end == ':'
+                                ? static_cast<u32>(std::strtoul(end + 1, nullptr, 10))
+                                : 0U;
+            return period > 0 && fps >= 10 ? std::pair<s64, u32>{period, fps}
+                                           : std::pair<s64, u32>{0, 0};
+        }();
+        return swing;
+    }
 
     void UpdateFortuneWeaveFrameTarget(const Kernel::KProcess& process,
                                        Nx2FrameInterval::Controller::Clock::time_point now) {
-        const bool enabled = Settings::values.fe_60fps.GetValue();
+        const auto mode = FortuneWeaveMode();
+        const bool enabled = Settings::values.fe_60fps.GetValue() || mode.top != 0;
         if (!enabled && !m_fe_target.enabled) {
             return;
         }
@@ -2538,30 +2594,78 @@ private:
             m_fe_target = {};
             return;
         }
+        const u32 top = mode.top != 0 ? mode.top : 60;
+        const u32 low = mode.top != 0 ? mode.fallback : 30;
         if (!std::exchange(m_fe_target.enabled, true)) {
-            LOG_INFO(Service, "nx2:vi2 Fire Emblem: Fortune's Weave 60 FPS mode on");
+            if (mode.dynamic) {
+                LOG_INFO(Service,
+                         "nx2:vi2 Fire Emblem: Fortune's Weave dynamic FPS mode on ({} to {} fps)",
+                         low, top);
+            } else {
+                LOG_INFO(Service, "nx2:vi2 Fire Emblem: Fortune's Weave {} FPS mode on", top);
+            }
+            if (top > Nx2VsyncRateHz(Settings::OnlineSpeedLocked(), true)) {
+                LOG_WARNING(Service,
+                            "nx2:vi2 Fire Emblem: Fortune's Weave {} FPS needs a vsync rate of at "
+                            "least {} Hz, it is {} Hz (EDEN_NX2_VSYNC_HZ): the game runs slow",
+                            top, top, Nx2VsyncRateHz(Settings::OnlineSpeedLocked(), true));
+            }
         }
 
-        const u32 speed =
-            Settings::values.use_speed_limit.GetValue() ? Settings::SpeedLimit() : 100;
-        const Nx2FrameInterval::Controller::Duration nominal{1000.0 / 60.0 * 100.0 /
-                                                             (speed == 0 ? 100 : speed)};
-        const u32 previous = m_fe_target.controller.Interval();
-        const u32 interval = m_fe_target.controller.Update(now, nominal);
-        if (interval != previous) {
-            LOG_DEBUG(Service,
-                      "nx2:vi2 present #{}: Fire Emblem: Fortune's Weave target {} -> {} fps",
-                      m_presents, previous == 1 ? 60 : 30, interval == 1 ? 60 : 30);
-            m_fe_target.probes += previous == 2 ? 1 : 0;
+        u32 target = top;
+        if (mode.dynamic) {
+            // The target follows the paced rate, and each present is held to its release
+            // (PaceToVblank).
+            if (!m_fe_target.dynamic) {
+                m_fe_target.dynamic.emplace(mode.fallback, mode.top);
+            }
+            const auto step = m_fe_target.dynamic->Update(
+                std::chrono::duration<double, std::milli>(now.time_since_epoch()).count());
+            target = step.target;
+            m_fe_target.release = Nx2FrameInterval::Controller::Clock::time_point{
+                std::chrono::duration_cast<Nx2FrameInterval::Controller::Clock::duration>(
+                    std::chrono::duration<double, std::milli>(step.release_ms))};
+            m_fe_target.hold = std::chrono::nanoseconds{static_cast<s64>(step.hold_ms * 1e6)};
+            m_fe_target.target_sum += target;
+            m_fe_target.target_min =
+                m_fe_target.target_min == 0 ? target : (std::min)(m_fe_target.target_min, target);
+            m_fe_target.target_max = (std::max)(m_fe_target.target_max, target);
+        } else {
+            const u32 speed =
+                Settings::values.use_speed_limit.GetValue() ? Settings::SpeedLimit() : 100;
+            // A frame at the top rate; at the fallback rate the game steps further per frame.
+            const Nx2FrameInterval::Controller::Duration nominal{1000.0 / top * 100.0 /
+                                                                 (speed == 0 ? 100 : speed)};
+            const u32 previous = m_fe_target.controller.Interval();
+            const u32 interval = m_fe_target.controller.Update(now, nominal);
+            if (interval != previous) {
+                LOG_DEBUG(Service,
+                          "nx2:vi2 present #{}: Fire Emblem: Fortune's Weave target {} -> {} fps",
+                          m_presents, previous == 1 ? top : low, interval == 1 ? top : low);
+                m_fe_target.probes += previous == 2 ? 1 : 0;
+            }
+            // The controller's 1 is the top rate (60), its 2 the fallback rate (30).
+            target = interval == 1 ? top : low;
         }
-        // The controller's interval is vblanks a frame: 1 is 60 FPS, 2 is 30 FPS.
-        const u32 target = interval == 1 ? 60 : 30;
-        m_fe_target.at_thirty += target == 30 ? 1 : 0;
+        m_fe_target.at_thirty += target < top ? 1 : 0;
         if (++m_fe_target.presents == 600) {
-            LOG_INFO(Service,
-                     "Fire Emblem: Fortune's Weave 60 FPS: {} of the last 600 presents at 30 fps, "
-                     "{} tries at 60",
-                     m_fe_target.at_thirty, m_fe_target.probes);
+            if (mode.dynamic) {
+                LOG_INFO(Service,
+                         "Fire Emblem: Fortune's Weave dynamic FPS: last 600 presents target mean "
+                         "{:.1f} (min {}, max {}), paced at {:.1f} fps, carried error {:.2f} ms, "
+                         "unpaid since start {:.1f} ms",
+                         static_cast<double>(m_fe_target.target_sum) / 600.0,
+                         m_fe_target.target_min, m_fe_target.target_max,
+                         m_fe_target.dynamic->Rate(), m_fe_target.dynamic->ErrorMs(),
+                         m_fe_target.dynamic->DroppedMs());
+            } else {
+                LOG_INFO(Service,
+                         "Fire Emblem: Fortune's Weave {} FPS: {} of the last 600 presents at {} "
+                         "fps, {} tries at {}",
+                         top, m_fe_target.at_thirty, low, m_fe_target.probes, top);
+            }
+            m_fe_target.target_sum = 0;
+            m_fe_target.target_min = m_fe_target.target_max = 0;
             m_fe_target.presents = m_fe_target.at_thirty = m_fe_target.probes = 0;
         }
         if (current != target) {
@@ -2749,6 +2853,19 @@ private:
         }
         if (process != nullptr && process->GetProgramId() == Settings::FortuneWeaveProgramId &&
             process->GetFrameTargetAddress() != 0) {
+            // EDEN_NX2_FE_SWING=<period ms>:<fps> (test): every other period the frame takes at
+            // least 1/<fps>, as if the game had that much more work, so the rate swings.
+            if (const auto swing = FortuneWeaveSwing(); swing.first != 0 && m_fe_target.release) {
+                const auto now = std::chrono::steady_clock::now();
+                const s64 now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                       now.time_since_epoch())
+                                       .count();
+                const auto until = *m_fe_target.release +
+                                   std::chrono::nanoseconds{1'000'000'000LL / swing.second};
+                if ((now_ms / swing.first) % 2 == 1 && now < until) {
+                    SleepFor(std::chrono::duration_cast<std::chrono::nanoseconds>(until - now));
+                }
+            }
             UpdateFortuneWeaveFrameTarget(*process, std::chrono::steady_clock::now());
         }
         u32 swap_interval = std::clamp<u32>(timing >> 16, 1, 4);
@@ -2785,7 +2902,27 @@ private:
         // With a frame rate limit other than 60 Hz the vsync event already paces the game; holding
         // its swap interval here as well kept it at 60 fps (interval 2 of a 120 Hz event). Only an
         // explicit FPS limit still applies then.
-        const bool timer_paced = Nx2VsyncRateHz(online_locked) != 60;
+        const bool timer_paced = Nx2VsyncRateHz(online_locked, Nx2FortuneWeaveTarget(process)) != 60;
+        // Fortune's Weave above 60 FPS: the vsync event runs at the top rate, and the game's own
+        // interval (display 60 / target) can't ask for fewer frames than vsyncs. Below the vsync
+        // rate (the fallback rate, or a top rate under the vsync's) its presents are held to the
+        // target it was given, or it would step that target's distance at every vsync. In the
+        // dynamic mode the controller holds each present itself (to the previous release plus
+        // its hold, nx2_fe_dynamic.h); PaceToVblank uses that deadline.
+        std::chrono::nanoseconds fe_interval{0};
+        const auto fe_mode = FortuneWeaveMode();
+        const bool fe_above_60 = timer_paced && m_fe_target.enabled && fe_mode.top != 0 &&
+                                 process != nullptr &&
+                                 process->GetProgramId() == Settings::FortuneWeaveProgramId;
+        if (fe_above_60 && fe_mode.dynamic && m_fe_target.release) {
+            Tegra::g_nx2_guest_frame_interval_ns.store(
+                static_cast<u64>(m_fe_target.hold.count()), std::memory_order_relaxed);
+            return PresentPacing{m_fe_target.hold, false, true};
+        }
+        if (fe_above_60 && !fe_mode.dynamic && m_fe_target.last != 0 &&
+            m_fe_target.last < Nx2VsyncRateHz(online_locked, true)) {
+            fe_interval = std::chrono::nanoseconds{1'000'000'000LL / m_fe_target.last};
+        }
         const bool limit_enabled = !timer_paced && Settings::SpeedLimitEnabled();
         const u32 speed = limit_enabled ? Settings::SpeedLimit() : 0;
         const bool speed_limited = speed != 0;
@@ -2797,7 +2934,7 @@ private:
                      "limit: presents are held to {} fps, the most its frame step patch is made for",
                      unpaced_cap);
         }
-        if (!speed_limited && fps_limit == 0 && unpaced_cap == 0) {
+        if (!speed_limited && fps_limit == 0 && unpaced_cap == 0 && fe_interval.count() == 0) {
             Tegra::g_nx2_guest_frame_interval_ns.store(0, std::memory_order_relaxed);
             return std::nullopt;
         }
@@ -2807,7 +2944,7 @@ private:
                      m_presents, swap_interval, refresh_rate, fps_limit, timing);
         }
         const auto vblank_interval =
-            timer_paced ? std::chrono::nanoseconds{0}
+            timer_paced ? fe_interval
                         : std::chrono::nanoseconds{100'000'000'000LL * swap_interval /
                                                    refresh_rate /
                                                    (speed_limited ? speed : 100)};
@@ -2820,7 +2957,7 @@ private:
         if (trace) {
             m_frame_trace.target_ms = std::chrono::duration<double, std::milli>(interval).count();
         }
-        return PresentPacing{interval, unpaced_cap != 0};
+        return PresentPacing{interval, unpaced_cap != 0, false};
     }
 
     /// Holds this present until its deadline from the pacer.
@@ -2829,6 +2966,13 @@ private:
             return;
         }
         const auto now = std::chrono::steady_clock::now();
+        if (pacing->fe_dynamic && m_fe_target.release) {
+            if (now < *m_fe_target.release) {
+                SleepFor(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    *m_fe_target.release - now));
+            }
+            return;
+        }
         const auto step = m_present_pacer.Advance(now, pacing->interval);
         if (Common::DkbFrameTrace::Enabled()) {
             m_frame_trace.deadline_reset = step.reset;
@@ -3464,16 +3608,20 @@ private:
     void StartVsyncTimer() {
         if (!m_vsync_timer) {
             // The game starts frames on this event, so its rate is the frame rate limit.
-            const u32 vsync_hz = Nx2VsyncRateHz(Settings::OnlineSpeedLocked());
+            // Fortune's Weave's mode raises it (Nx2VsyncRateHz), and the online speed lock holds it
+            // at 60; both are read again at every tick.
+            const bool fe_target = Nx2FortuneWeaveTarget(system.ApplicationProcess());
+            const u32 vsync_hz = Nx2VsyncRateHz(Settings::OnlineSpeedLocked(), fe_target);
             const std::chrono::nanoseconds VblankInterval{1'000'000'000LL / vsync_hz};
             LOG_INFO(Service, "nx2:vi2 vsync rate: {} Hz", vsync_hz);
             m_vsync_timer = Core::Timing::CreateEvent(
                 "nx2:vi2 vsync",
-                [vsync_state = m_vsync, &kernel = system.Kernel(), previous_interval = VblankInterval](
+                [vsync_state = m_vsync, &kernel = system.Kernel(), previous_interval = VblankInterval,
+                 fe_target](
                     s64 scheduled,
                     std::chrono::nanoseconds late) mutable -> std::optional<std::chrono::nanoseconds> {
                     const std::chrono::nanoseconds interval{
-                        1'000'000'000LL / Nx2VsyncRateHz(Settings::OnlineSpeedLocked())};
+                        1'000'000'000LL / Nx2VsyncRateHz(Settings::OnlineSpeedLocked(), fe_target)};
                     if (interval != std::exchange(previous_interval, interval)) {
                         return interval + late;
                     }

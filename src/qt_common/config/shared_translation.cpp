@@ -480,6 +480,12 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
            tr("Raises the game's target frame rate from 30 to 60 in gameplay, so it runs at 60 FPS "
               "at its normal speed. When your PC can't hold 60 FPS, the game switches back to "
               "30 FPS and keeps normal speed, then tries 60 again every few seconds."));
+    INSERT(Settings, fe_dynamic_fps,
+           tr("Fire Emblem: Fortune's Weave: dynamic FPS up to 120 (experimental)"),
+           tr("Lets the frame rate follow what your PC can hold, from 30 up to 120 FPS, at the "
+              "game's normal speed: each frame is paced evenly and the game is told how long it "
+              "takes. Raises the Switch 2 refresh limit to 120 Hz for this game if it is lower. "
+              "Takes precedence over the 60 FPS mode. Takes effect when the game starts."));
     INSERT(Settings, barrier_feedback_loops, tr("Barrier feedback loops"),
            tr("Improves rendering of transparency effects in specific games."));
     INSERT(Settings, enable_buffer_history, tr("Enable buffer history"),

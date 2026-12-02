@@ -755,6 +755,12 @@ struct Values {
     // (core/hle/service/nx2_gsv.h).
     SwitchableSetting<bool> fe_60fps{linkage, false, "fe_60fps", Category::RendererAdvanced,
                                      Specialization::Default, true, true};
+    // Fire Emblem: Fortune's Weave: the target frame rate follows what the PC holds, up to 120,
+    // with every frame paced so the game keeps normal speed (core/hle/service/nx2_fe_dynamic.h).
+    // Raises the Switch 2 vsync rate to 120 Hz for the game; takes precedence over fe_60fps.
+    SwitchableSetting<bool> fe_dynamic_fps{linkage, false, "fe_dynamic_fps",
+                                           Category::RendererAdvanced, Specialization::Default,
+                                           true, false};
 
     SwitchableSetting<bool> use_reactive_flushing{linkage,
 #ifdef __ANDROID__

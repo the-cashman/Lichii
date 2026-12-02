@@ -1,7 +1,11 @@
-# Fire Emblem: Fortune's Weave 60 FPS mode
+# Fire Emblem: Fortune's Weave 60 FPS and dynamic FPS modes
 
 `Fire Emblem: Fortune's Weave: 60 FPS mode` writes 60 into the game's own target frame rate.
 Gameplay then runs at 60 FPS with its normal speed, instead of the game's shipped 30 FPS.
+
+`Fire Emblem: Fortune's Weave: dynamic FPS up to 120` lets the frame rate follow what the PC
+holds, from 30 up to 120 FPS, at normal game speed: each frame is paced evenly and the game gets
+the target that matches it. See [Dynamic FPS up to 120](#dynamic-fps-up-to-120).
 
 ## The game's target frame rate
 
@@ -38,7 +42,8 @@ The emulator already has three shapes of game-specific frame-rate control:
   [`nx2_frame_interval.h`](../../src/core/hle/service/nx2_frame_interval.h).
 
 Fortune's Weave is the third shape: the game owns the decision, and the emulator only writes its
-target frame rate, as nxnative's host does. No game code is patched.
+target frame rate, as nxnative's host does. The 60 FPS mode patches no game code; the dynamic
+mode changes one instruction sequence above 60 (below).
 
 ## Implementation
 
@@ -77,7 +82,9 @@ target frame rate, as nxnative's host does. No game code is patched.
 
 3. **Settings** (Game Settings > Graphics): the native game modes card has
    `Fire Emblem: Fortune's Weave: 60 FPS mode` (`fe_60fps`, off by default). The 30 FPS fallback
-   is always on while the mode is on; there is no separate setting for it.
+   is always on while the mode is on; there is no separate setting for it. Next to it,
+   `Dynamic FPS up to 120` (`fe_dynamic_fps`, off by default, takes effect when the game
+   starts) takes precedence over the 60 FPS mode.
 
 ## Limits
 
@@ -87,8 +94,7 @@ target frame rate, as nxnative's host does. No game code is patched.
   game at its own rate.
 - The fallback measures about a second of presents before it drops, so a scene that becomes
   heavy at once can play briefly in slow motion.
-- 120 FPS is not implemented. The game would also need its display rate and present interval
-  changed; nxnative does this through its general frame-step controller, not this field alone.
+- Above 60 FPS: see [Dynamic FPS up to 120](#dynamic-fps-up-to-120).
 - Movies are not capped separately. nxnative's tests with this field at 60 played the AV1
   movies; if a cutscene's picture rate is lower than the target, the scene may play at the wrong
   speed. Report it with a log if seen.
@@ -98,3 +104,91 @@ target frame rate, as nxnative's host does. No game code is patched.
 On an RTX 4070 Ti at 1× in the first battle map: 60.0009 FPS over 300 presents (16.6 ms, range
 14–19 ms), with the log's 600-present windows at 0 of 600 at 30 FPS. The 1× title screen held 60
 after its shaders compiled; its heavier loading moments dropped to 30 and returned to 60.
+
+## Dynamic FPS up to 120
+
+`fe_dynamic_fps` (Game Settings > Graphics, the native game modes card) writes a target between 30
+and 120 every frame, following what the PC holds, and holds each present so the game keeps real
+time. The game starts its frames on the Switch 2 vsync event, so the mode raises that event to
+120 Hz for this game when `nx2_frame_rate_limit` is lower (a higher limit is kept); the log says
+`nx2:vi2 vsync rate: 120 Hz`. This happens only when the loader found the target frame rate, so
+a game build the scan doesn't recognise keeps the user's limit and its own rate.
+
+### What the game does with a target above 60
+
+Read from the code of build `DB93B0125F485060`:
+
+- The display rate `+0x1d8` is written once, in the graphics object's constructor (60), and read
+  only by the present: `min(+0x1e0, 60 / min(60, target))` is 1 for any target of 60 or more, so
+  it never needs changing. Above 60 the emulator, not the game's swap interval, sets the pace.
+- There are 76 loads of `+0x1dc` (61 through the global, 15 through a register holding it). All
+  but the present's are `60.0 / target` in float. Seven convert the result back to an integer;
+  six of those stay right with a step below 1 (they accumulate fractions, or turn a duration into
+  frames as `duration / step`). One doesn't: `game::telop::ListResultMenuBase`'s count step
+  (`max(1, (int)step)` at main+0x17885f8, the camp and training result lists) would count twice
+  as fast at 120. Above 60 only, the loader keeps that step fractional: `fcvtzs w8, s0` becomes
+  `fmov s8, s0`, and the clamp's `csinc` and the `ucvtf` become `nop` (the same value as before
+  at 30 and 60). It checks the four original instruction words first and leaves them alone if
+  they differ.
+- `app::time::Manager` (main+0x180eea0) adds the real elapsed time when a frame took at least
+  `step + 0.1` 60 Hz frames, else the step. A frame shorter than its step still counts a whole
+  step, so uneven frames (a short catch-up frame after a slow one) run that part of the game ahead
+  of real time. Measured: a floating, unheld rate at 110-120 FPS ran the game 3.5-5 % ahead. That
+  is why the dynamic mode holds every frame.
+
+### The controller (`src/core/hle/service/nx2_fe_dynamic.h`)
+
+- Each present is held to the previous release plus `1000 / rate` ms, so frames are even and
+  never shorter than their step.
+- The rate follows the game's work time (the time from one release to the next present): the
+  80th percentile of the last 32 frames, plus 3 % and 0.3 ms. It goes down at once and up by at
+  most 1 % a frame, between 30 and 120.
+- The target written for the next frame is the one whose step matches the hold plus 1/8 of the
+  carried error (real frame time minus the `1000 / target` the game credited), so integer
+  rounding and late frames are paid back. Targets up to 1.25 x 120 pay back a debt; 30 is a floor
+  (the game's own slowest step is 2.0). Frames over 100 ms (loads) are not caught up.
+- Every 600 presents the log has `Fire Emblem: Fortune's Weave dynamic FPS: last 600 presents
+  target mean ... paced at ... fps, carried error ... ms, unpaid since start ... ms`.
+
+### Testing overrides
+
+- `EDEN_NX2_FE_TARGET=dynamic[:<min>:<max>]` turns the dynamic mode on with another range;
+  `EDEN_NX2_FE_TARGET=<fps>[:<fallback>]` (e.g. `100`, `120:90`) writes a fixed target, held to
+  `1/target` per present when it is below the vsync rate, with the fallback controller dropping
+  to the second rate (default half). Either overrides the settings, and the vsync event is raised
+  to the top rate as above.
+- `EDEN_NX2_FE_SWING=<period ms>:<fps>` makes every other period's frames take at least
+  `1/<fps>`, as if the game had that much more work, to check that the rate follows the load.
+
+### Measured
+
+RX 7900 XT (RADV), Ryzen 7 5700X3D, Linux; headless gamescope at 120 Hz; a scripted battle (four
+enemy phases with fights); n = 1 run per row unless noted. Internal resolution -> output, FSR 4.
+
+| Mode | Resolution | FPS | p95 / p99 frame (ms) | GPU busy |
+|---|---|---|---|---|
+| 60 FPS mode | handheld 2x (1920x1080 -> 3840x2160) | 59.9 | 19.4 / 21.0 | 70 % |
+| dynamic | docked 1x (1280x720 -> 2560x1440), 2 runs | 105.5 / 107.1 | 11.9 / 17.6; 11.5 / 14.3 | 76-77 % |
+| dynamic | handheld 1x (960x540 -> 1920x1080) | 107.3 | 11.9 / 15.3 | 69 % |
+| dynamic | handheld 2x | 93.7 | 12.7 / 17.0 | 93 % (GPU-bound) |
+| fixed 100 | docked 1x | 98.4 | 12.2 / 16.6 | 72 % |
+| fixed 120 | handheld 1x, 2 runs | 113.8 / 114.0 | 11.2 / 15.2 | 69 % |
+
+At 1x the limit is the CPU side (the GPU command recording thread and the game's main core), not
+the GPU. The dynamic mode's frame-to-frame changes were smaller than a fixed 100's (frames
+differing from the previous one by more than 4 ms: 3.7 % vs 6.6 % docked) at about 7 % more FPS.
+With `EDEN_NX2_FE_SWING=3000:70` the rate alternated between about 66 and 105 FPS every 3 s and
+the carried error stayed within +-0.6 ms.
+
+**Game speed.** Guest call-stack samples (every 2 ms) gave the time each of about 1,500 game
+functions first ran in each enemy phase; the runs were compared pairwise with two 60 FPS mode
+runs. Two 60 FPS mode runs differ by 0.3 %; a target of 60 on a 120 Hz vsync matches them. Higher
+rates reach the same events slightly earlier: fixed 90 0.4-0.7 %, fixed 100 0.7-1.2 %, dynamic
+1-2.7 % (plus 0.1-0.2 s at the start of a phase). The game's own 60 FPS mode is ahead of its 30 FPS
+mode in the same way and by more (0.2-0.4 s at the start of a phase, up to 2.5 s after 20 s): the
+game's sequencing advances in whole frames, so higher rates finish steps sooner. The unheld
+floating rate ran 3.5-5 % ahead.
+
+**Not tested:** a real display or VRR (only a headless 120 Hz compositor), audio sync (the runs had
+no audio output), later and larger maps (the swing test stands in for heavier scenes), the result
+lists the loader patch is for (the scripted battle doesn't open them), Windows, NVIDIA GPUs.
