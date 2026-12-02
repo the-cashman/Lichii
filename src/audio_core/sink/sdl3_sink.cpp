@@ -13,6 +13,7 @@
 #include "audio_core/sink/sink_stream.h"
 #include "common/logging.h"
 #include "common/scope_exit.h"
+#include "common/sdl_audio_mutex.h"
 #include "core/core.h"
 
 namespace AudioCore::Sink {
@@ -23,8 +24,9 @@ namespace {
 /// SDL_InitSubSystem(SDL_INIT_AUDIO) has had its SDL_QuitSubSystem. Taken even when audio is up
 /// already: another user that started it first (RenHDrum's DualSense audio) quits its own
 /// reference when its pad goes away, which must not shut down the sink's streams. Returns whether
-/// the reference was taken; the caller gives it back with SDL_QuitSubSystem(SDL_INIT_AUDIO).
+/// the reference was taken; the caller gives it back with ReleaseAudio().
 [[nodiscard]] bool AcquireAudio() {
+    std::scoped_lock lock{Common::SdlAudioMutex()};
     const bool first = !SDL_WasInit(SDL_INIT_AUDIO);
     if (first) {
         // See https://github.com/PCSX2/pcsx2/pull/12312
@@ -51,6 +53,12 @@ namespace {
     }
     LOG_INFO(Audio_Sink, "SDL audio driver: {}", SDL_GetCurrentAudioDriver());
     return true;
+}
+
+/// Gives back a reference taken by AcquireAudio().
+void ReleaseAudio() {
+    std::scoped_lock lock{Common::SdlAudioMutex()};
+    SDL_QuitSubSystem(SDL_INIT_AUDIO);
 }
 
 SDL_AudioDeviceID FindAudioDeviceByName(const std::string& device_name, bool capture) {
@@ -265,7 +273,7 @@ SDLSink::~SDLSink() {
     // The streams go before the reference that keeps SDL audio up for them.
     sink_streams.clear();
     if (audio_reference) {
-        SDL_QuitSubSystem(SDL_INIT_AUDIO);
+        ReleaseAudio();
     }
 }
 
@@ -314,7 +322,7 @@ std::vector<std::string> ListSDLSinkDevices(bool capture) {
         return {}; // no devices
     }
     SCOPE_EXIT {
-        SDL_QuitSubSystem(SDL_INIT_AUDIO);
+        ReleaseAudio();
     };
 
     std::vector<std::string> device_list;
