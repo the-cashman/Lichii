@@ -4,7 +4,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <optional>
 #include <thread>
+#include <utility>
 
 #include "common/display_hdr.h"
 #include "common/dkb_frame_trace.h"
@@ -19,6 +25,7 @@
 #include "video_core/nx2_profile.h"
 #ifdef HAS_LSFG
 #include "video_core/renderer_vulkan/present/lsfg_common.h"
+#include "video_core/renderer_vulkan/present/util.h"
 #endif
 #include "video_core/renderer_vulkan/vk_ocarina_hdr.h"
 #include "video_core/renderer_vulkan/vk_present_manager.h"
@@ -210,6 +217,15 @@ PresentManager::PresentManager(const vk::Instance& instance_,
         free_queue.push_back(&frame);
     }
 
+    if (const char* path = std::getenv("EDEN_NX2_LUMA_LOG"); path != nullptr && *path != '\0') {
+        luma_log = std::fopen(path, "w");
+        if (luma_log == nullptr) {
+            LOG_ERROR(Render_Vulkan, "EDEN_NX2_LUMA_LOG: can't open {}", path);
+        } else {
+            std::fprintf(luma_log, "# seq,composite_ns,format,mean,cells (24x14, 2 hex digits each)\n");
+        }
+    }
+
     if (use_present_thread) {
         StartPresentThread();
     }
@@ -259,6 +275,141 @@ PresentManager::~PresentManager() {
 #ifdef EGLANTINE_STREAMLINE
     Streamline::FrameGenSuspend();
 #endif
+    if (luma_log != nullptr) {
+        std::fclose(luma_log);
+    }
+}
+
+namespace {
+constexpr u32 LumaGridW = 24;
+constexpr u32 LumaGridH = 14;
+constexpr u32 LumaCells = LumaGridW * LumaGridH;
+constexpr VkDeviceSize LumaStride = 8; // one texel of up to 8 bytes per cell
+
+float HalfToFloat(u16 h) {
+    const u32 sign = (h >> 15) & 1;
+    const u32 exponent = (h >> 10) & 0x1f;
+    const u32 mantissa = h & 0x3ff;
+    float value;
+    if (exponent == 0) {
+        value = static_cast<float>(mantissa) / 1024.0f / 16384.0f;
+    } else if (exponent == 31) {
+        value = mantissa != 0 ? 0.0f : 65504.0f;
+    } else {
+        value = (1.0f + static_cast<float>(mantissa) / 1024.0f) *
+                static_cast<float>(1u << exponent) / 32768.0f;
+    }
+    return sign != 0 ? -value : value;
+}
+
+/// A cell's luma in 0..1: Rec. 2020/709 weights on the encoded values (PQ or sRGB), or for
+/// linear scRGB (RGBA16F) a 1/2.4 power of the linear luma relative to 12.5 (1000 nits).
+std::optional<float> CellLuma(VkFormat format, const u8* texel) {
+    u32 word;
+    std::memcpy(&word, texel, sizeof(word));
+    switch (format) {
+    case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+        return (0.2627f * (word & 0x3ff) + 0.6780f * ((word >> 10) & 0x3ff) +
+                0.0593f * ((word >> 20) & 0x3ff)) /
+               1023.0f;
+    case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
+        return (0.2627f * ((word >> 20) & 0x3ff) + 0.6780f * ((word >> 10) & 0x3ff) +
+                0.0593f * (word & 0x3ff)) /
+               1023.0f;
+    case VK_FORMAT_R8G8B8A8_UNORM:
+    case VK_FORMAT_R8G8B8A8_SRGB:
+        return (0.2126f * texel[0] + 0.7152f * texel[1] + 0.0722f * texel[2]) / 255.0f;
+    case VK_FORMAT_B8G8R8A8_UNORM:
+    case VK_FORMAT_B8G8R8A8_SRGB:
+        return (0.2126f * texel[2] + 0.7152f * texel[1] + 0.0722f * texel[0]) / 255.0f;
+    case VK_FORMAT_R16G16B16A16_SFLOAT: {
+        std::array<u16, 3> h;
+        std::memcpy(h.data(), texel, sizeof(h));
+        const float y = 0.2126f * HalfToFloat(h[0]) + 0.7152f * HalfToFloat(h[1]) +
+                        0.0722f * HalfToFloat(h[2]);
+        return std::pow(std::clamp(y / 12.5f, 0.0f, 1.0f), 1.0f / 2.4f);
+    }
+    default:
+        return std::nullopt;
+    }
+}
+} // namespace
+
+void PresentManager::RecordLumaProbe(Frame* frame, vk::CommandBuffer cmdbuf) {
+    frame->luma_seq = 0;
+    if (luma_log == nullptr || frame->width == 0 || frame->height == 0) {
+        return;
+    }
+    if (!frame->luma_buffer) {
+        frame->luma_buffer =
+            CreateWrappedBuffer(memory_allocator, LumaCells * LumaStride, MemoryUsage::Download);
+    }
+    std::array<VkBufferImageCopy, LumaCells> regions;
+    for (u32 gy = 0; gy < LumaGridH; ++gy) {
+        for (u32 gx = 0; gx < LumaGridW; ++gx) {
+            const u32 cell = gy * LumaGridW + gx;
+            regions[cell] = VkBufferImageCopy{
+                .bufferOffset = cell * LumaStride,
+                .bufferRowLength = 0,
+                .bufferImageHeight = 0,
+                .imageSubresource{
+                    .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                    .mipLevel = 0,
+                    .baseArrayLayer = 0,
+                    .layerCount = 1,
+                },
+                .imageOffset{
+                    .x = static_cast<s32>((2 * gx + 1) * frame->width / (2 * LumaGridW)),
+                    .y = static_cast<s32>((2 * gy + 1) * frame->height / (2 * LumaGridH)),
+                    .z = 0,
+                },
+                .imageExtent{1, 1, 1},
+            };
+        }
+    }
+    cmdbuf.CopyImageToBuffer(*frame->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                             *frame->luma_buffer, regions);
+    cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0,
+                           VkMemoryBarrier{
+                               .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                               .pNext = nullptr,
+                               .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                               .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
+                           });
+    frame->luma_seq = present_seq;
+    frame->luma_composite_ns = frame->composite_ns;
+    frame->luma_format = frame->image_format;
+}
+
+void PresentManager::WriteLumaProbe(Frame* frame) {
+    if (luma_log == nullptr || frame->luma_seq == 0 || !frame->luma_buffer) {
+        return;
+    }
+    const u64 seq = std::exchange(frame->luma_seq, 0);
+    frame->luma_buffer.Invalidate();
+    const auto bytes = frame->luma_buffer.Mapped();
+    std::array<char, LumaCells * 2 + 1> cells{};
+    static constexpr char Hex[] = "0123456789abcdef";
+    float sum = 0.0f;
+    for (u32 cell = 0; cell < LumaCells; ++cell) {
+        const auto luma = CellLuma(frame->luma_format, bytes.data() + cell * LumaStride);
+        if (!luma) {
+            static bool reported = false;
+            if (!std::exchange(reported, true)) {
+                LOG_WARNING(Render_Vulkan, "EDEN_NX2_LUMA_LOG: format {} not decoded",
+                            static_cast<int>(frame->luma_format));
+            }
+            return;
+        }
+        const float value = std::clamp(*luma, 0.0f, 1.0f);
+        sum += value;
+        const u32 q = static_cast<u32>(value * 255.0f + 0.5f);
+        cells[cell * 2] = Hex[q >> 4];
+        cells[cell * 2 + 1] = Hex[q & 0xf];
+    }
+    std::fprintf(luma_log, "%llu,%lld,%d,%.4f,%s\n", static_cast<unsigned long long>(seq),
+                 static_cast<long long>(frame->luma_composite_ns),
+                 static_cast<int>(frame->luma_format), sum / LumaCells, cells.data());
 }
 
 Frame* PresentManager::GetRenderFrame() {
@@ -281,6 +432,7 @@ Frame* PresentManager::GetRenderFrame() {
     }
     blocked_time.fetch_add((std::chrono::steady_clock::now() - waiting).count(),
                            std::memory_order_relaxed);
+    WriteLumaProbe(frame);
     frame->present_done.Reset();
     frame->color_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
     frame->present_spacing = {};
@@ -781,6 +933,7 @@ void PresentManager::CopyToSwapchainImpl(Frame* frame) {
 
     cmdbuf.PipelineBarrier(vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER, VK_PIPELINE_STAGE_TRANSFER_BIT, {},
                            {}, {}, pre_barriers);
+    RecordLumaProbe(frame, cmdbuf);
 
     if (transfer_mode == TransferMode::Blit) {
         cmdbuf.BlitImage(*frame->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image,
