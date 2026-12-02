@@ -2580,13 +2580,10 @@ private:
 
         if (!enabled) {
             if (std::exchange(m_fe_target.enabled, false)) {
+                // Put back the value the game last wrote: gameplay's 30, or a menu's 60 that the
+                // fallback had replaced with 30. Leave a value the game did not use.
                 const u32 restore = m_fe_target.game_value.value_or(0);
-                // Gameplay's 30 is what a disabled mode must put back; a menu already wants the
-                // 60 that was written. Leave a 30 in place, and a value the game did not use.
-                if (restore == 30 && current != 30) {
-                    memory.Write32(address, 30);
-                } else if (restore != 0 && restore != 30 && restore != 60 &&
-                           current != restore) {
+                if (restore != 0 && current != restore) {
                     memory.Write32(address, restore);
                 }
                 LOG_INFO(Service, "nx2:vi2 Fire Emblem: Fortune's Weave 60 FPS mode off");
