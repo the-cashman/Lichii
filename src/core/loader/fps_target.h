@@ -4,6 +4,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <optional>
@@ -24,6 +25,64 @@ struct Target {
     u32 readers{};
     u32 stores_of_thirty{};
 };
+
+/// EDEN_NX2_FE_TARGET=<fps>[:<fallback fps>]: Fortune's Weave's target frame rate when it is not
+/// the 60 FPS mode's 60, e.g. 100, or 120:90 (needs a guest vsync of at least that rate:
+/// nx2_frame_rate_limit). The fallback rate (default half) is what fe_60fps_fallback drops to.
+/// top 0 when unset or out of 30..240.
+/// dynamic[:<min>:<max>] (default 30:120): the target follows the measured frame rate between
+/// min and max, so the game's step (60 / target) tracks real time while the rate floats; top is
+/// max and fallback min then.
+struct Forced {
+    u32 top{};
+    u32 fallback{};
+    bool dynamic{};
+};
+
+inline Forced ParseForced(const char* text) {
+    if (text == nullptr) {
+        return {};
+    }
+    if (std::strncmp(text, "dynamic", 7) == 0) {
+        unsigned long low = 30;
+        unsigned long high = 120;
+        const char* rest = text + 7;
+        if (*rest == ':') {
+            char* end = nullptr;
+            low = std::strtoul(rest + 1, &end, 10);
+            if (end != nullptr && *end == ':') {
+                high = std::strtoul(end + 1, nullptr, 10);
+            }
+        }
+        if (low < 20 || high > 240 || low >= high) {
+            low = 30;
+            high = 120;
+        }
+        return {static_cast<u32>(high), static_cast<u32>(low), true};
+    }
+    char* end = nullptr;
+    const unsigned long top = std::strtoul(text, &end, 10);
+    if (top < 30 || top > 240) {
+        return {};
+    }
+    unsigned long fallback = top / 2;
+    if (end != nullptr && *end == ':') {
+        const unsigned long value = std::strtoul(end + 1, nullptr, 10);
+        if (value >= 20 && value < top) {
+            fallback = value;
+        }
+    }
+    return {static_cast<u32>(top), static_cast<u32>(fallback)};
+}
+
+inline const Forced& ForcedTargets() {
+    static const Forced value = ParseForced(std::getenv("EDEN_NX2_FE_TARGET"));
+    return value;
+}
+
+inline u32 ForcedTarget() {
+    return ForcedTargets().top;
+}
 
 namespace detail {
 
