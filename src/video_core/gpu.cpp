@@ -427,12 +427,20 @@ struct GPU::Impl {
         return area;
     }
 
+    /// [fe-stalls] EDEN_NX2_FRAME_LOG: how the calling thread's last OnCPURead went (CpuRead event).
+    static inline thread_local u64 t_read_flags{};
+    static inline thread_local u64 t_read_sync_ns{};
+
     VideoCore::RasterizerDownloadArea OnCPURead(DAddr addr, u64 size) {
+        t_read_flags = 0;
+        t_read_sync_ns = 0;
         auto raster_area = renderer->ReadRasterizer()->GetFlushArea(addr, size);
         if (raster_area.preemtive) {
+            t_read_flags = 1;
             return raster_area;
         }
         if (raster_area.wait_landing) {
+            t_read_flags |= 2;
             raster_area = WaitForLanding(addr, size, raster_area);
             if (raster_area.preemtive) {
                 return raster_area;
@@ -450,6 +458,7 @@ struct GPU::Impl {
             namespace AsyncReadback = VideoCore::AsyncReadback;
             const u64 request = AsyncReadback::Now();
             const u64 area_size = raster_area.end_address - raster_area.start_address;
+            t_read_flags |= raster_area.in_flight ? 12 : 8;
             // In flight: an earlier read's downloads cover the area, only FinishRead is left.
             if (!raster_area.in_flight) {
                 const u64 fence = RequestSyncOperation([this, raster_area, area_size]() {
@@ -463,6 +472,9 @@ struct GPU::Impl {
                 });
                 gpu_thread.TickGPU(is_async);
                 WaitForSyncOperation(fence);
+                if (Common::Nx2FrameLog::Enabled()) [[unlikely]] {
+                    t_read_sync_ns = AsyncReadback::Now() - request;
+                }
             }
             // The GPU thread submitted the downloads without waiting for the host GPU: this thread
             // waits for them and writes them to guest memory, while the GPU thread goes on.
@@ -920,9 +932,14 @@ VideoCore::RasterizerDownloadArea GPU::OnCPURead(PAddr addr, u64 size) {
     if (Common::Nx2FrameLog::Enabled()) [[unlikely]] {
         const u64 start = Common::Nx2FrameLog::Now();
         auto area = impl->OnCPURead(addr, size);
+        const u64 end = Common::Nx2FrameLog::Now();
         Common::Nx2FrameLog::Count(Common::Nx2FrameLog::Counter::CpuReads);
-        Common::Nx2FrameLog::Count(Common::Nx2FrameLog::Counter::CpuReadNs,
-                                   Common::Nx2FrameLog::Now() - start);
+        Common::Nx2FrameLog::Count(Common::Nx2FrameLog::Counter::CpuReadNs, end - start);
+        const u64 dur_us = (std::min<u64>)((end - start) / 1000, 0xfffff);
+        const u64 sync_us = (std::min<u64>)(Impl::t_read_sync_ns / 1000, 0xfffff);
+        Common::Nx2FrameLog::Event(Common::Nx2FrameLog::EventKind::CpuRead, start,
+                                   dur_us | (sync_us << 20) | ((Impl::t_read_flags & 0xf) << 40) |
+                                       (((addr >> 12) & 0xfffff) << 44));
         return area;
     }
     return impl->OnCPURead(addr, size);
