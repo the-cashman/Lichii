@@ -13,6 +13,7 @@
 #include <string>
 
 #include "common/logging.h"
+#include "common/sdl_audio_mutex.h"
 #include "input_common/helpers/dualsense_haptics.h"
 
 namespace InputCommon {
@@ -66,6 +67,18 @@ bool IsDualSenseAudioDeviceName(const char* name) {
     return std::strstr(name, "DualSense") != nullptr ||
            std::strstr(name, "Wireless Controller") != nullptr;
 }
+
+// SDL audio references, serialized with the audio sink's (Common::SdlAudioMutex). Callers hold
+// haptics_mutex, which comes first in the lock order.
+bool AcquireAudio() {
+    std::scoped_lock lock{Common::SdlAudioMutex()};
+    return SDL_InitSubSystem(SDL_INIT_AUDIO);
+}
+
+void ReleaseAudio() {
+    std::scoped_lock lock{Common::SdlAudioMutex()};
+    SDL_QuitSubSystem(SDL_INIT_AUDIO);
+}
 } // Anonymous namespace
 
 DualSenseHaptics::~DualSenseHaptics() {
@@ -83,14 +96,14 @@ bool DualSenseHaptics::Open() {
     // Its own reference on SDL's audio subsystem (SDL counts them), held while the stream is
     // open: another user of SDL audio (the audio sink, RenHDrum) quitting its own then can't
     // stop the haptics stream.
-    if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
+    if (!AcquireAudio()) {
         LOG_ERROR(Input, "Failed to initialize SDL audio for DualSense haptics: {}",
                   SDL_GetError());
         device_in_use = false;
         return false;
     }
-    const auto give_up = [this] {
-        SDL_QuitSubSystem(SDL_INIT_AUDIO);
+    const auto give_up = [] {
+        ReleaseAudio();
         device_in_use = false;
         return false;
     };
@@ -156,7 +169,7 @@ void DualSenseHaptics::Close() {
     SDL_DestroyAudioStream(stream);
     stream = nullptr;
     // Open's reference: held exactly while a stream is.
-    SDL_QuitSubSystem(SDL_INIT_AUDIO);
+    ReleaseAudio();
     device = 0;
     device_in_use = false;
 }
