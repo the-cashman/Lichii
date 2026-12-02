@@ -478,7 +478,9 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
               "Takes precedence over dynamic FPS."));
     INSERT(Settings, fe_60fps, tr("Fire Emblem: Fortune's Weave: 60 FPS mode"),
            tr("Raises the game's target frame rate from 30 to 60 in gameplay, so it runs at 60 FPS "
-              "at its normal speed. When your PC can't hold 60 FPS, the game switches back to "
+              "at its normal speed. Works only when Lichii finds the game's target frame rate as "
+              "the game starts (the log says \"target frame rate not found\" when it doesn't). "
+              "When your PC can't hold 60 FPS, the game switches back to "
               "30 FPS and keeps normal speed, then tries 60 again every few seconds."));
     INSERT(Settings, fe_dynamic_fps,
            tr("Fire Emblem: Fortune's Weave: dynamic FPS up to 120 (experimental)"),

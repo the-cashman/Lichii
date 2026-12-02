@@ -93,6 +93,11 @@ inline Forced Mode(bool dynamic_setting) {
 
 namespace detail {
 
+/// Whether size bytes at offset lie within total bytes, without the offset + size overflowing.
+constexpr bool Fits(u64 offset, u64 size, u64 total) {
+    return offset <= total && size <= total - offset;
+}
+
 inline u32 ReadWord(std::span<const u8> image, u64 offset) {
     u32 value{};
     std::memcpy(&value, image.data() + offset, sizeof(value));
@@ -108,20 +113,67 @@ constexpr bool IsLdrX(u32 word) {
 }
 
 /// Whether the instruction may write the general register. Stores, branches and FP/SIMD data
-/// processing do not; fmov to a general register is the exception.
+/// processing do not; conversions and moves from FP to a general register (fcvt*, fmov) do, and
+/// so do both destinations of ldp and the base register of a pre- or post-indexed access.
 constexpr bool WritesGeneral(u32 word, u32 reg) {
     if ((word & 0x0A000000) == 0x08000000) { // Loads and stores.
+        if ((word & 0x3B000000) == 0x18000000) { // ldr (literal): bit 22 is part of the offset.
+            return ((word >> 26) & 1) == 0 && (word & 31) == reg;
+        }
+        const bool pair = (word & 0x3A000000) == 0x28000000;
+        // Writeback: ldr/str [xN, #imm]! or [xN], #imm (bits 11:10 = 01 or 11), ldp/stp likewise
+        // (bit 23).
+        const bool writeback = pair ? ((word >> 23) & 1) != 0
+                                    : (word & 0x3B200000) == 0x38000000 && ((word >> 10) & 1) != 0;
+        if (writeback && ((word >> 5) & 31) == reg) {
+            return true;
+        }
         if (((word >> 22) & 1) == 0 || ((word >> 26) & 1) != 0) {
             return false; // A store, or a load into an FP/SIMD register.
         }
-        return (word & 31) == reg;
+        return (word & 31) == reg || (pair && ((word >> 10) & 31) == reg);
     }
     if ((word & 0x1C000000) == 0x14000000) { // Branches, system instructions.
         return false;
     }
-    if ((word & 0x1F000000) == 0x1E000000 && ((word >> 29) & 1) == 0 &&
-        (word & 0xFFFFFC00) != 0x1E260000 && (word & 0xFFFFFC00) != 0x9E660000) {
+    if ((word & 0x1F000000) == 0x1E000000 && ((word >> 29) & 1) == 0) { // Scalar FP.
+        if ((word & 0x5F20FC00) == 0x1E200000) { // Conversion between FP and integer.
+            const u32 opcode = (word >> 16) & 7;
+            return opcode != 2 && opcode != 3 && opcode != 7 && (word & 31) == reg;
+        }
         return false;
+    }
+    return (word & 31) == reg;
+}
+
+/// Whether the instruction may write the FP/SIMD register `reg` (b/h/s/d/q). Loads into FP/SIMD
+/// registers and FP/SIMD data processing do; stores, general-register instructions and
+/// conversions or moves to a general register do not. Unknown FP/SIMD forms count as writes.
+constexpr bool WritesFloat(u32 word, u32 reg) {
+    if ((word & 0x0A000000) == 0x08000000) { // Loads and stores.
+        if ((word & 0x3B000000) == 0x18000000) { // ldr (literal): bit 22 is part of the offset.
+            return ((word >> 26) & 1) != 0 && (word & 31) == reg;
+        }
+        if (((word >> 26) & 1) == 0 || ((word >> 22) & 1) == 0) {
+            return false; // A general register, or a store.
+        }
+        const u32 rt = word & 31;
+        if ((word & 0x3E000000) == 0x0C000000) { // ld1-ld4: up to four registers from rt.
+            return ((reg - rt) & 31) < 4;
+        }
+        if ((word & 0x3A000000) == 0x28000000) { // ldp
+            return rt == reg || ((word >> 10) & 31) == reg;
+        }
+        return rt == reg;
+    }
+    if ((word & 0x0E000000) != 0x0E000000) { // Not FP/SIMD data processing.
+        return false;
+    }
+    if ((word & 0x5F20FC00) == 0x1E200000) { // Conversion between FP and integer.
+        const u32 opcode = (word >> 16) & 7;
+        if (opcode != 2 && opcode != 3 && opcode != 7) {
+            return false; // fcvt* or fmov to a general register.
+        }
     }
     return (word & 31) == reg;
 }
@@ -180,7 +232,7 @@ inline std::optional<u64> GlobalOf(std::span<const u8> image, u64 pc, u32 base, 
                         return std::nullopt;
                     }
                     const u64 global = *page + ((next >> 10) & 0xFFF);
-                    if (global >= data_offset && global + sizeof(u64) <= image.size()) {
+                    if (global >= data_offset && Fits(global, sizeof(u64), image.size())) {
                         return global;
                     }
                     return std::nullopt;
@@ -192,13 +244,13 @@ inline std::optional<u64> GlobalOf(std::span<const u8> image, u64 pc, u32 base, 
                         return std::nullopt;
                     }
                     const u64 entry = *page + ((next >> 10) & 0xFFF) * 8;
-                    if (entry + sizeof(u64) > image.size()) {
+                    if (!Fits(entry, sizeof(u64), image.size())) {
                         return std::nullopt;
                     }
                     u64 value{};
                     std::memcpy(&value, image.data() + entry, sizeof(value));
                     // Not relocated yet: a module-relative address is still in the slot.
-                    if (value >= data_offset && value + sizeof(u64) <= image.size()) {
+                    if (value >= data_offset && Fits(value, sizeof(u64), image.size())) {
                         return value;
                     }
                     return std::nullopt;
@@ -259,6 +311,10 @@ inline std::optional<Target> Find(std::span<const u8> image, u64 text_offset, u6
                     conv = at;
                     break;
                 }
+                // Another load into sT: the conversion would read that value instead.
+                if (detail::WritesFloat(next, target_reg)) {
+                    break;
+                }
             }
             if (!converted) {
                 continue;
@@ -274,6 +330,10 @@ inline std::optional<Target> Find(std::span<const u8> image, u64 text_offset, u6
                 const u32 next = detail::ReadWord(image, at);
                 if ((next & 0xFFE0FC00) == 0x1E201800 && ((next >> 16) & 31) == *converted) {
                     div = at;
+                    break;
+                }
+                // sC replaced before the division: it no longer divides by the target.
+                if (detail::WritesFloat(next, *converted)) {
                     break;
                 }
             }
@@ -294,7 +354,8 @@ inline std::optional<Target> Find(std::span<const u8> image, u64 text_offset, u6
                     fmov = at;
                     break;
                 }
-                if (detail::WritesGeneral(next, dividend)) {
+                // The dividend is an s register: only an FP/SIMD write replaces it.
+                if (detail::WritesFloat(next, dividend)) {
                     break;
                 }
             }
