@@ -85,6 +85,11 @@ enum class EventKind : u32 {
     /// duration us (20 bits) | sync-op wait us << 20 | flags << 40 (1 no wait needed, 2 waited for
     /// a landing, 4 in flight, 8 async read-back) | (address >> 12, 20 bits) << 44
     CpuRead = 6,
+    /// [fe-stalls] a GPU write recorded over a page the guest reads back (NoteReadBackWrite), per
+    /// page: (page >> 12, 20 bits) | unread writes << 20 | reads in a row << 28 | queued early << 36
+    ReadBackWrite = 7,
+    /// [fe-stalls] RecordEarlyDownloads: pages | 1 << 32 when its bounds dropped them
+    EarlyDownload = 8,
 };
 
 namespace detail {
