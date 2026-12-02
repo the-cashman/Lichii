@@ -36,6 +36,38 @@
 #include "lichii/spotlight/theme.h"
 #include "main_window.h"
 
+#if defined(__unix__) && !defined(__APPLE__) && !defined(__ANDROID__)
+#include <cstdio>
+#include <QByteArray>
+#include <QString>
+#include <QtGlobal>
+
+namespace {
+QtMessageHandler g_previous_qt_message_handler = nullptr;
+
+/// Qt's xcb plugin ends the process with exit(1) right after its "The X11 connection broke"
+/// warning when the X server goes away under a running game (gamescope stopped or killed).
+/// exit() runs the static destructors while the emulation threads still use those objects: the
+/// process then crashed in a different thread every time. Nothing can be shown or saved without
+/// the X server anyway, so the process ends at once instead, as gamescope's reaper would end it.
+void EndOnX11ConnectionLoss(QtMsgType type, const QMessageLogContext& context,
+                            const QString& message) {
+    if (g_previous_qt_message_handler != nullptr) {
+        g_previous_qt_message_handler(type, context, message);
+    } else {
+        const QByteArray text = qFormatLogMessage(type, context, message).toLocal8Bit();
+        std::fprintf(stderr, "%s\n", text.constData());
+    }
+    if (message.startsWith(QStringLiteral("The X11 connection broke"))) {
+        std::fputs("Lichii: X server connection lost, ending the process without exit handlers\n",
+                   stderr);
+        std::fflush(stderr);
+        std::_Exit(1);
+    }
+}
+} // namespace
+#endif
+
 #ifdef _WIN32
 static void OverrideWindowsFont() {
     // Qt5 chooses these fonts on Windows and they have fairly ugly alphanumeric/cyrillic characters
@@ -190,6 +222,9 @@ int main(int argc, char* argv[]) {
     QApplication::setStyle(QStringLiteral("windowsvista"));
 #endif
 
+#if defined(__unix__) && !defined(__APPLE__) && !defined(__ANDROID__)
+    g_previous_qt_message_handler = qInstallMessageHandler(EndOnX11ConnectionLoss);
+#endif
     QApplication app(argc, argv);
 
 #ifdef _WIN32
