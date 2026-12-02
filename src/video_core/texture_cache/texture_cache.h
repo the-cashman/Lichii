@@ -647,7 +647,23 @@ void TextureCache<P>::RunGarbageCollector(bool out_of_memory, bool at_critical) 
                 }
             }
         } else {
-            lru_cache.ForEachItemBelow(last_tick, Cleanup);
+            // Not Cleanup straight from the traversal: ForEachItemBelow keeps the next item while
+            // Cleanup runs, and a write-back Cleanup queues can flush the batch, which deletes
+            // the images queued so far (one of them can be that next item). Candidates gathered
+            // first leave queued images out, so a flush before a candidate's turn can't delete it.
+            std::vector<ImageId> candidates;
+            const size_t limit = num_iterations * 8;
+            lru_cache.ForEachItemBelow(last_tick, [&](ImageId image_id) {
+                if (!IsPending(image_id) && CanEvict(image_id)) {
+                    candidates.push_back(image_id);
+                }
+                return candidates.size() >= limit;
+            });
+            for (const ImageId image_id : candidates) {
+                if (Cleanup(image_id)) {
+                    break;
+                }
+            }
         }
     };
     const u64 usage_at_start = total_used_memory;
