@@ -13,8 +13,12 @@
 // RenHDrum's DualSense audio started SDL audio before the sink and quit its reference when the
 // pad disconnected, which shut SDL audio down under the game's stream (Star Fox, error 2153-0002).
 TEST_CASE("SDL sink holds its own SDL audio reference", "[audio_core][sdl_sink]") {
+    // SDL_WasInit only says whether audio is up, not how many references it has: a reference
+    // leaked here would not show if audio were already up.
+    if (SDL_WasInit(SDL_INIT_AUDIO) != 0) {
+        SKIP("SDL audio is already initialized");
+    }
     SDL_SetHint(SDL_HINT_AUDIO_DRIVER, "dummy");
-    const bool up_before = SDL_WasInit(SDL_INIT_AUDIO) != 0;
     // Another user starts SDL audio first.
     REQUIRE(SDL_InitSubSystem(SDL_INIT_AUDIO));
     {
@@ -27,7 +31,7 @@ TEST_CASE("SDL sink holds its own SDL audio reference", "[audio_core][sdl_sink]"
         CHECK(SDL_WasInit(SDL_INIT_AUDIO) != 0);
     }
     // The sink gave its reference back.
-    CHECK((SDL_WasInit(SDL_INIT_AUDIO) != 0) == up_before);
+    CHECK(SDL_WasInit(SDL_INIT_AUDIO) == 0);
     SDL_ResetHint(SDL_HINT_AUDIO_DRIVER);
 }
 
@@ -35,8 +39,10 @@ TEST_CASE("SDL sink holds its own SDL audio reference", "[audio_core][sdl_sink]"
 // and give back SDL audio references from different threads. SDL's reference counts are plain
 // counters, so all of them go through one lock (Common::SdlAudioMutex).
 TEST_CASE("SDL audio references from several threads", "[audio_core][sdl_sink]") {
+    if (SDL_WasInit(SDL_INIT_AUDIO) != 0) {
+        SKIP("SDL audio is already initialized");
+    }
     SDL_SetHint(SDL_HINT_AUDIO_DRIVER, "dummy");
-    const bool up_before = SDL_WasInit(SDL_INIT_AUDIO) != 0;
     const auto run_threads = [] {
         std::vector<std::thread> threads;
         for (int t = 0; t < 4; ++t) {
@@ -70,9 +76,9 @@ TEST_CASE("SDL audio references from several threads", "[audio_core][sdl_sink]")
     run_threads();
     CHECK(SDL_WasInit(SDL_INIT_AUDIO) != 0);
     SDL_QuitSubSystem(SDL_INIT_AUDIO);
-    CHECK((SDL_WasInit(SDL_INIT_AUDIO) != 0) == up_before);
+    CHECK(SDL_WasInit(SDL_INIT_AUDIO) == 0);
     // Without it, the threads also start and stop SDL audio.
     run_threads();
-    CHECK((SDL_WasInit(SDL_INIT_AUDIO) != 0) == up_before);
+    CHECK(SDL_WasInit(SDL_INIT_AUDIO) == 0);
     SDL_ResetHint(SDL_HINT_AUDIO_DRIVER);
 }
