@@ -861,8 +861,13 @@ void PresentManager::CopyToSwapchainImpl(Frame* frame) {
         frame->present_done.Wait();
         const auto ready = std::chrono::steady_clock::now();
         const s64 interval = Tegra::Nx2Pace::IntervalNs();
-        const auto slot =
-            pace_grid.Next(ready, interval, pace.decay_ns, pace.max_hold_ns, pace.margin_ns);
+        auto slot = Tegra::Nx2Pace::PresentGrid::Slot{ready, false};
+        if (Tegra::Nx2Pace::HoldInPeriod(ready)) {
+            slot = pace_grid.Next(ready, interval, pace.decay_ns, pace.max_hold_ns, pace.margin_ns);
+        } else {
+            // EDEN_NX2_PACE_HOLD_AB_MS's off period: present when ready, start a new grid after.
+            pace_grid.Reset();
+        }
         SleepUntil(slot.release);
         const auto ns = [](std::chrono::steady_clock::time_point t) {
             return std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch())
