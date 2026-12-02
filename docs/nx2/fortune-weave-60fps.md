@@ -155,7 +155,7 @@ the PC holds and the game keeps real time:
 | fixed 100 | handheld 2x | 94.3 | 12.8 / 17.1 | 93 % |
 | fixed 100 | handheld 1x | 99.1-99.3 | 12.0 / 14.8 | 69 % |
 | dynamic | handheld 1x | 107.3 | 11.9 / 15.3 | 69 % |
-| dynamic | docked 1x (1280x720 -> 2560x1440) | 105.5 | 11.9 / 17.6 | 76 % |
+| dynamic | docked 1x (1280x720 -> 2560x1440) | 105.5 / 107.1 | 11.5-11.9 / 14.3-17.6 | 76-77 % |
 | dynamic | handheld 2x | 93.7 | 12.7 / 17.0 | 93 % |
 
 At 1x the limit is the CPU side (GPU back thread ~72-79 % busy, guest core 0 ~70-76 %), not the GPU.
@@ -163,7 +163,7 @@ At 1x the limit is the CPU side (GPU back thread ~72-79 % busy, guest core 0 ~70
 **Game speed** (guest call-stack samples, onsets of ~1500 functions per run over the four enemy phases,
 compared with two 60 FPS runs; `~/repos/oot-bench/fe120/samptime.py`): two 60 FPS runs differ by 0.3 %;
 target 60 on a 120 Hz vsync matches. Higher targets reach events slightly earlier: 90 0.4-0.7 %,
-100 0.7-1.2 %, dynamic held ~1-2 % (plus 0.1-0.2 s at the start of a phase). The game's own 60 FPS
+100 0.7-1.2 %, dynamic (held) 1-2.7 % over four runs (plus 0.1-0.2 s at the start of a phase). The game's own 60 FPS
 mode is ahead of its 30 FPS mode the same way and more (0.2-0.4 s at the start of a phase, up to
 2.5 s after 20 s): the game's sequencing advances in whole frames, so higher rates finish sooner.
 An unheld floating rate ran 3.5-5 % ahead (`app::time::Manager` over uneven frames); that's why the
