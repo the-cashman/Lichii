@@ -448,6 +448,7 @@ std::optional<VAddr> AppLoader_NSO::LoadModule(Kernel::KProcess& process, Core::
     u64 frame_target_offset = 0;
     u32 frame_target_field = 0;
     u64 talk_text_word_offset = 0;
+    bool frame_target_result_step_patched = false;
     if (name == "main" && process.GetProgramId() == Settings::FortuneWeaveProgramId) {
         const auto& text = nso_header.segments[0];
         const auto& data = nso_header.segments[2];
@@ -471,28 +472,24 @@ std::optional<VAddr> AppLoader_NSO::LoadModule(Kernel::KProcess& process, Core::
             }
             target = known;
 
-            // Above 60 FPS the target's step 60 / target is below 1. One reader truncates it to
-            // an integer of at least 1 (game::telop::ListResultMenuBase, the result lists' count
-            // step: fcvtzs w8, s0; cmp w8, #1; csinc w8, w8, wzr, gt; ucvtf s8, w8), which at
-            // 120 FPS counts twice as fast. fmov s8, s0 keeps the step itself: the same value at
-            // 30 and 60, half at 120.
+            // Above 60 FPS the target's step 60 / target is below 1, and one of the field's
+            // readers truncates it to an integer of at least 1 (the result lists' count step,
+            // FpsTarget::PatchResultStep). Only above 60; without the patch the emulator writes
+            // no target above 60 (FpsTarget::Limit).
             constexpr u64 ResultStepSite = 0x17885F8;
-            constexpr std::array<u32, 4> ResultStep{0x1E380008, 0x7100051F, 0x1A9FC508,
-                                                    0x1E230108};
-            if (FpsTarget::ForcedTarget() > 60 &&
-                ResultStepSite + sizeof(ResultStep) <= text.location + text.size) {
-                u8* const site = codeset.memory.data() + module_start + ResultStepSite;
-                if (std::memcmp(site, ResultStep.data(), sizeof(ResultStep)) == 0) {
-                    const std::array<u32, 4> patched{0x1E204008, 0x7100051F, 0xD503201F,
-                                                     0xD503201F};
-                    std::memcpy(site, patched.data(), sizeof(patched));
+            if (FpsTarget::ForcedTarget() > 60) {
+                const std::span<u8> code{codeset.memory.data() + module_start,
+                                         codeset.memory.size() - module_start};
+                if (FpsTarget::PatchResultStep(code, ResultStepSite, text.location, text.size)) {
+                    frame_target_result_step_patched = true;
                     LOG_INFO(Loader,
                              "Fire Emblem: Fortune's Weave: result list step kept fractional "
                              "(main+{:#x})",
                              ResultStepSite);
                 } else {
-                    LOG_WARNING(Loader, "Fire Emblem: Fortune's Weave: result list step not "
-                                        "found at main+{:#x}, left as is",
+                    LOG_WARNING(Loader,
+                                "Fire Emblem: Fortune's Weave: result list step not found at "
+                                "main+{:#x}, left as is: targets stay at 60 or below",
                                 ResultStepSite);
                 }
             }
@@ -637,6 +634,7 @@ std::optional<VAddr> AppLoader_NSO::LoadModule(Kernel::KProcess& process, Core::
     if (frame_target_offset != 0) {
         process.SetFrameTarget(load_base + module_start + frame_target_offset,
                                frame_target_field);
+        process.SetFrameTargetResultStepPatched(frame_target_result_step_patched);
     }
     if (talk_text_word_offset != 0) {
         process.SetTalkTextWordAddress(load_base + module_start + talk_text_word_offset);
