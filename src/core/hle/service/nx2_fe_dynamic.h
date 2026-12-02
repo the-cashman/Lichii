@@ -27,14 +27,15 @@ namespace Service::Nx2FeDynamic {
 // frames are never shorter than their step. The target written for the next frame is the one
 // whose step equals the hold plus 1/CarryFrames of the carried error (real frame time minus the
 // time credited, 1000 / target of the target that frame ran with), so integer rounding and late
-// frames are paid back. Smaller steps are always safe, so a debt is paid with targets up to
-// PaybackAbove x max; steps beyond the game's 30 FPS step (2.0) are not used: min is a floor.
+// frames are paid back. Targets stay between min and max (TargetFor): above 60 the game needs
+// the loader's result list patch, which max accounts for (loader/fps_target.h Limit), and steps
+// beyond the game's 30 FPS step (2.0) are not used. Time the game ran ahead at max stays carried
+// (at most MaxCarryMs).
 class Controller {
 public:
     static constexpr double CarryFrames = 8.0;   // error paid back over this many frames
     static constexpr double MaxCarryMs = 33.4;   // at most two 60 Hz frames of debt or credit
     static constexpr double MaxFrameMs = 100.0;  // longer: a load or a pause, not a frame rate
-    static constexpr double PaybackAbove = 1.25; // targets up to 1.25 x max to pay back a debt
     static constexpr double Percentile = 0.8;
     static constexpr double Margin = 1.03;
     static constexpr double MarginMs = 0.3;
@@ -45,6 +46,14 @@ public:
         double release_ms; ///< hold the present until this time (same clock as now_ms)
         double hold_ms;    ///< the pacing interval in effect
     };
+
+    /// The target whose step is hold_ms plus 1/CarryFrames of error_ms, between low and high
+    /// (fps): a carried error never takes it above high.
+    [[nodiscard]] static u32 TargetFor(double hold_ms, double error_ms, u32 low, u32 high) {
+        const double want =
+            std::clamp(hold_ms + error_ms / CarryFrames, 1000.0 / high, 1000.0 / low);
+        return std::clamp(static_cast<u32>(std::lround(1000.0 / want)), low, high);
+    }
 
     Controller(u32 min_fps_, u32 max_fps_)
         : min_fps{min_fps_}, max_fps{max_fps_}, rate{static_cast<double>(max_fps_)} {}
@@ -87,10 +96,7 @@ public:
             rate = wanted < rate ? wanted : (std::min)(wanted, rate * RiseLimit);
         }
         const double next_hold = 1000.0 / rate;
-        const double want = std::clamp(next_hold + error_ms / CarryFrames,
-                                       1000.0 / (max_fps * PaybackAbove), 1000.0 / min_fps);
-        current = std::clamp(static_cast<u32>(std::lround(1000.0 / want)), min_fps,
-                             static_cast<u32>(max_fps * PaybackAbove));
+        current = TargetFor(next_hold, error_ms, min_fps, max_fps);
         last_release = release;
         return {current, release, next_hold};
     }
