@@ -92,8 +92,7 @@ target frame rate, as nxnative's host does. No game code is patched.
   can't hold 60 runs in slow motion. The fallback is the safe default. It measures about a
   second of presents before it drops, so a scene that becomes heavy at once can play briefly in
   slow motion.
-- 120 FPS is not implemented. The game would also need its display rate and present interval
-  changed; nxnative does this through its general frame-step controller, not this field alone.
+- Above 60 FPS: see below (`EDEN_NX2_FE_TARGET`).
 - Movies are not capped separately. nxnative's tests with this field at 60 played the AV1
   movies; if a cutscene's picture rate is lower than the target, the scene may play at the wrong
   speed. Report it with a log if seen.
@@ -103,3 +102,69 @@ target frame rate, as nxnative's host does. No game code is patched.
 On an RTX 4070 Ti at 1× in the first battle map: 60.0009 FPS over 300 presents (16.6 ms, range
 14–19 ms), with the log's 600-present windows at 0 of 600 at 30 FPS. The 1× title screen held 60
 after its shaders compiled; its heavier loading moments dropped to 30 and returned to 60.
+
+## Above 60 FPS: `EDEN_NX2_FE_TARGET`
+
+`EDEN_NX2_FE_TARGET=<fps>[:<fallback>]` or `EDEN_NX2_FE_TARGET=dynamic[:<min>:<max>]` turns the mode on
+(`fe_60fps` isn't needed) with another target. It needs a guest vsync at least as fast as the top
+rate: `nx2_frame_rate_limit=120` in the game's settings (the vsync event starts the game's frames).
+
+**What the game does with a target above 60** (build `DB93B0125F485060`, read from its code):
+
+- The display rate `+0x1d8` is written once, in the graphics object's constructor (60), and read only
+  by the present: `min(+0x1e0, 60 / min(60, target))` is 1 for any target of 60 or more, so it never
+  needs changing. Above 60 the emulator, not the game's swap interval, sets the pace.
+- 76 loads of `+0x1dc` (61 through the global, 15 through a register holding it): all but the
+  present's are `60.0 / target` in float. Seven convert the result back to an integer; six of those
+  stay right at a step below 1 (they accumulate fractions, or turn a duration into frames as
+  `duration / step`). One doesn't: `game::telop::ListResultMenuBase`'s count step
+  (`max(1, (int)step)`, main+0x17885f8, the camp/training result lists) would count twice as fast at
+  120. The loader patches it, only with `EDEN_NX2_FE_TARGET` above 60, to keep the step fractional
+  (`fcvtzs w8, s0` -> `fmov s8, s0`, the clamp and `ucvtf` -> `nop`; the same value at 30 and 60).
+- `app::time::Manager` (main+0x180eea0) counts `elapsed` when a frame took at least
+  `step + 0.1` 60 Hz frames, else the step. A frame shorter than its step still counts a whole step,
+  so uneven frames run that part of the game ahead of real time.
+
+**Fixed targets** (`EDEN_NX2_FE_TARGET=100`, `120:90`): the game gets that target; with
+`fe_60fps_fallback` the `Nx2FrameInterval::Controller` drops to the fallback rate (default half) when
+frames don't fit. A target below the vsync rate is held to 1/target per present.
+
+**Dynamic** (`EDEN_NX2_FE_TARGET=dynamic`, default 30..120; `nx2_fe_dynamic.h`): the rate follows what
+the PC holds and the game keeps real time:
+
+- each present is held to the previous release plus `1000 / rate` (frames are even and never shorter
+  than their step, for `app::time::Manager`);
+- the rate follows the game's work time (80th percentile of the last 32 frames, +3 % and 0.3 ms):
+  down at once, up by at most 1 % a frame;
+- the target written for the next frame is the one whose step equals the hold plus 1/8 of the carried
+  error (real frame time minus `1000 / target` credited), so rounding and late frames are paid back;
+  targets up to 1.25 x max pay back a debt, `min` is a floor (the game's own slowest step is 2.0);
+  frames over 100 ms (loads) are not caught up.
+- The log line every 600 presents gives the mean, min and max target, the paced rate, the carried
+  error and the time left unpaid (loads).
+- `EDEN_NX2_FE_SWING=<period ms>:<fps>` (test) adds work to every other period so the rate swings.
+
+### Measured (RX 7900 XT, 5700X3D, headless gamescope 120 Hz, fight route, FSR 4, production FE env)
+
+| Mode | Internal -> FSR 4 | fps | p95 / p99 ms | GPU busy |
+|---|---|---|---|---|
+| 60 (production) | 2x (1920x1080 -> 3840x2160) | 59.9 | 19.4 / 21.0 | 70 % |
+| fixed 120 | handheld 2x | 96.8 | | 95 % |
+| fixed 120 | handheld 1x (960x540 -> 1920x1080) | 113.8 / 114.0 | 11.2 / 15.2 | 69 % |
+| fixed 90 | handheld 2x | 89.4 | 12.8 / 17.3 | 90 % |
+| fixed 100 | handheld 2x | 94.3 | 12.8 / 17.1 | 93 % |
+| fixed 100 | handheld 1x | 99.1-99.3 | 12.0 / 14.8 | 69 % |
+| dynamic | handheld 1x | 107.3 | 11.9 / 15.3 | 69 % |
+| dynamic | docked 1x (1280x720 -> 2560x1440) | 105.5 | 11.9 / 17.6 | 76 % |
+| dynamic | handheld 2x | 93.7 | 12.7 / 17.0 | 93 % |
+
+At 1x the limit is the CPU side (GPU back thread ~72-79 % busy, guest core 0 ~70-76 %), not the GPU.
+
+**Game speed** (guest call-stack samples, onsets of ~1500 functions per run over the four enemy phases,
+compared with two 60 FPS runs; `~/repos/oot-bench/fe120/samptime.py`): two 60 FPS runs differ by 0.3 %;
+target 60 on a 120 Hz vsync matches. Higher targets reach events slightly earlier: 90 0.4-0.7 %,
+100 0.7-1.2 %, dynamic held ~1-2 % (plus 0.1-0.2 s at the start of a phase). The game's own 60 FPS
+mode is ahead of its 30 FPS mode the same way and more (0.2-0.4 s at the start of a phase, up to
+2.5 s after 20 s): the game's sequencing advances in whole frames, so higher rates finish sooner.
+An unheld floating rate ran 3.5-5 % ahead (`app::time::Manager` over uneven frames); that's why the
+dynamic mode paces.
