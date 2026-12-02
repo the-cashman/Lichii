@@ -74,6 +74,9 @@ public:
     void SetSystemVolume(f32 volume) override;
 
 private:
+    /// Holds a reference on SDL's audio subsystem (given back in the destructor), so another
+    /// user quitting its own can't stop the sink's streams.
+    bool audio_reference{};
     /// Name of the output device used by streams
     std::string output_device;
     /// Name of the input device used by streams
