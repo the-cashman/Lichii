@@ -39,14 +39,36 @@
 #if defined(__unix__) && !defined(__APPLE__) && !defined(__ANDROID__)
 #include <cstdio>
 #include <QByteArray>
+#include <QRegularExpression>
 #include <QString>
 #include <QtGlobal>
 
 namespace {
 QtMessageHandler g_previous_qt_message_handler = nullptr;
 
-/// Qt's xcb plugin ends the process with exit(1) right after its "The X11 connection broke"
-/// warning when the X server goes away under a running game (gamescope stopped or killed).
+/// The warning Qt's xcb plugin logs from its Xlib I/O error handler (ioErrorHandler in
+/// qxcbconnection_basic.cpp, the same in Qt 6.4 to 6.11):
+///     qWarning("The X11 connection broke: %s (code %d)", str, code);
+/// with str one of the plugin's xcb connection error names. It is uncategorized (category
+/// "default"), and the handler then returns into Xlib's _XDefaultIOError, which calls exit(1).
+/// Only that exact message matches. The plugin's other message, "The X11 connection broke
+/// (error %d). Did the X11 server die?" from its event loop, does not: since Qt 6.8 it is
+/// followed by QGuiApplication::exit(), not by exit(1).
+bool IsXlibIoErrorDiagnostic(QtMsgType type, const QMessageLogContext& context,
+                             const QString& message) {
+    if (type != QtWarningMsg || qstrcmp(context.category, "default") != 0 ||
+        !message.startsWith(QStringLiteral("The X11 connection broke: "))) {
+        return false;
+    }
+    static const QRegularExpression diagnostic(QStringLiteral(
+        "^The X11 connection broke: (No error|I/O error|Unsupported extension used|Out of memory|"
+        "Maximum allowed requested length exceeded|Failed to parse display string|"
+        "No such screen on display|Error during FD passing|Unknown error) \\(code -?\\d+\\)$"));
+    return diagnostic.match(message).hasMatch();
+}
+
+/// When the X server goes away under a running game (gamescope stopped or killed), Xlib's
+/// default I/O error handler ends the process with exit(1) right after the diagnostic above.
 /// exit() runs the static destructors while the emulation threads still use those objects: the
 /// process then crashed in a different thread every time. Nothing can be shown or saved without
 /// the X server anyway, so the process ends at once instead, as gamescope's reaper would end it.
@@ -58,7 +80,7 @@ void EndOnX11ConnectionLoss(QtMsgType type, const QMessageLogContext& context,
         const QByteArray text = qFormatLogMessage(type, context, message).toLocal8Bit();
         std::fprintf(stderr, "%s\n", text.constData());
     }
-    if (message.startsWith(QStringLiteral("The X11 connection broke"))) {
+    if (IsXlibIoErrorDiagnostic(type, context, message)) {
         std::fputs("Lichii: X server connection lost, ending the process without exit handlers\n",
                    stderr);
         std::fflush(stderr);
