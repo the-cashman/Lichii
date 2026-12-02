@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <array>
 #include <cstring>
 #include <optional>
 #include <vector>
@@ -395,4 +396,64 @@ TEST_CASE("Fortune's Weave mode: the env var overrides the dynamic setting", "[c
     CHECK_FALSE(fixed.dynamic);
     CHECK(fixed.top == 100);
     CHECK(SelectMode(ParseForced("dynamic:40:90"), false).top == 90);
+}
+
+TEST_CASE("Fortune's Weave result list step: patched only where the original words are",
+          "[core][fps_target]") {
+    using Loader::FpsTarget::PatchResultStep;
+    constexpr u64 Site = 0x1800;
+    const std::array<u32, 4> original{0x1E380008, 0x7100051F, 0x1A9FC508, 0x1E230108};
+    const std::array<u32, 4> patched{0x1E204008, 0x7100051F, 0xD503201F, 0xD503201F};
+    const auto words_at = [](const Image& image, u64 at) {
+        std::array<u32, 4> words{};
+        std::memcpy(words.data(), image.bytes.data() + at, sizeof(words));
+        return words;
+    };
+    Image image;
+    for (u32 i = 0; i < 4; ++i) {
+        image.Word(Site + i * 4, original[i]);
+    }
+    CHECK(PatchResultStep(image.bytes, Site, TextOffset, TextSize));
+    CHECK(words_at(image, Site) == patched);
+    // A second load sees the patched words: a mismatch.
+    CHECK_FALSE(PatchResultStep(image.bytes, Site, TextOffset, TextSize));
+    CHECK(words_at(image, Site) == patched);
+
+    // One word differs (another build): left as is.
+    Image other;
+    for (u32 i = 0; i < 4; ++i) {
+        other.Word(Site + i * 4, original[i]);
+    }
+    other.Word(Site + 8, 0x1A9FD508);
+    CHECK_FALSE(PatchResultStep(other.bytes, Site, TextOffset, TextSize));
+    CHECK(words_at(other, Site)[0] == original[0]);
+
+    // Outside the text segment, or past the image.
+    CHECK_FALSE(PatchResultStep(image.bytes, TextOffset + TextSize - 8, TextOffset, TextSize));
+    CHECK_FALSE(PatchResultStep(image.bytes, TextOffset - 4, TextOffset, TextSize));
+    CHECK_FALSE(PatchResultStep(image.bytes, 0xFFF8, TextOffset, 0x20000));
+}
+
+TEST_CASE("Fortune's Weave mode: above 60 only with the result list patch, never above the FPS "
+          "limit",
+          "[core][fps_target]") {
+    using Loader::FpsTarget::DynamicDefault;
+    using Loader::FpsTarget::Forced;
+    using Loader::FpsTarget::Limit;
+    using Loader::FpsTarget::ParseForced;
+    CHECK(Limit({}, false, 0) == Forced{});
+    CHECK(Limit(DynamicDefault, true, 0) == DynamicDefault);
+    CHECK(Limit(DynamicDefault, false, 0) == Forced{60, 30, true});
+    CHECK(Limit(ParseForced("dynamic:30:60"), false, 0) == Forced{60, 30, true});
+    CHECK(Limit(ParseForced("dynamic:70:120"), false, 0) == Forced{60, 30, false});
+    CHECK(Limit(ParseForced("120"), false, 0) == Forced{60, 30, false});
+    CHECK(Limit(ParseForced("100:90"), true, 0) == Forced{100, 90, false});
+    // The FPS limit.
+    CHECK(Limit(DynamicDefault, true, 90) == Forced{90, 30, true});
+    CHECK(Limit(DynamicDefault, true, 144) == DynamicDefault);
+    CHECK(Limit(DynamicDefault, true, 30) == Forced{30, 30, false});
+    CHECK(Limit(DynamicDefault, true, 20) == Forced{30, 30, false});
+    CHECK(Limit(ParseForced("120:90"), true, 100) == Forced{100, 90, false});
+    CHECK(Limit(ParseForced("120:110"), true, 100) == Forced{100, 50, false});
+    CHECK(Limit(ParseForced("120"), true, 45) == Forced{45, 30, false});
 }

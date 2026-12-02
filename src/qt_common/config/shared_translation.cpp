@@ -487,7 +487,12 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
            tr("Lets the frame rate follow what your PC can hold, from 30 up to 120 FPS, at the "
               "game's normal speed: each frame is paced evenly and the game is told how long it "
               "takes. Raises the Switch 2 refresh limit to 120 Hz for this game if it is lower. "
-              "Takes precedence over the 60 FPS mode. Takes effect when the game starts."));
+              "Takes precedence over the 60 FPS mode, stays under the FPS limit if one is set, "
+              "and is off while online play locks the game speed.\nWorks only when Lichii finds "
+              "the game's target frame rate as the game starts (the log says \"target frame rate "
+              "not found\" when it doesn't). Above 60 FPS it also needs the game version it was "
+              "checked on; with another version it stays at 60 FPS or below. Takes effect when "
+              "the game starts."));
     INSERT(Settings, barrier_feedback_loops, tr("Barrier feedback loops"),
            tr("Improves rendering of transparency effects in specific games."));
     INSERT(Settings, enable_buffer_history, tr("Enable buffer history"),

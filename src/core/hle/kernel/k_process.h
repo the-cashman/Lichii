@@ -126,6 +126,7 @@ private:
     std::atomic<u64> m_frame_interval_source_address{};
     std::atomic<u64> m_frame_target_address{};
     std::atomic<u32> m_frame_target_field{};
+    std::atomic_bool m_frame_target_result_step_patched{};
     std::atomic<s64> m_num_process_switches{};
     std::atomic<s64> m_num_thread_switches{};
     std::atomic<s64> m_num_fpu_switches{};
@@ -244,6 +245,16 @@ public:
     void SetFrameTarget(u64 address, u32 field) {
         m_frame_target_field.store(field, std::memory_order_relaxed);
         m_frame_target_address.store(address, std::memory_order_relaxed);
+    }
+
+    /// Whether the loader kept Fortune's Weave's result list step fractional, which its targets
+    /// above 60 need (loader/fps_target.h PatchResultStep).
+    bool IsFrameTargetResultStepPatched() const {
+        return m_frame_target_result_step_patched.load(std::memory_order_relaxed);
+    }
+
+    void SetFrameTargetResultStepPatched(bool patched) {
+        m_frame_target_result_step_patched.store(patched, std::memory_order_relaxed);
     }
 
     u64 GetProcessId() const {
