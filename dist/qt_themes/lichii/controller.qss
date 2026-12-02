@@ -1,0 +1,172 @@
+/*
+* SPDX-FileCopyrightText: Copyright 2026 Lichii Project
+* SPDX-License-Identifier: GPL-3.0-or-later
+*/
+
+QLabel[caption="true"] {
+    color: @ink214@;
+    font-weight: 600;
+}
+
+QLabel[chip="true"] {
+    background-color: @fill@;
+    border-radius: 10px;
+    padding: 3px 9px;
+    font-size: 11px;
+    font-weight: 600;
+}
+
+QLabel#numberSupportedLabel {
+    background-color: @info46@;
+    color: @info@;
+    border-radius: 10px;
+    padding: 3px 12px;
+    font-size: 11px;
+    font-weight: 600;
+}
+
+QFrame#controllersCard {
+    background-color: @fillFaint@;
+    border: 1px solid @strokeSubtle@;
+    border-radius: 18px;
+}
+
+QFrame#controllersDivider {
+    background-color: @divider@;
+    border: 0;
+}
+
+QLabel#labelControllers {
+    font-weight: 600;
+}
+
+QLabel#labelConnected {
+    color: @textSecondary@;
+    font-weight: 600;
+}
+
+QLabel#labelError {
+    color: @warning@;
+    background-color: @warning20@;
+    border: 1px solid @warning64@;
+    border-radius: 12px;
+    padding: 9px 12px;
+}
+
+QLabel[playerNumber="true"] {
+    font-weight: 600;
+}
+
+QGroupBox[player="true"],
+QGroupBox[player="true"]:checked,
+QGroupBox[player="true"]:unchecked {
+    border: 0;
+    margin: 0;
+    padding: 0;
+    min-height: 0;
+    background: transparent;
+}
+
+QCheckBox[playerToggle="true"] {
+    spacing: 0;
+}
+
+QCheckBox[playerToggle="true"]::indicator {
+    width: 18px;
+    height: 18px;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+}
+
+QCheckBox[playerToggle="true"]::indicator:unchecked {
+    image: url(:/lichii/icons/check_off@asset@.png);
+}
+
+QCheckBox[playerToggle="true"]::indicator:unchecked:hover {
+    image: url(:/lichii/icons/check_off_hover@asset@.png);
+}
+
+QCheckBox[playerToggle="true"]::indicator:checked {
+    image: url(:/lichii/icons/check_on@asset@.png);
+}
+
+QCheckBox[playerToggle="true"]::indicator:disabled {
+    image: url(:/lichii/icons/check_off_disabled@asset@.png);
+}
+
+QGroupBox[player="true"]::title {
+    width: 0;
+    height: 0;
+    padding: 0;
+    margin: 0;
+}
+
+QGroupBox[player="true"]::indicator {
+    width: 0;
+    height: 0;
+}
+
+QLabel[explain="true"] {
+    color: @textSecondary@;
+}
+
+QCheckBox[led="true"] {
+    spacing: 0;
+}
+
+QCheckBox[led="true"]::indicator {
+    width: 6px;
+    height: 6px;
+    margin: 0;
+    border-radius: 3px;
+    border: 0;
+    background-color: @controlHover@;
+    image: none;
+}
+
+QCheckBox[led="true"]::indicator:checked {
+    background-color: @success@;
+    image: none;
+}
+
+QFrame#consoleModeSegment {
+    background-color: @fill@;
+    border-radius: 20px;
+}
+
+QRadioButton[segment="true"] {
+    border-radius: 16px;
+    padding: 6px 16px;
+    font-weight: 600;
+    color: @ink214@;
+}
+
+QRadioButton[segment="true"]::indicator {
+    width: 0;
+    height: 0;
+}
+
+QRadioButton[segment="true"]:checked {
+    background-color: @accent@;
+    color: @onAccent@;
+}
+
+QRadioButton[segment="true"]:checked:disabled {
+    background-color: @accent90@;
+    color: @ink214@;
+}
+
+QGroupBox[toggle="true"] {
+    border: 0;
+    margin: 0;
+    padding: 0 0 0 28px;
+    background: transparent;
+}
+
+QGroupBox[toggle="true"]::title {
+    subcontrol-origin: padding;
+    subcontrol-position: left center;
+    left: 0px;
+    padding: 0;
+}

@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <numeric>
 #include <string>
+#include <fmt/format.h>
 #include "common/fs/path_util.h"
 #include "core/file_sys/vfs/vfs.h"
 #include "core/hle/result.h"
@@ -158,6 +159,15 @@ bool VfsFilesystem::DeleteDirectory(std::string_view path_) {
 }
 
 VfsFile::~VfsFile() = default;
+
+std::size_t VfsFile::GetHeldSize() const {
+    return GetHeldSizeInRange(0, GetSize());
+}
+
+std::size_t VfsFile::GetHeldSizeInRange(std::size_t offset, std::size_t length) const {
+    const std::size_t size = GetSize();
+    return offset < size ? std::min(length, size - offset) : 0;
+}
 
 std::string VfsFile::GetExtension() const {
     return std::string(Common::FS::GetExtensionFromFilename(GetName()));
@@ -559,4 +569,51 @@ VirtualDir GetOrCreateDirectoryRelative(const VirtualDir& rel, std::string_view 
         return rel->CreateDirectoryRelative(path);
     return res;
 }
+
+std::string EscapeForLog(std::string_view text, std::size_t max_bytes) {
+    static constexpr std::string_view Cut = "...";
+    const auto escaped = [](unsigned char byte) {
+        return byte < 0x20 || byte == 0x7F || byte == '\\';
+    };
+    std::size_t size = 0;
+    for (const char c : text) {
+        size += escaped(static_cast<unsigned char>(c)) ? 4 : 1;
+    }
+    // Kept whole, or else its end, which is the file's name in a path: whole escapes from the
+    // back, as many as fit after "...".
+    std::size_t first = 0;
+    if (size > max_bytes) {
+        std::size_t kept = 0;
+        const std::size_t room = max_bytes > Cut.size() ? max_bytes - Cut.size() : 0;
+        first = text.size();
+        while (first > 0) {
+            const std::size_t width = escaped(static_cast<unsigned char>(text[first - 1])) ? 4 : 1;
+            if (kept + width > room) {
+                break;
+            }
+            kept += width;
+            --first;
+        }
+        // Never from inside a UTF-8 sequence: its continuation bytes go with its lead.
+        while (first < text.size() && (static_cast<unsigned char>(text[first]) & 0xC0) == 0x80) {
+            ++first;
+        }
+    }
+    std::string out{first > 0 || size > max_bytes ? Cut : std::string_view{}};
+    for (const char c : text.substr(first)) {
+        const auto byte = static_cast<unsigned char>(c);
+        if (escaped(byte)) {
+            out += fmt::format("\\x{:02X}", byte);
+        } else {
+            out.push_back(c);
+        }
+    }
+    return out;
+}
+
+std::string GetLogName(const VfsFile& file) {
+    return EscapeForLog(file.GetContainingDirectory() != nullptr ? file.GetFullPath()
+                                                                 : file.GetName());
+}
+
 } // namespace FileSys

@@ -363,6 +363,7 @@ struct Values {
     SwitchableSetting<u32> vulkan_device{linkage, 0, "vulkan_device", Category::Renderer, Specialization::RuntimeList};
 
     // Graphics Settings
+    void UpdateRescalingInfo(u64 program_id);
     ResolutionScalingInfo resolution_info{};
     SwitchableSetting<ResolutionSetup> resolution_setup{linkage, ResolutionSetup::Res1X,
                                                         "resolution_setup", Category::Renderer};
@@ -1304,7 +1305,7 @@ std::string GetTimeZoneString(TimeZone time_zone);
 void LogSettings();
 
 void TranslateResolutionInfo(ResolutionSetup setup, ResolutionScalingInfo& info);
-void UpdateRescalingInfo();
+bool ResolutionScaleLockedTo1X(u64 program_id);
 
 // Restore the global state of all applicable settings in the Values struct
 void RestoreGlobalState(bool is_powered_on);

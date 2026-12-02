@@ -162,13 +162,17 @@ void MultiRangeBufferCache::RetireEntry(Scheduler& scheduler, Entry& entry) {
     // buffers, and a wait on the current tick submits it, leaving the draw's earlier bindings in
     // the submitted command buffer and its stamped buffers free before the draw reads them.
     const bool sparse = static_cast<bool>(entry.sparse_handle);
-    retired.push_back(Retired{
-        .handle = std::move(entry.sparse_handle),
-        .gathered = std::move(entry.gathered),
-        // (No render recorders in this tree: a gathered entry's tick is the current one.)
-        .tick = sparse ? std::nullopt : std::optional{scheduler.CurrentTick()},
-        .sparse_sources = sparse ? std::move(entry.sources) : std::vector<MultiRangeSource>{},
-    });
+    // Take the slot before moving anything into it: if growing `retired` throws, the
+    // entry still owns its handles and retirement can run again, instead of the
+    // half-constructed Retired destroying a buffer the GPU may still be reading.
+    Retired& slot = retired.emplace_back();
+    slot.handle = std::move(entry.sparse_handle);
+    slot.gathered = std::move(entry.gathered);
+    // (No render recorders in this tree: a gathered entry's tick is the current one.)
+    slot.tick = sparse ? std::nullopt : std::optional{scheduler.CurrentTick()};
+    if (sparse) {
+        slot.sparse_sources = std::move(entry.sources);
+    }
 }
 
 void MultiRangeBufferCache::DrainRetired(u64 completed_tick) {

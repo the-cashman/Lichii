@@ -6,6 +6,8 @@
  * SPDX-License-Identifier: 0BSD
  */
 
+#include <bit>
+
 #include <catch2/catch_test_macros.hpp>
 #include <oaknut/oaknut.hpp>
 
@@ -1257,6 +1259,22 @@ TEST_CASE("A64: CNTPCT_EL0", "[a64]") {
     REQUIRE(jit.GetRegister(3) == 7);
 }
 
+TEST_CASE("A64: CNTVCT_EL0", "[a64]") {
+    A64TestEnv env;
+    A64::UserConfig jit_user_config{};
+    jit_user_config.callbacks = &env;
+    A64::Jit jit{jit_user_config};
+
+    oaknut::VectorCodeGenerator code{env.code_mem, nullptr};
+    code.MRS(X1, oaknut::SystemReg::CNTPCT_EL0);
+    code.MRS(X2, oaknut::SystemReg::CNTVCT_EL0);
+
+    env.ticks_left = env.code_mem.size();
+    CheckedRun([&]() { jit.Run(); });
+
+    REQUIRE(jit.GetRegister(2) == jit.GetRegister(1) + 1);
+}
+
 TEST_CASE("A64: FNMSUB 1", "[a64]") {
     A64TestEnv env;
     A64::UserConfig jit_user_config{};
@@ -1812,6 +1830,25 @@ TEST_CASE("A64: SDIV maximally", "[a64]") {
     REQUIRE(jit.GetRegister(2) == 0x8000000000000000);
     REQUIRE(jit.GetRegister(5) == 0x80000000);
     REQUIRE(jit.GetPC() == 8);
+}
+
+TEST_CASE("A64: SDIV W by zero", "[a64]") {
+    A64TestEnv env;
+    A64::UserConfig jit_user_config{};
+    jit_user_config.callbacks = &env;
+    A64::Jit jit{jit_user_config};
+
+    oaknut::VectorCodeGenerator code{env.code_mem, nullptr};
+    code.SDIV(W2, W1, W0);
+
+    jit.SetRegister(0, 0x100000000);
+    jit.SetRegister(1, 0xffffffef);
+    jit.SetRegister(2, 0xffffffffffffffff);
+
+    env.ticks_left = env.code_mem.size();
+    CheckedRun([&]() { jit.Run(); });
+
+    REQUIRE(jit.GetRegister(2) == 0);
 }
 
 TEST_CASE("A64: SDIV maximally (Immediate)", "[a64]") {
@@ -2855,4 +2892,23 @@ TEST_CASE("A64: Rounding", "[a64]") {
     CHECK(jit.GetVector(4) == Vector{0x4000000040000000, 0x4000000040000000});
     CHECK(jit.GetVector(5) == Vector{0x4000000040000000, 0x4000000040000000});
     CHECK(jit.GetVector(6) == Vector{0x4000000040000000, 0x4000000040000000});
+}
+
+TEST_CASE("A64: Scalar rounding mode and exact flag", "[a64]") {
+    A64TestEnv env;
+    A64::UserConfig jit_user_config{};
+    jit_user_config.callbacks = &env;
+    A64::Jit jit{jit_user_config};
+
+    oaknut::VectorCodeGenerator code{env.code_mem, nullptr};
+    code.FRINTA(S1, S0);
+    code.FRINTX(S2, S0);
+
+    jit.SetVector(0, {std::bit_cast<u32>(2.5f), 0});
+    env.ticks_left = env.code_mem.size();
+    CheckedRun([&]() { jit.Run(); });
+
+    CHECK(jit.GetVector(1) == Vector{std::bit_cast<u32>(3.0f), 0});
+    CHECK(jit.GetVector(2) == Vector{std::bit_cast<u32>(2.0f), 0});
+    CHECK(FP::FPSR{jit.GetFpsr()}.IXC());
 }

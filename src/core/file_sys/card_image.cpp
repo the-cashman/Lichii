@@ -233,6 +233,13 @@ VirtualFile XCI::GetProgramNCAFile() const {
     return program->GetBaseFile();
 }
 
+VirtualDir XCI::GetProgramExeFS() const {
+    if (GetStatus() != Loader::ResultStatus::Success || program == nullptr) {
+        return nullptr;
+    }
+    return program->GetExeFS();
+}
+
 const std::vector<std::shared_ptr<NCA>>& XCI::GetNCAs() const {
     return ncas;
 }

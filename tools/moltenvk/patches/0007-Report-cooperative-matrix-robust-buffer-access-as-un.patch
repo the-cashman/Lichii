@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: tvc97 <tvc97@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 18:34:22 +0700
+Subject: [PATCH] Report cooperative matrix robust buffer access as
+ unsupported.
+
+VK_KHR_cooperative_matrix's feature query only wrote cooperativeMatrix, so
+cooperativeMatrixRobustBufferAccess came back as whatever the application
+passed in, VK_TRUE included. The feature struct was also registered with one
+flag, so vkCreateDevice() never checked the second one, and a device that
+asked for robust buffer access on cooperative matrices was created without
+it. The query now reports it as false, and both members are checked, so such
+a request fails with VK_ERROR_FEATURE_NOT_PRESENT.
+---
+ MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm                | 1 +
+ MoltenVK/MoltenVK/GPUObjects/MVKDeviceFeatureStructs.def | 2 +-
+ 2 files changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
+index e35a992..a48c488 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
+@@ -563,6 +563,7 @@
+ 			case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR: {
+ 				auto* coopMatFeatures = (VkPhysicalDeviceCooperativeMatrixFeaturesKHR*)next;
+ 				coopMatFeatures->cooperativeMatrix = _metalFeatures.cooperativeMatrix;
++				coopMatFeatures->cooperativeMatrixRobustBufferAccess = false;
+ 				break;
+ 			}
+ 			case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR: {
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKDeviceFeatureStructs.def b/MoltenVK/MoltenVK/GPUObjects/MVKDeviceFeatureStructs.def
+index cd40399..95a9d51 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKDeviceFeatureStructs.def
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKDeviceFeatureStructs.def
+@@ -79,7 +79,7 @@ MVK_DEVICE_FEATURE(VariablePointer,                       VARIABLE_POINTER,
+ MVK_DEVICE_FEATURE(VertexAttributeDivisor,                VERTEX_ATTRIBUTE_DIVISOR,                    2)
+ MVK_DEVICE_FEATURE(VulkanMemoryModel,                     VULKAN_MEMORY_MODEL,                         3)
+ MVK_DEVICE_FEATURE(ZeroInitializeWorkgroupMemory,         ZERO_INITIALIZE_WORKGROUP_MEMORY,            1)
+-MVK_DEVICE_FEATURE_EXTN(CooperativeMatrix,                COOPERATIVE_MATRIX,                   KHR,   1)
++MVK_DEVICE_FEATURE_EXTN(CooperativeMatrix,                COOPERATIVE_MATRIX,                   KHR,   2)
+ MVK_DEVICE_FEATURE_EXTN(FragmentShaderBarycentric,        FRAGMENT_SHADER_BARYCENTRIC,          KHR,   1)
+ MVK_DEVICE_FEATURE_EXTN(Maintenance7,                     MAINTENANCE_7,                        KHR,   1)
+ MVK_DEVICE_FEATURE_EXTN(Maintenance8,                     MAINTENANCE_8,                        KHR,   1)

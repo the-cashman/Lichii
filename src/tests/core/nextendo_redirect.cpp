@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <array>
 #include <filesystem>
 #include <random>
 #include <string>
@@ -11,6 +12,7 @@
 
 #include "common/fs/file.h"
 #include "common/fs/path_util.h"
+#include "common/nextendo_switch2.h"
 #include "common/settings.h"
 #include "common/scope_exit.h"
 #include "core/hle/service/sockets/nextendo_redirect.h"
@@ -37,6 +39,24 @@ TEST_CASE("Nextendo: host classification", "[core]") {
     REQUIRE_FALSE(Nextendo::Classify("api.epicgames.dev", WorldWarZ).has_value());
     REQUIRE(Nextendo::Classify("wwz-eu.wwzapi.com", WorldWarZ) == Nextendo::Target::Server);
     REQUIRE_FALSE(Nextendo::Classify("wwzapi.com", WorldWarZ).has_value());
+}
+
+TEST_CASE("Nextendo: Switch 2 NPLN hosts go to the server", "[core]") {
+    for (const u64 program_id : {0x0400C3F00006E000ULL, 0x0400486024DEC000ULL}) {
+        const auto* title = Common::Nextendo::FindSwitch2Title(program_id);
+        REQUIRE(title != nullptr);
+        const auto tenant = fmt::format("{}.lp1.t.npln.srv.nintendo.net", title->tenant);
+        REQUIRE(Nextendo::Classify(tenant, program_id) == Nextendo::Target::Server);
+    }
+    // Mario Kart World's attachment links and the NextRupees hosts network-config lists.
+    REQUIRE(Nextendo::Classify("a1b2.npln.srv.nintendo.net") == Nextendo::Target::Server);
+    REQUIRE(Nextendo::Classify("nextrupees-ugc.npln.srv.nintendo.net") == Nextendo::Target::Server);
+
+    Settings::values.nextendo_enabled = true;
+    constexpr std::array<u8, 12> requested{2, 'h', '2', 8, 'h', 't', 't', 'p', '/', '1', '.', '1'};
+    REQUIRE(Nextendo::AlpnProtocols("t-e96531c6-lp1.lp1.t.npln.srv.nintendo.net", requested) ==
+            std::vector<u8>(requested.begin(), requested.end()));
+    Settings::values.nextendo_enabled = false;
 }
 
 TEST_CASE("Nextendo: redirects only while online play is on", "[core]") {

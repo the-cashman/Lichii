@@ -545,6 +545,7 @@
 
     <!-- Graphics settings strings -->
     <string name="renderer_resolution">Resolution (Handheld/Docked)</string>
+    <string name="renderer_resolution_locked">Resolution: Locked to 1x so turf points and the special gauge count correctly.</string>
     <string name="renderer_vsync">VSync mode</string>
     <string name="renderer_scaling_filter">Window adapting filter</string>
     <string name="fsr_sharpness">FSR/SGSR sharpness</string>

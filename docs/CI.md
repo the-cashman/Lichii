@@ -2,7 +2,7 @@
 
 ## Lichii release builds
 
-Run `release-binaries` on the desired branch. Set `publish_release`, `include_whats_new`, and `nsight_aftermath` to false for an unpublished test of the full release matrix. The PGO mismatch summary runs only for the Linux x86_64 and Windows x86_64 PGO jobs. It counts compiler warnings, including how many report discarding nonzero counts.
+Run `release-binaries` on the desired branch. Set `publish_release`, `include_whats_new`, and `nsight_aftermath` to false for an unpublished test of the full release matrix. The PGO mismatch summary runs only for the Linux x86_64 and Windows x86_64 PGO jobs. It counts compiler warnings, including how many report discarding nonzero counts and, for Linux, how many warn that a function has no profile data.
 
 Linux ARM64 PGO installations with the fallback updater (starting with build 116) select the standard ARM64 package on their next update to a release without PGO: AppImage for AppImage installations, `.tar.gz` for unpacked installations. A writable AppImage can be replaced in place; a tarball must be unpacked manually. Builds 75 and 83 match only PGO assets and can first update through an existing PGO release such as [build 386](https://github.com/zortos293/Lichii/releases/tag/build-386) while the updater still lists it. If no update appears, or if you use build 70, which shipped without an updater, download the standard ARM64 package from [GitHub Releases](https://github.com/zortos293/Lichii/releases).
 
@@ -102,6 +102,32 @@ Build artifacts are retained for seven days. Published GitHub Release assets rem
 So only `nx2` saves compiler, CPM and apt caches. Pull requests and branch release builds restore `nx2`'s entries and save none: their own entries helped only that ref, and with one per pull request push they filled the 10 GB and evicted the release caches, whose builds then compiled from scratch. After each save, `tools/ci/prune-caches.sh` deletes the older `nx2` entries of the same family, and each build evicts the ccache entries it didn't use, so a family's entry stays one build's size. A run on `nx2` doesn't save when it was cancelled.
 
 The nightly `release-binaries` run (03:17 UTC) builds `nx2` without publishing to keep those caches close to `nx2`'s head. It skips a commit that already has a successful `nx2` build.
+
+## Linux PGO profile
+
+`linux-x86_64-pgo` is the `linux-x86_64` build compiled by clang (`PGO_LLVM_VERSION`) with `-fprofile-use=eglantine.profdata`. That profile was trained on Eglantine's tree, so on this one it covers only the functions that still match: it names its file-local functions by its author's checkout path, and it was trained against libstdc++ 14 or later (it holds `std::vector::_M_realloc_append`, which GCC 13's headers lack).
+
+A profile names a file-local function (static, or in an anonymous namespace) by the path of its source file. The job passes `-mllvm -static-func-strip-dirname-prefix=N`, with N computed in the source root as
+
+```sh
+strip_n=$(( $(printf '%s' "$PWD" | tr -cd / | wc -c) + 1 ))
+```
+
+so the build names those functions from `src/`, and a profile trained with the same option in any checkout matches the runner's. `eglantine.profdata`'s local functions keep its author's path and match neither with the option nor without it, as before. It is an internal LLVM option, verified with clang 23.1.6; if a later LLVM drops it, the build fails on the unknown option.
+
+An older profile only produces warnings, and code it never reached is compiled as in the normal build. The job summary counts functions whose code changed since training (hash mismatches, template and inline functions included through `-mllvm -no-pgo-warn-mismatch-comdat-weak=false`, which changes only diagnostics) and missing-profile warnings (`-mllvm -pgo-warn-missing-function`, one per function and translation unit the profile has no entry for). It warns when the missing-profile count is 0, because the flags that report them did not reach the build and the summary would show nothing. When `PGO_MISSING_MAX` and `PGO_MISMATCH_MAX` are set, it also warns when either count passes them.
+
+Both are empty with `eglantine.profdata`. A profile trained here, in one checkout and built in another, gave 1,282 missing-profile warnings and one function with counts lost (`lichii-cmd`'s `main`, which shares the name of `lichii`'s), for which 3000 and 10 leave room for later code and still flag a profile that no longer fits. `eglantine.profdata` is far past that: upstream's nightly of 30 November, unpinned and without the template-mismatch flag, logged 848 hash mismatches with counts with it (847 distinct names), and no run has reported its missing-profile count yet. Limits fitted to a profile trained here would warn on every run, so they stay unset until one is committed. The missing-profile warnings, one per function and translation unit, make the build log much longer with this profile.
+
+Training and the job must agree on three things, or functions lose their profile data as "hash mismatch" warnings:
+
+- **The clang build.** The job installs `clang-$PGO_LLVM_VERSION` from apt.llvm.org, which keeps only the newest snapshot of each major, so the exact build cannot be pinned without the install failing once it moves. The job prints it, and warns when it differs from `PGO_CLANG_BUILD`, the build that trained the profile. That is empty for `eglantine.profdata`, whose build is not known. A profile trained here uses the job's package (an Ubuntu 24.04 container with apt.llvm.org's `llvm-toolchain-noble-$PGO_LLVM_VERSION`) and sets `PGO_CLANG_BUILD` to it.
+- **The standard library headers.** A function's hash covers the std:: code inlined into it, and clang compiles against the newest GCC it finds. The job passes `--gcc-install-dir` for GCC `PGO_GCC_MAJOR` to compiling and linking, prints the GCC it selected, and fails early if that GCC's headers are missing. It is 14 for `eglantine.profdata`, the newest GCC on the image, which clang picked by itself before the pin; the job installs it, so an image without it cannot stop the release. A profile trained here sets it to the GCC it was trained with. A release build of a fork of this job was compiled against libstdc++ 14 with a profile trained against 13, and lost the profile of 308 functions, among them the renderer's state updates and the macro engine.
+- **The configuration.** The training build uses the job's CMake options and Release build type; only `LICHII_BUILD_TAG` and `LICHII_USE_PENDING_RELEASE_NOTES` may differ, as they change no code the profile covers.
+
+**Measure the binary the job builds.** A measurement that backs a profile, or a change to how the job builds, is taken on a binary built with the job's own steps, on the job's runner image or in a container shown to hold the same toolchain: the same clang build, the same standard library headers, and the same source paths the profile keys use. The same flags on another machine are not enough. The fork's build above was measured on a build that used GCC 13's libstdc++, while the runner's clang used GCC 14's, and the measurement could not show the 308 functions the published package lost. Compare the job's PGO summary (hash mismatches and missing-profile warnings) with the measured build's: a difference means the measurement was not of the job's binary.
+
+A profile ages with the tree. Once one trained here is committed, retrain when the summary's count of functions that lost data with counts passes `PGO_MISMATCH_MAX`, or names code that matters: that count, not the number of commits, is the signal.
 
 ## Windows PGO profile
 

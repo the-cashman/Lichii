@@ -5,11 +5,13 @@
 
 #pragma once
 
+#include <atomic>
 #include <functional>
 #include <map>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <vector>
 
@@ -103,6 +105,15 @@ public:
     virtual std::string GetExtension() const;
     // Retrieves the size of the file.
     virtual std::size_t GetSize() const = 0;
+    // Retrieves how many of the file's bytes come from stored data. A file that is a range of
+    // another, as an entry of a container is, can claim more than its base holds, and bytes a
+    // file makes up, such as zero filling, hold nothing; code about to allocate by a size that a
+    // file's contents give bounds it by this.
+    std::size_t GetHeldSize() const;
+    // The same for the bytes [offset, offset + length) of the file. Stored bytes need not lie at
+    // a file's start (a concatenation can begin with filler), so a range of a file asks its base
+    // about exactly the bytes it covers. Defaults to the part of the range inside GetSize().
+    virtual std::size_t GetHeldSizeInRange(std::size_t offset, std::size_t length) const;
     // Resizes the file to new_size. Returns whether or not the operation was successful.
     virtual bool Resize(std::size_t new_size) = 0;
     // Gets a pointer to the directory containing this file, returning nullptr if there is none.
@@ -119,6 +130,9 @@ public:
     // The primary method of writing to the file. Writes length bytes from data starting at offset
     // into file. Returns number of bytes successfully written.
     virtual std::size_t Write(const u8* data, std::size_t length, std::size_t offset = 0) = 0;
+    virtual bool Flush() {
+        return true;
+    }
 
     // Reads exactly one byte at the offset provided, returning std::nullopt on error.
     virtual std::optional<u8> ReadByte(std::size_t offset = 0) const;
@@ -199,6 +213,10 @@ public:
 
     VfsDirectory() = default;
     virtual ~VfsDirectory();
+
+    virtual std::shared_ptr<const std::atomic_bool> WatchWritebackErrors() {
+        return {};
+    }
 
     // Retrieves the file located at path as if the current directory was root. Returns nullptr if
     // not found.
@@ -333,5 +351,17 @@ bool VfsRawCopyD(const VirtualDir& src, const VirtualDir& dest, std::size_t bloc
 // Checks if the directory at path relative to rel exists. If it does, returns that. If it does not
 // it attempts to create it and returns the new dir or nullptr on failure.
 VirtualDir GetOrCreateDirectoryRelative(const VirtualDir& rel, std::string_view path);
+
+// Text for a log line that came from a file being read. Control characters and the backslash are
+// written as \xNN, so it cannot start another line and an escape cannot be mistaken for the text.
+// Bytes of 0x80 and above are left as they are: they are the UTF-8 of legitimate names. Text
+// longer than `max_bytes` bytes once escaped keeps its end, which in a path is the file's name:
+// "..." then as much of the end as fits, never from inside a UTF-8 sequence or an escape, so the
+// result is at most `max_bytes` bytes.
+std::string EscapeForLog(std::string_view text, std::size_t max_bytes = 256);
+
+// A file as a log line names it, escaped as above: its path where it lies in a directory, else its
+// name. An entry of a container has no directory, and GetFullPath() would make up "/name" for it.
+std::string GetLogName(const VfsFile& file);
 
 } // namespace FileSys

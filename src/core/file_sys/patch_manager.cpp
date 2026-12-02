@@ -136,6 +136,14 @@ bool OotFastLookupEnabled() {
 constexpr std::string_view MAX_RESOLUTION_NAME = "Max Resolution (built-in)";
 constexpr std::string_view FPS_UNLOCK_NAME = "FPS Unlock (built-in)";
 
+// Most Macs' GPUs can't hold Ocarina's 2560x1440 docked render, so there the game keeps its own
+// 1920x1080 until Max Resolution is turned on.
+#ifdef __APPLE__
+constexpr bool MAX_RESOLUTION_OFF_BY_DEFAULT = true;
+#else
+constexpr bool MAX_RESOLUTION_OFF_BY_DEFAULT = false;
+#endif
+
 constexpr std::array<u8, 4> MAX_RESOLUTION_ORIGINAL{0xE8, 0x41, 0x00, 0x36};
 constexpr std::array<u8, 4> MAX_RESOLUTION_BRANCH{0x0F, 0x02, 0x00, 0x14};
 constexpr std::array MAX_RESOLUTION_RECORDS{
@@ -1021,6 +1029,11 @@ constexpr std::array BUILTIN_PATCHES{
         .module = "main",
         .build_id = "E0F3CCFAF50065AE4EA01EB5AEB13B1A45DA3348",
         .records = MAX_RESOLUTION_RECORDS,
+        .off_by_default = MAX_RESOLUTION_OFF_BY_DEFAULT,
+        .description = "Renders the 3D at a fixed 2560x1440 docked (1920x1080 handheld) instead "
+                       "of the game's dynamic resolution, which tops out at 1920x1080 docked. Off "
+                       "by default on macOS, where most GPUs can't keep up at 1440p. Restart the "
+                       "game to apply.",
     },
     // With Max Resolution the guard house outgrows the initial pool and dereferences a null
     // allocation.
@@ -1233,6 +1246,13 @@ static_assert([] {
     }
     return true;
 }());
+
+bool IsBuiltinEnabled(const BuiltinPatch& patch, std::span<const std::string> disabled) {
+    if (patch.off_by_default) {
+        return std::ranges::find(disabled, EnabledAddonKey(patch.name)) != disabled.end();
+    }
+    return std::ranges::find(disabled, patch.name) == disabled.end();
+}
 
 } // Anonymous namespace
 
@@ -1790,13 +1810,10 @@ std::vector<u8> PatchManager::PatchNSO(const std::vector<u8>& nso, const std::st
             std::ranges::find(applied, patch.requires_patch) == applied.end()) {
             continue;
         }
-        if (patch.off_by_default) {
-            if (std::find(disabled.cbegin(), disabled.cend(), EnabledAddonKey(patch.name)) ==
-                disabled.cend()) {
-                continue;
-            }
-        } else if (std::find(disabled.cbegin(), disabled.cend(), patch.name) != disabled.cend()) {
-            LOG_INFO(Loader, "    - Skipping \"{}\": disabled in Add-Ons", patch.name);
+        if (!IsBuiltinEnabled(patch, disabled)) {
+            LOG_INFO(Loader, "    - Skipping \"{}\": {}", patch.name,
+                     patch.off_by_default ? "off until enabled in Add-Ons"
+                                          : "disabled in Add-Ons");
             continue;
         }
         if (patch.env_enabled != nullptr && !patch.env_enabled()) {
@@ -1816,9 +1833,10 @@ std::vector<u8> PatchManager::PatchNSO(const std::vector<u8>& nso, const std::st
         }
         if (patch.dlss_quality) {
 #ifdef EGLANTINE_STREAMLINE
+            const auto max_resolution =
+                std::ranges::find(BUILTIN_PATCHES, MAX_RESOLUTION_NAME, &BuiltinPatch::name);
             const bool wanted = Settings::OcarinaDlssRenderScale() == patch.dlss_quality &&
-                                std::find(disabled.cbegin(), disabled.cend(),
-                                          MAX_RESOLUTION_NAME) == disabled.cend();
+                                IsBuiltinEnabled(*max_resolution, disabled);
 #else
             constexpr bool wanted = false;
 #endif
@@ -2026,11 +2044,7 @@ bool PatchManager::HasNSOPatch(const BuildID& build_id_, std::string_view name) 
             if (patch.title_id != title_id || patch.module != name || patch.build_id != build_id) {
                 return false;
             }
-            if (!patch.off_by_default) {
-                return true;
-            }
-            const auto disabled = GetDisabledAddons();
-            return std::ranges::find(disabled, EnabledAddonKey(patch.name)) != disabled.end();
+            return !patch.off_by_default || IsBuiltinEnabled(patch, GetDisabledAddons());
         })) {
         return true;
     }
@@ -2585,8 +2599,7 @@ std::vector<Patch> PatchManager::GetPatches(VirtualFile update_raw) const {
             return other.title_id == title_id && other.replaces == patch.name &&
                    !is_disabled(other.name);
         });
-        out.push_back({.enabled = patch.off_by_default ? is_disabled(EnabledAddonKey(patch.name))
-                                                       : !is_disabled(patch.name),
+        out.push_back({.enabled = IsBuiltinEnabled(patch, disabled),
                        .name = std::string{patch.name},
                        .version = replacing != BUILTIN_PATCHES.end()
                                       ? fmt::format("IPS, replaced by {} when it applies",

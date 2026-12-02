@@ -2112,7 +2112,13 @@ void KeplerCompute::ProcessLaunch() {
     const GPUVAddr launch_desc_loc = regs.launch_desc_loc.Address();
     memory_manager.ReadBlockUnsafe(launch_desc_loc, &launch_description,
                                    LaunchParams::NUM_LAUNCH_PARAMETERS * sizeof(u32));
-    rasterizer->DispatchCompute();
+    try {
+        rasterizer->DispatchCompute();
+    } catch (const Shader::Exception& error) {
+        LOG_ERROR(HW_GPU, "Legacy compute launch rejected at program {:#x} (QMD {:#x}): {}",
+                  regs.code_loc.Address() + launch_description.program_start, launch_desc_loc,
+                  error.what());
+    }
 }
 
 Texture::TICEntry KeplerCompute::GetTICEntry(u32 tic_index) const {

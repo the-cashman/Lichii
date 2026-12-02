@@ -434,6 +434,9 @@ void GameListWorker::AddTitlesToGameList(GameListDir* parent_dir, GameListItemTy
 
         auto entry = MakeGameListEntry(file->GetFullPath(), name, file->GetSize(), icon, *loader,
                                        program_id, play_time_manager, patch, patch_cache);
+        entry[GameListModel::COLUMN_NAME]->setData(
+            loader->ReadSwitch2ProgramId(program_id).has_value(),
+            GameListItemPath::Switch2Role);
         auto pending = std::make_shared<PendingRow>(std::move(entry));
         RecordEvent([=](GameListModel* model) { model->AddEntry(pending->Release(), parent_dir); });
     }
@@ -562,6 +565,9 @@ void GameListWorker::ScanFileSystem(ScanTarget target, const std::vector<std::fi
 
                 auto entry = MakeGameListEntry(physical_name, name, size, icon, *app_loader, id,
                                                play_time_manager, patch, patch_cache);
+                entry[GameListModel::COLUMN_NAME]->setData(
+                    app_loader->ReadSwitch2ProgramId(id).has_value(),
+                    GameListItemPath::Switch2Role);
 
                 if (loose_dump) {
                     entry[GameListModel::COLUMN_SIZE]->setText(tr("Calculating..."));

@@ -905,8 +905,9 @@ public:
 
     [[nodiscard]] VkImageView ColorView();
 
-    [[nodiscard]] VkImageView StorageView(Shader::TextureType texture_type,
-                                          Shader::ImageFormat image_format, bool is_byte_addressed);
+    [[nodiscard]] VkImageView StorageView(
+        Shader::TextureType texture_type, Shader::ImageFormat image_format, bool is_byte_addressed,
+        std::optional<Shader::TexturePixelFormat> read_format = std::nullopt);
 
     [[nodiscard]] bool IsRescaled() const noexcept;
 
@@ -967,6 +968,9 @@ private:
     [[nodiscard]] vk::ImageView MakeView(VkFormat vk_format, VkImageAspectFlags aspect_mask,
                                          std::optional<Shader::TextureType> texture_type = std::nullopt);
 
+    [[nodiscard]] VkImageView TypelessReadView(Shader::TextureType texture_type,
+                                               Shader::TexturePixelFormat read_format);
+
     const Device* device = nullptr;
     const SlotVector<Image>* slot_images = nullptr;
 
@@ -978,6 +982,12 @@ private:
     std::array<vk::ImageView, Shader::NUM_TEXTURE_TYPES> image_views;
     std::optional<StorageViews> storage_views;
     vk::ImageView typeless_storage_view;
+    struct ReadFormatView {
+        PixelFormat format;
+        Shader::TextureType texture_type;
+        vk::ImageView handle;
+    };
+    std::vector<ReadFormatView> typeless_read_views;
     vk::ImageView depth_view;
     vk::ImageView stencil_view;
     vk::ImageView color_view;

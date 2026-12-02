@@ -335,6 +335,9 @@ private:
     };
 
 private:
+    friend class KMemoryManagerTestAccess;
+    static thread_local size_t* continuous_allocation_failure_countdown;
+
     void MarkUsed(KPhysicalAddress address, size_t num_pages);
     void MarkDirty(KPhysicalAddress address, size_t num_pages);
 

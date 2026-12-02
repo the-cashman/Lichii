@@ -98,8 +98,8 @@ void nvdisp_disp0::Composite(std::span<const Nvnflinger::HwcLayer> sorted_layers
     system.GetPerfStats().BeginSystemFrame();
 }
 
-void nvdisp_disp0::WaitForComposite() {
-    system.GPU().WaitForComposite();
+bool nvdisp_disp0::WaitForComposite() {
+    return system.GPU().WaitForComposite();
 }
 
 Kernel::KEvent* nvdisp_disp0::QueryEvent(u32 event_id) {

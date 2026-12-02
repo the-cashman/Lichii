@@ -1,8 +1,10 @@
 name: MoltenVK dylib
 
 # Builds the MoltenVK dylib that cpmfile.json pins, from the MoltenVK tag that pin comes from, with
-# SPIRV-Cross at a chosen commit, and publishes it as the release asset the pin downloads. The dylib
-# carries SPIRV-Cross, so a SPIRV-Cross fix that no MoltenVK release pins yet arrives this way.
+# SPIRV-Cross at a chosen commit and the recipe in tools/moltenvk (build-dylib.sh, patches/), and
+# publishes it as the release asset the pin downloads, under a tag named after the SPIRV-Cross revision
+# and the recipe id (tools/moltenvk/recipe-id.sh). The dylib carries SPIRV-Cross, so a SPIRV-Cross fix
+# that no MoltenVK release pins yet arrives this way.
 # tools/moltenvk/README.md has the rationale and the same steps for a local build.
 on:
   workflow_dispatch:
@@ -43,11 +45,28 @@ jobs:
     # on macos-15, the image Lichii's release is built on.
     runs-on: macos-26
     timeout-minutes: 60
+    outputs:
+      release_tag: ${{ steps.names.outputs.release_tag }}
     steps:
       - name: Check out source
         uses: actions/checkout@v5
         with:
           persist-credentials: false
+
+      # The release tag (cpmfile.json's version) and the asset carry the SPIRV-Cross revision and the
+      # recipe id: CPM caches the package by its version alone, so different bytes need a new one.
+      - name: Name the release
+        id: names
+        run: |
+          set -euo pipefail
+          recipe=$(sh tools/moltenvk/recipe-id.sh)
+          tag="moltenvk-${MOLTENVK_TAG#v}-spirvcross-${SPIRV_CROSS:0:8}-r$recipe"
+          echo "release_tag=$tag" >> "$GITHUB_OUTPUT"
+          {
+            echo "RECIPE=$recipe"
+            echo "RELEASE_TAG=$tag"
+            echo "ASSET=MoltenVK-macOS-${SPIRV_CROSS:0:8}-r$recipe.tar"
+          } >> "$GITHUB_ENV"
 
       - name: Build
         run: |
@@ -99,16 +118,14 @@ jobs:
           set -euo pipefail
           tar="$RUNNER_TEMP/MoltenVK-macOS.tar"
           sha=$(shasum -a 512 "$tar" | cut -d' ' -f1)
-          tag="moltenvk-${MOLTENVK_TAG#v}-spirvcross-${SPIRV_CROSS:0:8}"
-          {
-            echo "RELEASE_TAG=$tag"
-            echo "ARTIFACT_SHA512=$sha"
-          } >> "$GITHUB_ENV"
+          echo "ARTIFACT_SHA512=$sha" >> "$GITHUB_ENV"
           {
             echo "### MoltenVK dylib"
             echo ""
             echo "- MoltenVK: \`$MOLTENVK_TAG\`"
             echo "- SPIRV-Cross: \`$SPIRV_CROSS\`"
+            echo "- Recipe: \`$RECIPE\` (tools/moltenvk/recipe-id.sh)"
+            echo "- Release: \`$RELEASE_TAG\`, asset \`$ASSET\`"
             echo "- SHA512: \`$sha\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -131,20 +148,20 @@ jobs:
           # A pin is those bytes, so an existing archive is never replaced: a different revision makes
           # a different tag, and a tester build still has to run.
           if gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name' 2>/dev/null |
-            grep -qx "MoltenVK-macOS-${SPIRV_CROSS:0:8}.tar"; then
-            echo "::notice::$RELEASE_TAG already holds MoltenVK-macOS-${SPIRV_CROSS:0:8}.tar, which cpmfile.json pins by SHA512: not publishing."
-            echo "::notice::A different SPIRV-Cross revision publishes under a different name. A changed build recipe needs the asset deleted deliberately, because a pin is those exact bytes."
-            echo "::notice::A tester app built in this run uses the pinned package, and only when the pin names this run's SPIRV-Cross."
+            grep -qx "$ASSET"; then
+            echo "::notice::$RELEASE_TAG already holds $ASSET, which cpmfile.json pins by SHA512: not publishing."
+            echo "::notice::A different SPIRV-Cross revision or recipe (build-dylib.sh, patches/) publishes under a different tag and name."
+            echo "::notice::A tester app built in this run uses the pinned package and publishes to the lichii-tester release, and only when the pin names this run's tag."
             exit 0
           fi
-          notes="MoltenVK from \`$MOLTENVK_TAG\`, built with SPIRV-Cross at \`$SPIRV_CROSS\`."
+          notes="MoltenVK from \`$MOLTENVK_TAG\`, built with SPIRV-Cross at \`$SPIRV_CROSS\` and recipe \`$RECIPE\` (tools/moltenvk/recipe-id.sh)."
           notes="$notes The dylib cpmfile.json downloads for the bundled MoltenVK on macOS."
-          notes="$notes Rebuild with tools/moltenvk/build-dylib.sh; SHA512 \`$ARTIFACT_SHA512\`."
+          notes="$notes Built with tools/moltenvk/build-dylib.sh; SHA512 of this asset: \`$ARTIFACT_SHA512\`."
           gh release view "$RELEASE_TAG" > /dev/null 2>&1 ||
-            gh release create "$RELEASE_TAG" --prerelease --title "MoltenVK dylib ($MOLTENVK_TAG, SPIRV-Cross ${SPIRV_CROSS:0:8})" --notes "$notes"
+            gh release create "$RELEASE_TAG" --prerelease --title "MoltenVK dylib ($MOLTENVK_TAG, SPIRV-Cross ${SPIRV_CROSS:0:8}, recipe $RECIPE)" --notes "$notes"
           # The asset name carries the revision, so a later build never changes the bytes another
           # pin refers to.
-          asset="MoltenVK-macOS-${SPIRV_CROSS:0:8}.tar"
+          asset="$ASSET"
           cp "$RUNNER_TEMP/MoltenVK-macOS.tar" "$RUNNER_TEMP/$asset"
           gh release upload "$RELEASE_TAG" "$RUNNER_TEMP/$asset"
           echo "published $RELEASE_TAG"
@@ -158,6 +175,8 @@ jobs:
     if: inputs.tester_app || contains(github.event.head_commit.message, '[tester build]')
     runs-on: macos-15
     timeout-minutes: 180
+    env:
+      RELEASE_TAG: ${{ needs.dylib.outputs.release_tag }}
     steps:
       - name: Check out source
         uses: actions/checkout@v5
@@ -173,20 +192,19 @@ jobs:
             nlohmann-json openssl pkg-config qt@6 sdl3 speexdsp zlib zstd cmake molten-vk \
             vulkan-loader spirv-tools vulkan-utility-libraries
 
-      # The tester app comes from cpmfile.json's pin, so the pin has to be the dylib this run built.
-      - name: Check the pin is this run's dylib
+      # The tester app comes from cpmfile.json's pin, so the pin has to name this run's release.
+      - name: Check the pin names this run's release
         run: |
           set -euo pipefail
           version=$(python3 -c "import json; print(json.load(open('cpmfile.json'))['moltenvk']['version'])")
-          case "$version" in
-            *"${SPIRV_CROSS:0:8}"*) ;;
-            *)
-              echo "::error::cpmfile.json pins $version, not SPIRV-Cross ${SPIRV_CROSS:0:8}:"
-              echo "::error:this app would test the pinned package instead of this run's dylib."
-              exit 1
-              ;;
-          esac
-          echo "pinned package $version is SPIRV-Cross ${SPIRV_CROSS:0:8}"
+          # Until cpmfile.json is re-pinned to this run's tag, this stops the build on purpose.
+          if [ "$version" != "$RELEASE_TAG" ]; then
+            echo "::error::cpmfile.json pins $version, not this run's $RELEASE_TAG:"
+            echo "::error::this app would test the package pinned there, not the release this run names."
+            exit 1
+          fi
+          # The pin names this run's tag; the bytes are the asset an earlier publish run uploaded there.
+          echo "pinned package $version is this run's release"
 
       - name: Configure
         run: |
@@ -204,7 +222,6 @@ jobs:
             -DVulkanHeaders_FORCE_BUNDLED=ON \
             -DVulkanUtilityLibraries_FORCE_BUNDLED=ON \
             -DENABLE_UPDATE_CHECKER=ON \
-            -DLICHII_BUILD_TAG=moltenvk-test-${SPIRV_CROSS:0:8} \
             -DLICHII_BUILD_PLATFORM=macos-arm64 \
             -DUSE_DISCORD_PRESENCE=OFF
 
@@ -225,6 +242,23 @@ jobs:
           test -f "$extracted"
           echo "pinned package: $version"
           ls -la "$extracted"
+          # A tester build is not a release, and LICHII_BUILD_TAG only takes effect for a
+          # `build-<n>` tag, so the app's own version line names the commit and nothing else. Say
+          # which dylib a bundle carries where a person can check it with one command, because that
+          # is the difference between measuring this pin and measuring whatever was installed.
+          mkdir -p "$app/Contents/Resources"
+          artifact=$(python3 -c 'import json; print(json.load(open("cpmfile.json"))["moltenvk"]["artifact"])')
+          {
+            echo "pin: $version"
+            echo "artifact: $artifact"
+            echo "artifact_sha256: $(shasum -a 256 "$extracted" | cut -d' ' -f1)"
+            echo "note: this bundle re-signs the dylib, so Contents/Frameworks/libMoltenVK.dylib"
+            echo "      hashes differently; its payload below the code signature is the artefact's."
+            echo "      This file names that artefact; it cannot prove the copy beside it, which the"
+            echo "      run's own log records once signing is done."
+            echo "run: $GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          } > "$app/Contents/Resources/moltenvk-pin.txt"
+          cat "$app/Contents/Resources/moltenvk-pin.txt"
           bundled="$app/Contents/Frameworks/libMoltenVK.dylib"
           test -f "$bundled"
           test "$(otool -D "$bundled" | tail -1)" = "@rpath/libMoltenVK.dylib"
@@ -249,6 +283,19 @@ jobs:
           codesign --force --sign - --entitlements dist/eglantine.entitlements "$app/Contents/MacOS/eden-cli"
           codesign --force --sign - --entitlements dist/eglantine.entitlements "$app"
           codesign --verify --deep --strict "$app"
+          # The pin file predates the signing, so record what the shipped copy turned into: this is
+          # the value that identifies a bundle, and the one a tester's own shasum is compared with.
+          # A file inside the bundle can only name the artefact, never prove it.
+          bundled_sha=$(shasum -a 256 "$bundled" | cut -d' ' -f1)
+          artifact_sha=$(shasum -a 256 "$extracted" | cut -d' ' -f1)
+          echo "bundled dylib sha256: $bundled_sha"
+          {
+            echo "### Tester app"
+            echo ""
+            echo "- pin: $version"
+            echo "- artefact: $artifact ($artifact_sha)"
+            echo "- shipped libMoltenVK.dylib, re-signed: $bundled_sha"
+          } >> "$GITHUB_STEP_SUMMARY"
           ditto -c -k --keepParent "$app" lichii-macos-arm64-moltenvk-test.zip
           ls -la lichii-macos-arm64-moltenvk-test.zip
 
@@ -265,6 +312,13 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          tag="moltenvk-${MOLTENVK_TAG#v}-spirvcross-${SPIRV_CROSS:0:8}"
+          # Tester packages go on a release of their own. The pin's release is the artefact every
+          # build downloads, and a package sitting next to it is one upload away from being mistaken
+          # for it.
+          tag=lichii-tester
+          if ! gh release view "$tag" > /dev/null 2>&1; then
+            gh release create "$tag" --prerelease --title "Lichii tester packages" \
+              --notes "macOS ARM64 packages built from the pinned MoltenVK dylib for testers. No build downloads anything from here."
+          fi
           gh release upload "$tag" lichii-macos-arm64-moltenvk-test.zip --clobber
           echo "published lichii-macos-arm64-moltenvk-test.zip on $tag"

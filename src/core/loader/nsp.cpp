@@ -12,6 +12,7 @@
 #include "core/file_sys/control_metadata.h"
 #include "core/file_sys/nca_metadata.h"
 #include "core/file_sys/patch_manager.h"
+#include "core/file_sys/program_metadata.h"
 #include "core/file_sys/registered_cache.h"
 #include "core/file_sys/romfs_factory.h"
 #include "core/file_sys/submission_package.h"
@@ -229,6 +230,13 @@ ResultStatus AppLoader_NSP::ReadProgramId(u64& out_program_id) {
 ResultStatus AppLoader_NSP::ReadProgramIds(std::vector<u64>& out_program_ids) {
     out_program_ids = nsp->GetApplicationProgramTitleIDs();
     return ResultStatus::Success;
+}
+
+std::optional<u64> AppLoader_NSP::ReadSwitch2ProgramId(u64 program_id) const {
+    if (file->GetName().ends_with(".xcz")) {
+        return AppLoader::ReadSwitch2ProgramId(program_id);
+    }
+    return FileSys::ProgramMetadata::ReadSwitch2ProgramId(nsp->GetProgramExeFS());
 }
 
 ResultStatus AppLoader_NSP::ReadIcon(std::vector<u8>& buffer) {

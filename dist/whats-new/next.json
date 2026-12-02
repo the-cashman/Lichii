@@ -1,45 +1,75 @@
 {
-  "summary": "Kirby boots on AMD, older GeForce cards render correctly again, and some games run faster.",
+  "summary": "All the changes since build 410: a new design, Switch 2 online play through Nextendo, more mods, and game fixes.",
   "changes": [
     {
+      "icon": "apps",
+      "title": "The new design",
+      "body": "Browse a searchable grid, list, or carousel with larger artwork that scales to the window and display. The library toolbar remembers your artwork size. Windows Snap and snap layouts work again. Search global and per-game settings, press Ctrl+G for the in-game menu, or press Alt for the classic menu bar."
+    },
+    {
+      "icon": "globe",
+      "title": "Switch 2 online play through Nextendo",
+      "body": "Mario Kart World 1.8.0 now connects instead of hanging. The Legend of Zelda: Ocarina of Time 1.1.1 requires NextRupees permission. Reconnect your Nextendo account if Lichii asks. Nextendo is a community service, separate from Nintendo's online services."
+    },
+    {
+      "icon": "download",
+      "title": "More Switch 2 mods in the Mod Store",
+      "body": "The GameBanana importer can recover missing Ocarina of Time and Pokémon Pokopia listings and recognizes mods marked for Kirby and the Forgotten Land's Switch 2 Edition. The live catalogue updates separately."
+    },
+    {
       "icon": "gamepad",
-      "title": "Kirby and the Forgotten Land",
-      "body": "The Nintendo Switch 2 Edition no longer crashes at launch on affected AMD GPUs. Garbled loading text is also fixed."
+      "title": "Splatoon 2, Splatoon 3, and Splatoon Raiders",
+      "body": "Splatoon 2 and 3 run at 1x so scaling no longer inflates turf points or charges specials too fast. Saved resolution settings stay unchanged. Splatoon Raiders avoids a hang in automatic mode and reuses depth images on RADV."
     },
     {
       "icon": "bug",
-      "title": "Graphics on older GeForce cards",
-      "body": "Fixes corruption on NVIDIA GeForce GTX 10-series and older cards. Your shader cache rebuilds once after updating."
-    },
-    {
-      "icon": "cpu",
-      "title": "Faster gameplay",
-      "body": "Ocarina of Time and Donkey Kong Bananza run faster in some scenes, and crowded scenes in Fire Emblem: Fortune's Weave can run more smoothly. Gains vary with your hardware and settings."
-    },
-    {
-      "icon": "clock",
-      "title": "Faster first-time shader compiles",
-      "body": "Some large shaders compile faster when you first encounter them, reducing stalls in games such as Ocarina of Time."
-    },
-    {
-      "icon": "apps",
-      "title": "Keep your window size",
-      "body": "Turn on View → Preserve Window Size Across Sessions to stop Lichii from resizing your window when a game starts."
+      "title": "Mario Kart World on macOS",
+      "body": "Fix a Metal crash when blending into integer targets. Large textures share one memory allowance and keep lower-detail levels when they cannot fit, addressing the nearly black terrain seen on Apple Silicon."
     },
     {
       "icon": "layers",
-      "title": "Safer NUP metadata edits",
-      "body": "Changing an NUP's name, version, or icon no longer strips the Build IDs used to match patches and cheats."
+      "title": "Ocarina of Time and Fast Fusion upscaling",
+      "body": "Ocarina of Time keeps its upscaling history during normal camera movement, handles smaller tonemaps in No Sharpening, and fixes DLSS banding in skies and haze. Fast Fusion uses the corrected race upscaler."
     },
     {
       "icon": "gamepad",
-      "title": "More game graphics fixes",
-      "body": "Restores correct colors in Xenoblade Chronicles 2's Switch 2 Edition. Mario Kart World avoids a crash from an oversized lightmap on some low-VRAM GPUs."
+      "title": "Star Fox and Pokémon Pokopia",
+      "body": "Star Fox boots in HDR and the opening cutscenes no longer show a corrupted band. Pokémon Pokopia fixes flickering outdoor shadows with Extended Dynamic State disabled, and fixes a memory-write issue on macOS."
+    },
+    {
+      "icon": "gamepad",
+      "title": "Xenoblade Chronicles Switch 2 Editions",
+      "body": "Correct the texture layout for affected title-screen art in Xenoblade Chronicles 2 and the colour-grading texture linked to cyan and magenta tiles in Definitive Edition."
+    },
+    {
+      "icon": "gamepad",
+      "title": "Fire Emblem and Kirby Air Riders",
+      "body": "Keep scene textures intact when opening menus in Fire Emblem: Fortune's Weave and improve shader translation. Fix an NVIDIA GPU hang in Kirby Air Riders City Trial and two problems translating its compute shaders."
+    },
+    {
+      "icon": "gamepad",
+      "title": "More game fixes",
+      "body": "Mario Tennis Fever can fall back to the built-in font instead of stalling at launch. Fix misplaced auroras in Orbitals, missing prompts in Shine Post: Be Your Idol!, and shader capture and temporary buffer cleanup in Yoshi and the Mysterious Book."
+    },
+    {
+      "icon": "apps",
+      "title": "Desktop and controller fixes",
+      "body": "Search filters the carousel as you type. Press Enter to launch the sole result, bind Tab on a controller, and turn off rumble without losing its saved strength. DSU touch reaches the emulated screen, and disconnected pads no longer leave inputs held."
+    },
+    {
+      "icon": "cpu",
+      "title": "Vulkan graphics and performance",
+      "body": "Recover from more presentation failures and keep GPU buffers from wrapping onto data still in use. Fix 24-bit depth backing on AMD's proprietary driver. Apple Silicon avoids a slow MoltenVK driver cache, and supported four-core Linux systems give the GPU back thread a core of its own."
+    },
+    {
+      "icon": "clock",
+      "title": "Shader and boot fixes",
+      "body": "Shader warm-up no longer opens every loose RomFS file. Incomplete shader records can rebuild, some shader builds recover from low memory, and a failed guest memory allocation stops boot cleanly."
     },
     {
       "icon": "bug",
-      "title": "Album, HDR, and multiplayer fixes",
-      "body": "Album screenshots show thumbnails again. Games get notified when HDR turns on, and multiplayer rooms can connect over Tailscale and WireGuard."
+      "title": "Save errors and emulation stability",
+      "body": "Games see errors when buffered save writes fail at commit or a requested flush fails. This release also fixes GPU synchronization and shutdown races, audio resampling, ARM emulation, and launches handed off from the emulated HOME Menu."
     }
   ]
 }

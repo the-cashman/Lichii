@@ -19,6 +19,16 @@ ProgramMetadata::ProgramMetadata() = default;
 
 ProgramMetadata::~ProgramMetadata() = default;
 
+std::optional<u64> ProgramMetadata::ReadSwitch2ProgramId(const VirtualDir& exefs) {
+    const auto npdm = exefs != nullptr ? exefs->GetFile("main.npdm") : nullptr;
+    ProgramMetadata metadata;
+    if (npdm == nullptr || metadata.Load(npdm) != Loader::ResultStatus::Success ||
+        !metadata.IsSwitch2()) {
+        return std::nullopt;
+    }
+    return metadata.GetTitleID();
+}
+
 Loader::ResultStatus ProgramMetadata::Load(VirtualFile file) {
     const std::size_t total_size = file->GetSize();
     if (total_size < sizeof(Header)) {

@@ -579,10 +579,10 @@ void ArtworkTest::PickerStagesOnly() {
     service.api->last->Complete(200, Gallery(u"iisu_boxart"_s));
     confirm.findChild<QListWidget*>(u"iidbGallery"_s)->setCurrentRow(0);
     confirm.findChild<QPushButton*>(u"iidbPreview"_s)->click();
-    service.images->last->Complete(200, SyntheticImage());
+    service.images->last->Complete(200, SyntheticImage("PNG", {768, 1100}));
     confirm.findChild<QPushButton*>(u"iidbUse"_s)->click();
     QCOMPARE(confirm.result(), int(QDialog::Accepted));
-    QCOMPARE(confirm.TakeIcon().size(), QSize(256, 256));
+    QCOMPARE(confirm.TakeIcon().size(), QSize(768, 768));
 }
 
 void ArtworkTest::LazyGalleryAndPageLimit() {

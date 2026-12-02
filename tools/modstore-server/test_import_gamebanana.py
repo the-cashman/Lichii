@@ -129,6 +129,22 @@ class MetadataTests(unittest.TestCase):
         )
         self.assertEqual([item["id"] for item in entry["files"]], [FILE + 1])
 
+    def test_kirby_shared_hub_only_imports_explicit_switch_two_listings(self):
+        title = "04004D300C5AE001"
+        self.assertEqual(gb.GAMES[title][1], 15908)
+        fields = {"_aGame": {"_idRow": 15908}, "_aFiles": [
+            file_row(), file_row(FILE + 1, _sFile="switch1.zip"),
+            file_row(FILE + 2, _sDescription="For Switch 1"),
+        ]}
+        self.assertIsNone(gb.mod_entry(profile(**fields), MOD, 15908, None, title))
+        self.assertIsNone(gb.mod_entry(
+            profile(**fields, _sName="Graphics for Switch 1 and Switch 2"), MOD, 15908, None, title,
+        ))
+        labeled = profile(**fields, _sName="(SWITCH 2) Native Resolution")
+        entry = gb.mod_entry(labeled, MOD, 15908, None, title)
+        self.assertEqual([item["id"] for item in entry["files"]], [FILE])
+        self.assertIsNone(gb.mod_entry(labeled, MOD, 15908, None, gb.KIRBY_ORIGINAL))
+
     def test_offline_cli_interleaves_feeds_and_uses_cached_profiles(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(gb.GAMES, {TITLE: ("Example Game", GAME)}):
             scratch = Path(directory)
@@ -193,6 +209,18 @@ class Response(io.BytesIO):
 
 
 class UpstreamTests(unittest.TestCase):
+    def test_accepts_matching_profile_json_with_html_content_type(self):
+        expected = profile()
+        with tempfile.TemporaryDirectory() as directory:
+            upstream = gb.Upstream(Path(directory))
+            response = Response(body=json.dumps(expected).encode(), headers={"Content-Type": "text/html"})
+            endpoint = f"/Mod/{MOD}/ProfilePage"
+            with patch.object(upstream.opener, "open", return_value=response) as opened:
+                self.assertEqual(upstream.metadata(endpoint, missing_ok=True), expected)
+                self.assertEqual(upstream.metadata(endpoint, missing_ok=True), expected)
+                opened.assert_called_once()
+            self.assertFalse(upstream.cooldown.exists())
+
     def test_only_empty_or_self_identifying_html_can_be_skipped_for_profiles(self):
         page = f"{gb.ORIGIN}/mods/{MOD}"
         markers = (f'<link rel="canonical" href="{page}">'
@@ -205,6 +233,10 @@ class UpstreamTests(unittest.TestCase):
             (b"<html>unknown page</html>", {}, False),
             (verified.replace(b"<head>", b"<head><title>Log in</title>"), {}, False),
             (verified, {"cf-mitigated": "challenge"}, False),
+            (b'{"_idRow":', {}, False),
+            (json.dumps(profile(**{"_idRow": MOD + 1})).encode(), {}, False),
+            (json.dumps(profile(**{"_sProfileUrl": page + "4"})).encode(), {}, False),
+            (json.dumps(profile()).encode(), {"cf-mitigated": "challenge"}, False),
         )
         for body, headers, skipped in cases:
             with self.subTest(body=body, headers=headers), tempfile.TemporaryDirectory() as directory:

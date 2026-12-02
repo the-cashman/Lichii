@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: danieljesus <danieljesus@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 11:10:47 +0100
+Subject: [PATCH 1/2] Do not serialize shader libraries that failed to compile
+ into pipeline cache data.
+
+A shader library whose MSL fails to compile is still added to the pipeline cache's shader
+library cache, so vkGetPipelineCacheData() serializes its MSL. When an application later creates
+a pipeline cache from that data, readData() compiles every library it reads, the failing library
+fails again, and its compile error sets the pipeline cache's configuration result, so
+vkCreatePipelineCache() fails with VK_ERROR_INITIALIZATION_FAILED for the whole cache. One shader
+that Metal cannot compile (for example, MSL that exceeds Metal's bracket nesting limit of 256)
+thus discards every pipeline the application had cached, every time the cache is saved again.
+
+MVKShaderCacheIterator now skips libraries without a compiled MTLLibrary when the cache is
+serialized. The library stays in the in-memory cache, so a pipeline that asks for it again still
+finds it there and fails as before, without converting and compiling it again.
+---
+ MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+index 071ff71b..28872540 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+@@ -2584,7 +2584,15 @@ static void addCommonImplicitBuffersToShaderConfig(SPIRVToMSLConversionConfigura
+ protected:
+ 	friend MVKPipelineCache;
+ 
+-	bool next() { return (++_index < (_pSLCache ? _pSLCache->_shaderLibraries.size() : 0)); }
++	// Skips shader libraries whose MSL did not compile. Every later load of the cache would fail to
++	// compile them again, and readData() would then fail the whole pipeline cache.
++	bool next() {
++		size_t slCount = _pSLCache ? _pSLCache->_shaderLibraries.size() : 0;
++		while (++_index < slCount) {
++			if (_pSLCache->_shaderLibraries[_index].second->_mtlLibrary) { return true; }
++		}
++		return false;
++	}
+ 	SPIRVToMSLConversionConfiguration& getShaderConversionConfig() { return _pSLCache->_shaderLibraries[_index].first; }
+ 	MVKCompressor<std::string>& getCompressedMSL() { return _pSLCache->_shaderLibraries[_index].second->getCompressedMSL(); }
+ 	SPIRVToMSLConversionResultInfo& getShaderConversionResultInfo() { return _pSLCache->_shaderLibraries[_index].second->_shaderConversionResultInfo; }

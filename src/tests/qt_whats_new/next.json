@@ -1,0 +1,12 @@
+{
+  "summary": "Upcoming changes.",
+  "changes": [
+    { "icon": "apps", "title": "Launcher", "body": "A library change." },
+    { "icon": "bug", "title": "Compatibility", "body": "A game fix." },
+    { "icon": "clock", "title": "Timing", "body": "A frame pacing change." },
+    { "icon": "cpu", "title": "Performance", "body": "A CPU change." },
+    { "icon": "download", "title": "Updates", "body": "A download change." },
+    { "icon": "layers", "title": "Rendering", "body": "A graphics change." },
+    { "icon": "sparkles", "title": "What's New", "body": "A release highlights change." }
+  ]
+}

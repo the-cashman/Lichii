@@ -27,6 +27,7 @@
 #include "shader_recompiler/host_translate_info.h"
 #include "shader_recompiler/ir_opt/passes.h"
 #include "shader_recompiler/shader_info.h"
+#include "shader_recompiler/typeless_read_format.h"
 
 namespace Shader::Optimization {
 namespace {
@@ -1663,6 +1664,9 @@ public:
         image_descriptors[index].is_read |= desc.is_read;
         image_descriptors[index].is_integer |= desc.is_integer;
         image_descriptors[index].is_byte_addressed |= desc.is_byte_addressed;
+        if (!image_descriptors[index].read_format) {
+            image_descriptors[index].read_format = desc.read_format;
+        }
         return index;
     }
 
@@ -1954,6 +1958,20 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
             }
             const bool is_integer{flags.image_byte_address != 0 ||
                                   is_texture_pixel_format_integer(cbuf)};
+            std::optional<TexturePixelFormat> read_format;
+            if (host_info.needs_typeless_read_formats &&
+                inst->GetOpcode() == IR::Opcode::ImageRead &&
+                flags.image_format == ImageFormat::Typeless && flags.type != TextureType::Buffer &&
+                cbuf.handle_program == ~0U) {
+                const TexturePixelFormat bound{ReadTexturePixelFormatCached(env, cbuf)};
+                read_format =
+                    TypelessReadFormat(bound, host_info.support_storage_image_extended_formats);
+                if (!read_format) {
+                    LOG_WARNING(Shader, "Typeless image read of a {} image: no storage format "
+                                        "to declare on this host",
+                                bound);
+                }
+            }
             if (flags.type == TextureType::Buffer) {
                 index = descriptors.Add(ImageBufferDescriptor{
                     .format = flags.image_format,
@@ -1979,6 +1997,7 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
                     .size_shift = size_shift,
                     .is_byte_addressed = flags.image_byte_address != 0,
                     .handle_program = cbuf.handle_program,
+                    .read_format = read_format,
                 });
             }
             break;

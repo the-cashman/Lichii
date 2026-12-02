@@ -3,6 +3,7 @@
 #include <stb_dxt.h>
 #include <string.h>
 #include "common/alignment.h"
+#include "common/scope_exit.h"
 #include "video_core/textures/bcn.h"
 #include "video_core/textures/workers.h"
 
@@ -20,6 +21,10 @@ void CompressBCN(std::span<const uint8_t> data, uint32_t width, uint32_t height,
     Common::ThreadWorker& workers{GetThreadWorkers()};
 
     for (u32 z = 0; z < depth; z++) {
+        // Also when queueing a row throws: the rows already queued use the caller's buffers.
+        SCOPE_EXIT {
+            workers.WaitForRequests();
+        };
         for (u32 y = 0; y < height; y += 4) {
             auto compress_row = [z, y, width, height, plane_dim, f, data, output]() {
                 for (u32 x = 0; x < width; x += 4) {
@@ -61,7 +66,6 @@ void CompressBCN(std::span<const uint8_t> data, uint32_t width, uint32_t height,
             };
             workers.QueueWork(std::move(compress_row));
         }
-        workers.WaitForRequests();
     }
 }
 

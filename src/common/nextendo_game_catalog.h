@@ -63,8 +63,8 @@ struct VersionVerdict {
     std::string recommended;
 };
 
-// nullopt when the catalogue doesn't list the title, its policy is unknown or the installed
-// version is unknown.
+// A title the catalogue doesn't list is checked against its Switch 2 entry (nextendo_switch2.h).
+// nullopt when neither lists the title, its policy is unknown or the installed version is unknown.
 std::optional<VersionVerdict> CheckGameVersion(const GameCatalog& catalog, u64 title_id,
                                                std::string_view version);
 

@@ -309,6 +309,10 @@ bool IOFile::IsOpen() const {
     return file != nullptr;
 }
 
+bool IOFile::HasError() const {
+    return IsOpen() && std::ferror(file) != 0;
+}
+
 std::string IOFile::ReadString(size_t length) const {
     std::vector<char> string_buffer(length);
 

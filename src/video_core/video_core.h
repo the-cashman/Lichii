@@ -8,6 +8,7 @@
 
 #include <memory>
 #include <optional>
+#include "common/common_types.h"
 
 namespace Core {
 class System;
@@ -24,6 +25,7 @@ class GPU;
 namespace VideoCore {
 
 class RendererBase;
-void CreateGPU(std::optional<Tegra::GPU>& gpu, Core::Frontend::EmuWindow& emu_window, Core::System& system);
+void CreateGPU(std::optional<Tegra::GPU>& gpu, Core::Frontend::EmuWindow& emu_window,
+               Core::System& system, u64 program_id);
 
 } // namespace VideoCore

@@ -147,7 +147,8 @@ void TaskEpilogue(EmitContext& ctx) {
         return;
     }
     Barrier(ctx);
-    const Id count{ctx.OpLoad(ctx.U32[1], PayloadWord(ctx, ctx.Const(1U)))};
+    const Id raw_count{ctx.OpLoad(ctx.U32[1], PayloadWord(ctx, ctx.Const(1U)))};
+    const Id count{ctx.OpUMin(ctx.U32[1], raw_count, ctx.Const(65535U))};
     const Id one{ctx.Const(1U)};
     // Marker for OpEmitMeshTasksEXT count, 1, 1, payload (PatchMeshInstructions).
     ctx.OpStore(count, one);
@@ -320,9 +321,16 @@ void MeshEpilogue(EmitContext& ctx) {
                 ctx.U32[1], ctx.OpIMul(ctx.U32[1], primitive, ctx.Const(primitive_vertices)),
                 ctx.Const(4U))};
             std::array<Id, 3> indices;
+            Id out_of_bounds{ctx.false_value};
             for (u32 element = 0; element < primitive_vertices; ++element) {
                 const Id address{ctx.OpIAdd(ctx.U32[1], byte, ctx.Const(element))};
                 indices[element] = ctx.OpLoad(ctx.U32[1], SharedWord(ctx, ctx.mesh_map, address));
+                const Id invalid{ctx.OpUGreaterThanEqual(ctx.U1, indices[element], max_vertices)};
+                out_of_bounds = ctx.OpLogicalOr(ctx.U1, out_of_bounds, invalid);
+            }
+            for (u32 element = 0; element < primitive_vertices; ++element) {
+                indices[element] =
+                    ctx.OpSelect(ctx.U32[1], out_of_bounds, ctx.u32_zero_value, indices[element]);
             }
             const Id index_type{ctx.U32[primitive_vertices]};
             const Id output_indices{ctx.TypePointer(spv::StorageClass::Output, index_type)};
@@ -332,6 +340,9 @@ void MeshEpilogue(EmitContext& ctx) {
                             : ctx.OpCompositeConstruct(
                                   index_type,
                                   std::span<const Id>(indices.data(), primitive_vertices)));
+            const Id output_bool{ctx.TypePointer(spv::StorageClass::Output, ctx.U1)};
+            ctx.OpStore(ctx.OpAccessChain(output_bool, ctx.mesh_cull_primitive, primitive),
+                        out_of_bounds);
             CopyLines(ctx, primitive, ctx.mesh_primitive_base, primitive_lines,
                       ctx.mesh_primitive_targets);
         });
@@ -394,6 +405,48 @@ void EmitIsbeWriteMapU32(EmitContext& ctx, const IR::Value& address, Id value) {
     ctx.OpStore(ctx.mesh_primitive_count, value);
 }
 
+void EmitContext::DefineMeshTaskLookup() {
+    const Id u32_type{U32[1]};
+    const Id one{Const(1U)};
+    const Id function_u32{TypePointer(spv::StorageClass::Function, u32_type)};
+    mesh_task_lookup =
+        OpFunction(u32_type, spv::FunctionControlMask::Inline, TypeFunction(u32_type, u32_type));
+    const Id global{OpFunctionParameter(u32_type)};
+    AddLabel();
+    const Id task_var{AddLocalVariable(function_u32, spv::StorageClass::Function)};
+    const Id remaining_var{AddLocalVariable(function_u32, spv::StorageClass::Function)};
+    const Id tasks{OpLoad(u32_type, BufferWord(*this, mesh_task_args_buffer,
+                                             Const(MESH_EMULATION_ARGS_TASKS)))};
+    const Id last_task{OpISub(u32_type, OpUMax(u32_type, tasks, one), one)};
+    OpStore(task_var, u32_zero_value);
+    OpStore(remaining_var, tasks);
+
+    const Id header{OpLabel()};
+    const Id body{OpLabel()};
+    const Id merge{OpLabel()};
+    OpBranch(header);
+    AddLabel(header);
+    const Id remaining{OpLoad(u32_type, remaining_var)};
+    const Id more{OpUGreaterThan(U1, remaining, one)};
+    OpLoopMerge(merge, body, spv::LoopControlMask::MaskNone);
+    OpBranchConditional(more, body, merge);
+
+    // Culled tasks share the next task's offset. Keep the last task whose offset is <= global.
+    AddLabel(body);
+    const Id task{OpLoad(u32_type, task_var)};
+    const Id half{OpShiftRightLogical(u32_type, remaining, one)};
+    const Id room{OpISub(u32_type, last_task, task)};
+    const Id middle{OpIAdd(u32_type, task, OpUMin(u32_type, half, room))};
+    const Id first{OpLoad(u32_type, BufferWord(*this, mesh_task_offsets_buffer, middle))};
+    OpStore(task_var, OpSelect(u32_type, OpULessThanEqual(U1, first, global), middle, task));
+    OpStore(remaining_var, OpISub(u32_type, remaining, half));
+    OpBranch(header);
+
+    AddLabel(merge);
+    OpReturnValue(OpLoad(u32_type, task_var));
+    OpFunctionEnd();
+}
+
 void EmitMeshPrologue(EmitContext& ctx) {
     // No branches here: the entry block's label is a phi predecessor for later blocks.
     const bool as_compute{ctx.runtime_info.mesh_as_compute};
@@ -420,25 +473,8 @@ void EmitMeshPrologue(EmitContext& ctx) {
             // Mesh emulation with a task: find this workgroup's task and its index within the
             // task's mesh workgroups, and copy the task's payload into the input region. Words
             // past the payload are clamped to its last one, so every store writes a real word.
-            // The task is the last one whose first mesh workgroup is not past this one: a
-            // branchless binary search of the offsets (tasks with no mesh workgroups share the
-            // next task's offset and lose to it), unrolled for up to 2^17 tasks.
             const Id global{WorkgroupX(ctx)};
-            const Id tasks{ctx.OpLoad(ctx.U32[1], BufferWord(ctx, ctx.mesh_task_args_buffer,
-                                                             ctx.Const(MESH_EMULATION_ARGS_TASKS)))};
-            const Id last_task{ctx.OpISub(ctx.U32[1], ctx.OpUMax(ctx.U32[1], tasks, ctx.Const(1U)),
-                                          ctx.Const(1U))};
-            Id task{ctx.u32_zero_value};
-            Id remaining{tasks};
-            for (u32 step_index = 0; step_index < 17; ++step_index) {
-                const Id half{ctx.OpShiftRightLogical(ctx.U32[1], remaining, ctx.Const(1U))};
-                const Id middle{ctx.OpUMin(ctx.U32[1], ctx.OpIAdd(ctx.U32[1], task, half), last_task)};
-                const Id first{ctx.OpLoad(ctx.U32[1],
-                                          BufferWord(ctx, ctx.mesh_task_offsets_buffer, middle))};
-                task = ctx.OpSelect(ctx.U32[1], ctx.OpULessThanEqual(ctx.U1, first, global), middle,
-                                    task);
-                remaining = ctx.OpISub(ctx.U32[1], remaining, half);
-            }
+            const Id task{ctx.OpFunctionCall(ctx.U32[1], ctx.mesh_task_lookup, global)};
             const Id first_group{
                 ctx.OpLoad(ctx.U32[1], BufferWord(ctx, ctx.mesh_task_offsets_buffer, task))};
             ctx.OpStore(ctx.mesh_group_index, ctx.OpISub(ctx.U32[1], global, first_group));
@@ -843,7 +879,9 @@ std::vector<u32> EmitMeshEmulationDistribution(const Profile& profile) {
                                                   module.OpIMul(u32_type, task, payload_words),
                                                   constant(1))))};
         module.OpStore(word(offsets, task), total);
-        module.OpStore(total_var, module.OpIAdd(u32_type, total, requested));
+        const Id sum{module.OpIAdd(u32_type, total, requested)};
+        module.OpStore(total_var, module.OpSelect(u32_type, module.OpULessThan(bool_type, sum, total),
+                                                  constant(~0U), sum));
     }
     module.OpBranch(continue_label);
     module.AddLabel(continue_label);
@@ -854,10 +892,18 @@ std::vector<u32> EmitMeshEmulationDistribution(const Profile& profile) {
     // The draw's blocks are allocated from the arena every draw of the submission shares. The
     // passes of consecutive draws are ordered by barriers, so a plain read and write allocate.
     // The counter keeps growing past the end, so the host sees how much the submission needed.
+    // It saturates instead of wrapping, which would hand later draws blocks already given out.
     const Id total{module.OpLoad(u32_type, total_var)};
     const Id base{module.OpLoad(u32_type, word(counter, constant(0)))};
+    const Id headroom{module.OpISub(u32_type, constant(~0U), base)};
     module.OpStore(word(counter, constant(0)),
-                   module.OpIAdd(u32_type, base, module.OpIMul(u32_type, total, block_words)));
+                   module.OpSelect(u32_type,
+                                   module.OpUGreaterThan(bool_type, total,
+                                                         module.OpUDiv(u32_type, headroom,
+                                                                       block_words)),
+                                   constant(~0U),
+                                   module.OpIAdd(u32_type, base,
+                                                 module.OpIMul(u32_type, total, block_words))));
     const Id room{module.OpSelect(u32_type, module.OpULessThan(bool_type, base, capacity_words),
                                   module.OpISub(u32_type, capacity_words, base), constant(0))};
     const Id dispatched{module.OpUMin(

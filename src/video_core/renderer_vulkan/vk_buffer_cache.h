@@ -7,6 +7,7 @@
 
 #include <deque>
 #include <limits>
+#include <source_location>
 
 #include <boost/container/small_vector.hpp>
 
@@ -197,7 +198,8 @@ public:
 
     void CopyBuffer(VkBuffer dst_buffer, VkBuffer src_buffer,
                     std::span<const VideoCommon::BufferCopy> copies, bool barrier,
-                    bool can_reorder_upload = false);
+                    bool can_reorder_upload = false,
+                    std::source_location location = std::source_location::current());
 
     void PostCopyBarrier();
 
@@ -436,7 +438,9 @@ private:
     QuadIndexedPass quad_index_pass;
 
     struct RetiredSparseSource {
-        Buffer buffer;
+        // Optional so a retirement slot can be allocated before the buffer moves
+        // into it; Buffer has no default constructor.
+        std::optional<Buffer> buffer;
         std::optional<u64> tick{};
     };
     std::deque<RetiredSparseSource> retired_sparse_sources;

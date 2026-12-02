@@ -46,6 +46,7 @@ public:
 
     ResultStatus ReadRomFS(FileSys::VirtualFile& dir) override;
     ResultStatus ReadProgramId(u64& out_program_id) override;
+    std::optional<u64> ReadSwitch2ProgramId(u64 program_id) const override;
     ResultStatus ReadControlData(FileSys::NACP& out_control) override;
     ResultStatus ReadTitle(std::string& out_title) override;
 

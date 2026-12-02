@@ -844,7 +844,9 @@ extern "C" SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
         LOG_INFO(Frontend, "Reloading disk shader cache for {:016X}", changed_program_id);
 
         state->system.Pause();
-        state->system.GPU().WaitForIdle();
+        if (!state->system.GPU().WaitForIdle()) {
+            return;
+        }
         state->system.GPU().ObtainContext();
 
         state->system.Renderer().ReadRasterizer()->LoadDiskResources(
@@ -917,6 +919,10 @@ static void RunKeyScript(InputCommon::InputSubsystem& input_subsystem) {
 
 extern "C" SDL_AppResult SDL_AppIterate(void *appstate) {
     SdlState *state = (SdlState *)appstate;
+    if (state->system.IsPoweredOn() && state->system.GPU().HasSyncRequestFailed()) {
+        std::fputs("Stopping emulation: GPU sync request failed; see the Lichii log\n", stderr);
+        return SDL_APP_FAILURE;
+    }
     RunKeyScript(state->input_subsystem);
     if (state->emu_window) {
         state->emu_window->ApplyPendingTitle();
@@ -950,7 +956,7 @@ extern "C" void SDL_AppQuit(void *appstate, SDL_AppResult result) {
     if (network_initialized) {
         Network::Shutdown();
     }
-    if (restart_requested) {
+    if (result == SDL_APP_SUCCESS && restart_requested) {
         // SDL3 maps SDL_APP_SUCCESS to exit code 0; quit SDL ourselves to return the restart code.
         SDL_Quit();
         std::exit(kRestartExitCode);

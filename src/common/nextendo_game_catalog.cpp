@@ -16,6 +16,7 @@
 #include "common/logging.h"
 #include "common/nextendo.h"
 #include "common/nextendo_game_catalog.h"
+#include "common/nextendo_switch2.h"
 #include "common/npln_patch_manifest.h"
 
 namespace Common::Nextendo {
@@ -135,11 +136,22 @@ bool SameVersion(std::string_view a, std::string_view b) {
 
 std::optional<VersionVerdict> CheckGameVersion(const GameCatalog& catalog, u64 title_id,
                                                std::string_view version) {
-    const auto it = catalog.titles.find(title_id);
-    if (it == catalog.titles.end() || version.empty()) {
+    if (version.empty()) {
         return std::nullopt;
     }
-    const GameVersions& game = it->second;
+    GameVersions switch2;
+    const auto it = catalog.titles.find(title_id);
+    if (it == catalog.titles.end()) {
+        const auto* title = FindSwitch2Title(title_id);
+        if (title == nullptr) {
+            return std::nullopt;
+        }
+        switch2 = {.enabled = true,
+                   .policy = "exact",
+                   .accepted = {std::string{title->version}},
+                   .recommended = std::string{title->version}};
+    }
+    const GameVersions& game = it == catalog.titles.end() ? switch2 : it->second;
     if (!game.enabled) {
         return VersionVerdict{.kind = VersionVerdict::Kind::Disabled};
     }

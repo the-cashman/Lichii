@@ -3,6 +3,7 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <vector>
 
 #include "audio_core/common/common.h"
@@ -14,7 +15,7 @@ namespace AudioCore::Renderer {
 
 class LightLimiterInfo : public EffectInfoBase {
 public:
-    enum class ProcessingMode {
+    enum class ProcessingMode : u8 {
         Mode0,
         Mode1,
     };
@@ -24,7 +25,7 @@ public:
         /* 0x06 */ std::array<s8, MaxChannels> outputs;
         /* 0x0C */ u16 channel_count_max;
         /* 0x0E */ u16 channel_count;
-        /* 0x0C */ u32 sample_rate;
+        /* 0x10 */ u32 sample_rate;
         /* 0x14 */ s32 look_ahead_time_max;
         /* 0x18 */ s32 attack_time;
         /* 0x1C */ s32 release_time;
@@ -41,6 +42,7 @@ public:
         /* 0x42 */ bool statistics_reset_required;
         /* 0x43 */ ProcessingMode processing_mode;
     };
+    static_assert(offsetof(ParameterVersion1, processing_mode) == 0x43);
     static_assert(sizeof(ParameterVersion1) <= sizeof(EffectInfoBase::InParameterVersion1),
                   "LightLimiterInfo::ParameterVersion1 has the wrong size!");
 
@@ -49,7 +51,7 @@ public:
         /* 0x06 */ std::array<s8, MaxChannels> outputs;
         /* 0x0C */ u16 channel_count_max;
         /* 0x0E */ u16 channel_count;
-        /* 0x0C */ u32 sample_rate;
+        /* 0x10 */ u32 sample_rate;
         /* 0x14 */ s32 look_ahead_time_max;
         /* 0x18 */ s32 attack_time;
         /* 0x1C */ s32 release_time;
@@ -66,6 +68,7 @@ public:
         /* 0x42 */ bool statistics_reset_required;
         /* 0x43 */ ProcessingMode processing_mode;
     };
+    static_assert(offsetof(ParameterVersion2, processing_mode) == 0x43);
     static_assert(sizeof(ParameterVersion2) <= sizeof(EffectInfoBase::InParameterVersion2),
                   "LightLimiterInfo::ParameterVersion2 has the wrong size!");
 

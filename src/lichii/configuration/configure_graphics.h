@@ -54,7 +54,8 @@ public:
         const std::function<void(Settings::AspectRatio, Settings::ResolutionSetup)>&
             update_aspect_ratio,
         std::shared_ptr<std::vector<ConfigurationShared::Tab*>> group,
-        const ConfigurationShared::Builder& builder, QWidget* parent = nullptr);
+        const ConfigurationShared::Builder& builder, QWidget* parent = nullptr,
+        u64 program_id = 0);
     ~ConfigureGraphics() override;
 
     void ApplyConfiguration() override;
@@ -64,7 +65,7 @@ private:
     void changeEvent(QEvent* event) override;
     void RetranslateUI();
 
-    void Setup(const ConfigurationShared::Builder& builder);
+    void Setup(const ConfigurationShared::Builder& builder, bool resolution_locked);
 
     void PopulateVSyncModeSelection(bool use_setting);
     void UpdateVsyncSetting() const;
@@ -111,6 +112,6 @@ private:
     std::vector<QWidget*> hdr_widgets;
     QWidget* api_widget;
     QComboBox* aspect_ratio_combobox;
-    QComboBox* resolution_combobox;
+    QComboBox* resolution_combobox{};
     QWidget* amd_fsr4_group{}; ///< The FSR 4 setting and AmdFsr4Panel
 };

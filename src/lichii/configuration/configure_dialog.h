@@ -6,14 +6,13 @@
 
 #pragma once
 
+#include <functional>
 #include <memory>
+#include <utility>
 #include <vector>
 #include <QDialog>
-#include <QHash>
-#include "configuration/shared_widget.h"
-#include "qt_common/config/shared_translation.h"
+#include "qt_common/config/uisettings.h"
 #include "qt_common/util/vk.h"
-#include "lichii/configuration/configuration_shared.h"
 
 namespace Core {
 class System;
@@ -30,6 +29,7 @@ class ConfigureGraphicsAdvanced;
 class ConfigureGraphicsExtensions;
 class ConfigureHotkeys;
 class ConfigureInput;
+class ConfigureMicrophone;
 class ConfigureProfileManager;
 class ConfigureSystem;
 class ConfigureNetwork;
@@ -37,6 +37,27 @@ class ConfigureUi;
 class ConfigureWeb;
 
 class HotkeyRegistry;
+class QAbstractButton;
+class QCheckBox;
+class QColor;
+class QComboBox;
+class QLabel;
+class QtConfig;
+class QVBoxLayout;
+
+namespace ConfigurationShared {
+class Builder;
+}
+
+namespace Settings {
+class BasicSetting;
+}
+
+namespace Spotlight {
+class PresetCard;
+class SettingsPage;
+class ToggleSwitch;
+}
 
 namespace InputCommon {
 class InputSubsystem;
@@ -51,9 +72,10 @@ class ConfigureDialog : public QDialog {
 
 public:
     explicit ConfigureDialog(QWidget* parent, HotkeyRegistry& registry_,
-                             InputCommon::InputSubsystem* input_subsystem,
+                             InputCommon::InputSubsystem* input_subsystem_,
                              std::vector<VkDeviceInfo::Record>& vk_device_records,
-                             Core::System& system_, bool enable_web_config = true);
+                             Core::System& system_, QtConfig& config_,
+                             bool enable_web_config = true);
     ~ConfigureDialog() override;
 
     void ApplyConfiguration();
@@ -61,52 +83,122 @@ public:
     /// Drop the controller edits that were not applied; the Controls tab changes them live.
     void RestoreInputConfiguration();
 
+    /// A new interface language was applied: the dialog closed to be opened again translated.
+    bool ReopenRequested() const {
+        return reopen_requested;
+    }
+
 private slots:
     void OnLanguageChanged(const QString& locale);
 
 signals:
     void LanguageChanged(const QString& locale);
     void ExternalContentDirsChanged();
+    void FullscreenOnStartChanged(bool enabled);
+    void OpenGameFolderRequested(const QString& folder);
+    /// The Get Started wizard installed keys or firmware.
+    void ContentInstalled();
+    void GraphicsPresetChanged();
 
 private:
     void changeEvent(QEvent* event) override;
-    void showEvent(QShowEvent* event) override;
-    void RetranslateUI();
+    void reject() override;
+    struct PresetSources {
+        QComboBox* resolution = nullptr;
+        QComboBox* filter = nullptr;
+        QComboBox* aa = nullptr;
+        QCheckBox* frame_generation = nullptr;
+        QComboBox* device = nullptr;
 
-    /// Widens the dialog until the open page and its tab row fit without a horizontal scrollbar,
-    /// up to the screen width. A page that still does not fit is switched to its compact style.
-    void FitPageWidth();
+        bool CanApply() const;
+    };
 
-    void HandleApplyButtonClicked();
-
-    void SetConfiguration();
-    void UpdateVisibleTabs();
-    void PopulateSelectionList();
+    void BuildSettings();
+    void BuildGeneral(int general, int library, int controls);
+    void BuildLibrary(int library);
+    void BuildGraphics(int graphics);
+    void BuildControls(int category, int shortcuts);
+    void BuildShortcuts(int shortcuts);
+    void BuildSystem(int system_page);
+    void BuildProfiles(int profiles);
+    void RebuildProfiles();
+    void EnsureInput();
+    void AddSettingRow(QVBoxLayout* group, QWidget* page, const Settings::BasicSetting& setting,
+                       const QString& title, const QString& detail, const QString& icon,
+                       const QColor& color);
+    PresetSources FindPresetSources() const;
+    const VkDeviceInfo::Record* SelectedGpu(const PresetSources& sources) const;
+    int CurrentPreset(const PresetSources& sources) const;
+    void ApplyPreset(const PresetSources& sources, int selection);
+    void BuildMicrophone(int category, ConfigureMicrophone* microphone);
+    void RebuildGameFolders();
+    QString GameFolderSummary() const;
+    void AddGameFolder();
+    void OpenGetStarted(int controls, const QList<Spotlight::PresetCard*>& presets);
 
     std::unique_ptr<Ui::ConfigureDialog> ui;
     HotkeyRegistry& registry;
+    QtConfig& config;
+    bool auto_preset = false;
+    bool applying_preset = false;
 
     Core::System& system;
+    const std::vector<VkDeviceInfo::Record>& devices;
+    InputCommon::InputSubsystem* input_subsystem;
+    int mapping_page = -1;
+    QVBoxLayout* profile_rows = nullptr;
+    QAbstractButton* add_profile = nullptr;
+    bool input_initialized = false;
+    QList<int> vibration_strength;
     std::unique_ptr<ConfigurationShared::Builder> builder;
-    std::vector<ConfigurationShared::Tab*> tab_group;
 
-    std::unique_ptr<ConfigureApplets> applets_tab;
-    std::unique_ptr<ConfigureAudio> audio_tab;
-    std::unique_ptr<ConfigureCpu> cpu_tab;
-    std::unique_ptr<ConfigureDebugTab> debug_tab_tab;
-    std::unique_ptr<ConfigureFilesystem> filesystem_tab;
+    template <typename T>
+    class LazyTab {
+    public:
+        explicit LazyTab(std::function<std::unique_ptr<T>()> make_) : make{std::move(make_)} {}
+
+        T* get() {
+            if (!tab) {
+                tab = std::exchange(make, {})();
+            }
+            return tab.get();
+        }
+        T* operator->() {
+            return get();
+        }
+        T* Built() const {
+            return tab.get();
+        }
+
+    private:
+        std::function<std::unique_ptr<T>()> make;
+        std::unique_ptr<T> tab;
+    };
+
+    bool expose_compute_option = false;
+
+    LazyTab<ConfigureApplets> applets_tab;
+    LazyTab<ConfigureAudio> audio_tab;
+    LazyTab<ConfigureCpu> cpu_tab;
+    LazyTab<ConfigureDebugTab> debug_tab_tab;
+    LazyTab<ConfigureFilesystem> filesystem_tab;
     std::unique_ptr<ConfigureGeneral> general_tab;
-    std::unique_ptr<ConfigureGraphicsAdvanced> graphics_advanced_tab;
-    std::unique_ptr<ConfigureGraphicsExtensions> graphics_extensions_tab;
+    LazyTab<ConfigureGraphicsAdvanced> graphics_advanced_tab;
+    LazyTab<ConfigureGraphicsExtensions> graphics_extensions_tab;
     std::unique_ptr<ConfigureUi> ui_tab;
     std::unique_ptr<ConfigureGraphics> graphics_tab;
-    std::unique_ptr<ConfigureHotkeys> hotkeys_tab;
-    std::unique_ptr<ConfigureInput> input_tab;
-    std::unique_ptr<ConfigureNetwork> network_tab;
-    std::unique_ptr<ConfigureProfileManager> profile_tab;
-    std::unique_ptr<ConfigureSystem> system_tab;
+    LazyTab<ConfigureHotkeys> hotkeys_tab;
+    LazyTab<ConfigureInput> input_tab;
+    LazyTab<ConfigureNetwork> network_tab;
+    LazyTab<ConfigureProfileManager> profile_tab;
+    LazyTab<ConfigureSystem> system_tab;
     std::unique_ptr<ConfigureWeb> web_tab;
 
-    /// The scroll area each tab is shown in, created when its category is first opened.
-    QHash<QWidget*, QScrollArea*> scroll_areas;
+    Spotlight::SettingsPage* settings_page = nullptr;
+    Spotlight::ToggleSwitch* start_fullscreen = nullptr;
+    QVector<UISettings::GameDir> game_dirs;
+    QVBoxLayout* folders_layout = nullptr;
+    QLabel* folder_summary = nullptr;
+    bool game_dirs_changed = false;
+    bool reopen_requested = false;
 };

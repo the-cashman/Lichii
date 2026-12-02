@@ -10,6 +10,7 @@
 #include <latch>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <thread>
 #include <vector>
 
@@ -192,6 +193,55 @@ TEST_CASE("Immediate fence waits still submit outstanding work", "[video_core][s
     REQUIRE(callback.load());
 }
 
+TEST_CASE("A forced fence wait under Immediate fences waits for the fences before it",
+          "[video_core][split_fence_wait]") {
+    ScopedSystemTestContext context;
+    Core::System system;
+    Tegra::GPU gpu{system, false, false};
+    Null::RasterizerNull rasterizer{gpu};
+    Cache texture, buffer, query;
+    Submission submission;
+    const auto previous = Settings::values.gpu_fence_behavior.GetValue();
+    SCOPE_EXIT { Settings::values.gpu_fence_behavior.SetValue(previous); };
+    Settings::values.gpu_fence_behavior.SetValue(Settings::GpuFenceBehavior::Immediate);
+
+    // The host GPU "runs behind": the fencing thread's first wait holds until the gate opens.
+    std::mutex gate_mutex;
+    std::condition_variable gate_cv;
+    bool gate_open = false;
+    std::atomic<bool> first_wait{true};
+    const auto open_gate = [&] {
+        {
+            std::scoped_lock lock{gate_mutex};
+            gate_open = true;
+        }
+        gate_cv.notify_all();
+    };
+    {
+        FenceManager manager{rasterizer, gpu, texture, buffer, query, submission};
+        std::future<void> waiter;
+        // Declared after the manager and the waiter: the gate opens before either is destroyed
+        // (both wait for it), also when a REQUIRE below throws.
+        SCOPE_EXIT { open_gate(); };
+        manager.on_wait = [&] {
+            if (first_wait.exchange(false)) {
+                std::unique_lock lock{gate_mutex};
+                gate_cv.wait(lock, [&] { return gate_open; });
+            }
+        };
+        manager.SignalFence([] {});
+
+        waiter = std::async(std::launch::async, [&] { manager.WaitPendingFences(true); });
+        // Before the fix the forced wait's own callback ran inside SignalFence, so it returned at
+        // once while the earlier fence's GPU work was still running.
+        REQUIRE(waiter.wait_for(std::chrono::milliseconds{200}) == std::future_status::timeout);
+        open_gate();
+        REQUIRE(waiter.wait_for(std::chrono::seconds{2}) == std::future_status::ready);
+        REQUIRE_FALSE(first_wait.load());
+        REQUIRE_FALSE(submission.timed_out.load());
+    }
+}
+
 TEST_CASE("Destroying the fence manager wakes a fencing thread about to sleep",
           "[video_core][split_fence_wait]") {
     ScopedSystemTestContext context;
@@ -287,4 +337,74 @@ TEST_CASE("Destroying the fence manager stops the fencing thread before its func
         std::abort();
     }
     REQUIRE_FALSE(submission.called_after_destroy.load());
+}
+
+TEST_CASE("A failed GPU sync request releases its waiter and stops the session",
+          "[video_core][gpu_sync_request]") {
+    ScopedSystemTestContext context;
+    Core::System system;
+    Tegra::GPU gpu{system, false, false};
+    unsigned stops{};
+    unsigned flush_steps{};
+    bool dependent_ran = false;
+    bool waiter_work_ran = false;
+    system.RegisterExitCallback([&] { ++stops; });
+
+    const u64 success_fence = gpu.RunOnGpuThread([&] { ++flush_steps; });
+    const u64 failed_fence = gpu.RunOnGpuThread([&] {
+        ++flush_steps;
+        throw std::bad_alloc{};
+    });
+    const u64 skipped_fence = gpu.RunOnGpuThread([&] { dependent_ran = true; });
+    std::promise<void> waiting;
+    std::promise<void> returned;
+    auto finished = returned.get_future();
+    std::jthread waiter{[&] {
+        waiting.set_value();
+        if (gpu.WaitForSyncOperation(failed_fence)) {
+            waiter_work_ran = true;
+        }
+        returned.set_value();
+    }};
+    waiting.get_future().wait();
+
+    CHECK_NOTHROW(gpu.TickWork());
+    const bool woke = finished.wait_for(std::chrono::seconds{1}) == std::future_status::ready;
+    if (!woke) {
+        gpu.NotifyShutdown();
+    }
+    waiter.join();
+
+    CHECK(woke);
+    CHECK(stops == 1);
+    CHECK(flush_steps == 2);
+    CHECK_FALSE(dependent_ran);
+    CHECK_FALSE(waiter_work_ran);
+    CHECK(gpu.CurrentSyncRequestFence() == success_fence);
+    CHECK(gpu.WaitForSyncOperation(success_fence));
+    CHECK_FALSE(gpu.WaitForSyncOperation(skipped_fence));
+    CHECK_FALSE(gpu.HasSyncRequests());
+    CHECK(gpu.HasSyncRequestFailed());
+    CHECK(gpu.RunOnGpuThread([&] { dependent_ran = true; }) == 0);
+}
+
+TEST_CASE("Successful GPU sync requests complete in queue order",
+          "[video_core][gpu_sync_request]") {
+    ScopedSystemTestContext context;
+    Core::System system;
+    Tegra::GPU gpu{system, false, false};
+    std::vector<u64> completed_before;
+    const u64 first = gpu.RunOnGpuThread([&] {
+        completed_before.push_back(gpu.CurrentSyncRequestFence());
+    });
+    const u64 second = gpu.RunOnGpuThread([&] {
+        completed_before.push_back(gpu.CurrentSyncRequestFence());
+    });
+
+    gpu.TickWork();
+    CHECK(completed_before == std::vector<u64>{0, first});
+    CHECK(gpu.CurrentSyncRequestFence() == second);
+    CHECK(gpu.WaitForSyncOperation(first));
+    CHECK(gpu.WaitForSyncOperation(second));
+    CHECK_FALSE(gpu.HasSyncRequestFailed());
 }

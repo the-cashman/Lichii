@@ -74,14 +74,19 @@ Result VfsDirectoryServiceWrapper::CreateFile(const std::string& path_, u64 size
         return FileSys::ResultPathAlreadyExists;
     }
 
-    auto file = dir->CreateFile(Common::FS::GetFilename(path));
+    const auto filename = Common::FS::GetFilename(path);
+    auto file = dir->CreateFile(filename);
     if (file == nullptr) {
         // TODO(DarkLordZach): Find a better error code for this
         return ResultUnknown;
     }
     if (!file->Resize(size)) {
-        // TODO(DarkLordZach): Find a better error code for this
-        return ResultUnknown;
+        // As on the console, a file there is no room for is not created: an empty one left behind
+        // reads as a save of size 0.
+        LOG_ERROR(Service_FS, "No room for {} bytes in {}", size, file->GetFullPath());
+        file.reset();
+        dir->DeleteFile(filename);
+        return FileSys::ResultNotEnoughFreeSpace;
     }
     return ResultSuccess;
 }
@@ -205,8 +210,13 @@ Result VfsDirectoryServiceWrapper::RenameFile(const std::string& src_path_,
     auto dest = backing->GetFileRelative(dest_path);
     ASSERT_MSG(dest != nullptr, "Newly created file with success cannot be found.");
 
-    ASSERT_MSG(dest->WriteBytes(src->ReadAllBytes()) == src->GetSize(),
-               "Could not write all of the bytes but everything else has succeeded.");
+    // The source is deleted only once its copy is complete.
+    if (dest->WriteBytes(src->ReadAllBytes()) != src->GetSize()) {
+        LOG_ERROR(Service_FS, "Could not copy {} to {}: keeping the source", src_path, dest_path);
+        dest.reset();
+        DeleteFile(dest_path);
+        return FileSys::ResultNotEnoughFreeSpace;
+    }
 
     return src->GetContainingDirectory()->DeleteFileWithResult(Common::FS::GetFilename(src_path));
 }

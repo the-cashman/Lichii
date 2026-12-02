@@ -47,23 +47,10 @@ std::atomic<u64> g_profile_window_start{};
 std::mutex g_profile_end_mutex;
 /// Finish() per call site: calls and nanoseconds waited.
 std::map<std::string, std::pair<u64, u64>> g_profile_finish_sites;
-std::map<std::string, u64> g_profile_ends;
-/// Flush() per call site (deferred submissions by the site that submitted them).
-std::map<std::string, u64> g_profile_submit_sites;
+/// By kind (render pass ends, submits, in-frame copies), then by recording site.
+std::map<std::string_view, std::map<std::string, u64>> g_profile_ends;
 
-void CountSubmit(const char* file, u32 line) {
-    if (!VideoCommon::Nx2Profile::Enabled()) {
-        return;
-    }
-    std::string_view name{file};
-    if (const auto slash = name.find_last_of("/\\"); slash != std::string_view::npos) {
-        name.remove_prefix(slash + 1);
-    }
-    std::scoped_lock lock{g_profile_end_mutex};
-    ++g_profile_submit_sites[fmt::format("{}:{}", name, line)];
-}
-
-void CountRenderPassEnd(const char* file, u32 line) {
+void CountProfileSite(std::string_view kind, const char* file, u32 line, u64 amount = 1) {
     if (!VideoCommon::Nx2Profile::Enabled()) {
         return;
     }
@@ -72,7 +59,11 @@ void CountRenderPassEnd(const char* file, u32 line) {
         name.remove_prefix(slash + 1);
     }
     std::scoped_lock lock{g_profile_end_mutex};
-    ++g_profile_ends[fmt::format("{}:{}", name, line)];
+    g_profile_ends[kind][fmt::format("{}:{}", name, line)] += amount;
+}
+
+void CountRenderPassEnd(const char* file, u32 line) {
+    CountProfileSite("Render pass ends", file, line);
 }
 
 void ReportSubmitCounts() {
@@ -95,18 +86,21 @@ void ReportSubmitCounts() {
              static_cast<double>(g_profile_renderpasses.exchange(0)) / seconds,
              static_cast<double>(g_profile_finishes.exchange(0)) / seconds,
              static_cast<double>(g_profile_finish_ns.exchange(0)) / 1e6 / seconds);
-    std::vector<std::pair<u64, std::string>> ends;
+    std::map<std::string_view, std::map<std::string, u64>> kinds;
     {
         std::scoped_lock lock{g_profile_end_mutex};
-        for (const auto& [site, count] : g_profile_ends) {
+        kinds.swap(g_profile_ends);
+    }
+    for (const auto& [kind, sites] : kinds) {
+        std::vector<std::pair<u64, std::string_view>> ends;
+        for (const auto& [site, count] : sites) {
             ends.emplace_back(count, site);
         }
-        g_profile_ends.clear();
-    }
-    std::sort(ends.rbegin(), ends.rend());
-    for (size_t i = 0; i < ends.size() && i < 16; ++i) {
-        LOG_INFO(Render_Vulkan, "Render pass ends {:.0f}/s at {}",
-                 static_cast<double>(ends[i].first) / seconds, ends[i].second);
+        std::sort(ends.rbegin(), ends.rend());
+        for (size_t i = 0; i < ends.size() && i < 16; ++i) {
+            LOG_INFO(Render_Vulkan, "{} {:.0f}/s at {}", kind,
+                     static_cast<double>(ends[i].first) / seconds, ends[i].second);
+        }
     }
     std::vector<std::pair<u64, std::string>> finishes;
     {
@@ -122,19 +116,6 @@ void ReportSubmitCounts() {
     std::sort(finishes.rbegin(), finishes.rend());
     for (size_t i = 0; i < finishes.size() && i < 8; ++i) {
         LOG_INFO(Render_Vulkan, "Finishes {}", finishes[i].second);
-    }
-    std::vector<std::pair<u64, std::string>> submits;
-    {
-        std::scoped_lock lock{g_profile_end_mutex};
-        for (const auto& [site, count] : g_profile_submit_sites) {
-            submits.emplace_back(count, site);
-        }
-        g_profile_submit_sites.clear();
-    }
-    std::sort(submits.rbegin(), submits.rend());
-    for (size_t i = 0; i < submits.size() && i < 12; ++i) {
-        LOG_INFO(Render_Vulkan, "Submits {:.0f}/s at {}",
-                 static_cast<double>(submits[i].first) / seconds, submits[i].second);
     }
 }
 }
@@ -241,7 +222,7 @@ u64 Scheduler::Flush(VkSemaphore signal_semaphore, VkSemaphore wait_semaphore,
     if (VideoCommon::GpuSplit::check_owner) [[unlikely]] {
         VideoCommon::GpuSplit::CheckOwner("Scheduler::Flush");
     }
-    CountSubmit(location.file_name(), location.line());
+    CountProfileSite("Submits", location.file_name(), location.line());
     // When flushing, we only send data to the worker thread; no waiting is necessary.
     const u64 signal_value = SubmitExecution(signal_semaphore, wait_semaphore);
     AllocateNewContext();
@@ -249,6 +230,14 @@ u64 Scheduler::Flush(VkSemaphore signal_semaphore, VkSemaphore wait_semaphore,
     last_flush = std::chrono::steady_clock::now();
     flush_pending = false;
     return signal_value;
+}
+
+void Scheduler::CountCopy(u64 copies, std::source_location location) {
+    CountProfileSite("In-frame copies", location.file_name(), location.line(), copies);
+}
+
+void Scheduler::CountBatchedUpload(std::source_location location) {
+    CountProfileSite("Batched uploads", location.file_name(), location.line());
 }
 
 void Scheduler::CountSkippedFlush() {
@@ -355,6 +344,7 @@ void Scheduler::Finish(VkSemaphore signal_semaphore, VkSemaphore wait_semaphore,
     if (VideoCommon::GpuSplit::check_owner) [[unlikely]] {
         VideoCommon::GpuSplit::CheckOwner("Scheduler::Finish");
     }
+    CountProfileSite("Submits", location.file_name(), location.line());
     // When finishing, we need to wait for the submission to have executed on the device.
     const VideoCommon::StutterTrace::SiteScope site{VideoCommon::StutterTrace::Site::SchedulerFinish};
     const u64 presubmit_tick = CurrentTick();
@@ -488,7 +478,9 @@ void Scheduler::RecordUpload(VkBuffer src, VkBuffer dst, std::span<const VkBuffe
     }
 }
 
-void Scheduler::FlushUploads() {
+void Scheduler::FlushUploads(std::source_location location) {
+    // A batch is recorded at the first command after its uploads: on MoltenVK one blit encoder.
+    CountProfileSite("Upload batches recorded before", location.file_name(), location.line());
     // Copy the vectors so the recording thread retains their capacity while the worker uses them.
     auto command = [copies = upload_batch->copies, groups = upload_batch->groups](
                        vk::CommandBuffer cmdbuf) { UploadBatch::Record(cmdbuf, copies, groups); };

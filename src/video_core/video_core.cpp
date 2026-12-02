@@ -55,8 +55,15 @@ std::unique_ptr<VideoCore::RendererBase> CreateRenderer(Core::System& system, Co
 namespace VideoCore {
 
 /// @brief Creates an emulated GPU instance using the given system context.
-void CreateGPU(std::optional<Tegra::GPU>& gpu, Core::Frontend::EmuWindow& emu_window, Core::System& system) {
-    Settings::UpdateRescalingInfo();
+void CreateGPU(std::optional<Tegra::GPU>& gpu, Core::Frontend::EmuWindow& emu_window,
+               Core::System& system, u64 program_id) {
+    Settings::values.UpdateRescalingInfo(program_id);
+    if (Settings::ResolutionScaleLockedTo1X(program_id)) {
+        LOG_INFO(HW_GPU,
+                 "Resolution locked to 1x for {:016X} to keep turf points and special gauge gain "
+                 "accurate",
+                 program_id);
+    }
     VideoCommon::Nx2Profile::ReadSwitch();
     VideoCommon::StutterTrace::StartSession();
     Tegra::Nx2CmdPageDiag::ReadSwitch();

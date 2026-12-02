@@ -115,7 +115,7 @@
     </widget>
     <widget class="QMenu" name="menuGame_Icon_Size">
      <property name="title">
-      <string>Game &amp;Icon Size</string>
+      <string>&amp;Artwork Size</string>
      </property>
     </widget>
     <action name="action_Reset_Window_Size_720">

@@ -21,6 +21,13 @@ namespace Vulkan {
 
     class Device;
 
+/// The image memory admitted over the dense limit that is alive right now, and the hooks that keep
+/// that count true: an admitted allocation is marked when it is made, and gives its bytes back when
+/// the image that owns it is destroyed.
+[[nodiscard]] void* AdmittedImageMarker() noexcept;
+void NoteAdmittedImage(VmaAllocator allocator, VmaAllocation allocation) noexcept;
+void NoteImageFreed(VmaAllocator allocator, VmaAllocation allocation) noexcept;
+
 /// Hints and requirements for the backing memory type of a commit
     enum class MemoryUsage {
         DeviceLocal, ///< Requests device local host visible buffer, falling back to device local memory.

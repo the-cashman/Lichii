@@ -84,6 +84,11 @@ jboolean Java_io_github_zortos293_lichii_utils_NativeConfig_isPerGameConfigLoade
     return per_game_config != nullptr;
 }
 
+jboolean Java_io_github_zortos293_lichii_utils_NativeConfig_isResolutionScaleLocked(
+    JNIEnv* env, jobject, jstring program_id) {
+    return Settings::ResolutionScaleLockedTo1X(EmulationSession::GetProgramId(env, program_id));
+}
+
 void Java_io_github_zortos293_lichii_utils_NativeConfig_savePerGameConfig(JNIEnv* env, jobject obj) {
     per_game_config->AndroidConfig::SaveAllValues();
 }

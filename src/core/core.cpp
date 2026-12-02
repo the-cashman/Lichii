@@ -25,6 +25,7 @@
 #include "common/shutdown_progress.h"
 #include "common/string_util.h"
 #include "core/arm/dynarmic/jit_warmup.h"
+#include "common/thread.h"
 #include "core/arm/exclusive_monitor.h"
 #include "core/core.h"
 
@@ -146,28 +147,13 @@ FileSys::VirtualFile GetGameFileFromPath(const FileSys::VirtualFilesystem& vfs,
     return vfs->OpenFile(path, FileSys::OpenMode::Read);
 }
 
-namespace {
-
-// The program id from a Switch 2 program's main.npdm, if it is one.
-std::optional<u64> Switch2ProgramId(FileSys::ProgramMetadata& metadata,
-                                    const FileSys::VirtualFile& npdm) {
-    if (npdm == nullptr || metadata.Load(npdm) != Loader::ResultStatus::Success ||
-        !metadata.IsSwitch2()) {
-        return std::nullopt;
-    }
-    return metadata.GetTitleID();
-}
-
-} // namespace
-
 // Detect the platform and program before initializing the kernel memory layout and guest clock.
 std::optional<u64> FindSwitch2Program(const FileSys::VirtualFile& file, u64 program_id,
                                       std::size_t program_index) {
-    FileSys::ProgramMetadata metadata;
     if (FileSys::NupContainer::IsNupFile(file)) {
         FileSys::NupContainer nup{file};
         const auto program = nup.SelectProgram();
-        return program ? Switch2ProgramId(metadata, program->exefs->GetFile("main.npdm"))
+        return program ? FileSys::ProgramMetadata::ReadSwitch2ProgramId(program->exefs)
                        : std::nullopt;
     }
     const auto type = file != nullptr ? Loader::IdentifyFile(file) : Loader::FileType::Unknown;
@@ -177,41 +163,19 @@ std::optional<u64> FindSwitch2Program(const FileSys::VirtualFile& file, u64 prog
     }
     if (type == Loader::FileType::XCI || type == Loader::FileType::XCZ) {
         const FileSys::XCI xci{file, program_id, program_index};
-        if (xci.GetStatus() != Loader::ResultStatus::Success) {
-            return std::nullopt;
-        }
-        const auto partition = xci.GetSecurePartitionNSP();
-        const auto program = partition != nullptr
-                                 ? partition->GetNCA(xci.GetProgramTitleID(),
-                                                     FileSys::ContentRecordType::Program)
-                                 : nullptr;
-        const auto exefs = program != nullptr ? program->GetExeFS() : nullptr;
-        const auto npdm = exefs != nullptr ? exefs->GetFile("main.npdm") : nullptr;
-        return Switch2ProgramId(metadata, npdm);
+        return FileSys::ProgramMetadata::ReadSwitch2ProgramId(xci.GetProgramExeFS());
     }
     if (type == Loader::FileType::NSP || type == Loader::FileType::NSZ) {
         const FileSys::NSP nsp{file, program_id, program_index};
-        if (nsp.GetStatus() != Loader::ResultStatus::Success) {
-            return std::nullopt;
-        }
-        auto exefs = nsp.GetExeFS();
-        if (!nsp.IsExtractedType()) {
-            const auto program =
-                nsp.GetNCA(nsp.GetProgramTitleID(), FileSys::ContentRecordType::Program);
-            exefs = program != nullptr ? program->GetExeFS() : nullptr;
-        }
-        const auto npdm = exefs != nullptr ? exefs->GetFile("main.npdm") : nullptr;
-        return Switch2ProgramId(metadata, npdm);
+        return FileSys::ProgramMetadata::ReadSwitch2ProgramId(nsp.GetProgramExeFS());
     }
     if (type == Loader::FileType::NCA) {
         const FileSys::NCA nca{file};
         const auto exefs = nca.GetStatus() == Loader::ResultStatus::Success ? nca.GetExeFS() : nullptr;
-        const auto npdm = exefs != nullptr ? exefs->GetFile("main.npdm") : nullptr;
-        return Switch2ProgramId(metadata, npdm);
+        return FileSys::ProgramMetadata::ReadSwitch2ProgramId(exefs);
     }
     const auto dir = file != nullptr ? file->GetContainingDirectory() : nullptr;
-    const auto npdm = dir != nullptr ? dir->GetFile("main.npdm") : nullptr;
-    return Switch2ProgramId(metadata, npdm);
+    return FileSys::ProgramMetadata::ReadSwitch2ProgramId(dir);
 }
 
 struct System::Impl {
@@ -418,7 +382,10 @@ struct System::Impl {
                                          !system.DebuggerEnabled());
 #endif
         Service::FileSystem::ReadTraceScope::ReadSwitch();
-        kernel.Initialize();
+        if (const auto result = kernel.Initialize(); result.IsFailure()) {
+            LOG_CRITICAL(Core, "Failed to initialize guest kernel: {:#x}", result.raw);
+            return SystemResultStatus::ErrorMemoryAllocation;
+        }
         return SystemResultStatus::Success;
     }
 
@@ -428,7 +395,7 @@ struct System::Impl {
             return result;
         }
         host1x_core.emplace(system);
-        VideoCore::CreateGPU(gpu_core, emu_window, system);
+        VideoCore::CreateGPU(gpu_core, emu_window, system, 0);
         if (!gpu_core) {
             // As Load does: the kernel is up, and destroying it without its shutdown crashes.
             ShutdownMainProcess();
@@ -440,7 +407,7 @@ struct System::Impl {
     }
 
     SystemResultStatus SetupForApplicationProcess(
-        System& system, Frontend::EmuWindow& emu_window,
+        System& system, Frontend::EmuWindow& emu_window, u64 application_program_id,
         std::shared_ptr<const Service::SystemDataView> isolated_system_data = {}) {
         if (profile_manager->IsScratch() != (isolated_system_data != nullptr)) {
             LOG_ERROR(Core, "Isolated system data and a scratch profile must be selected together");
@@ -467,7 +434,7 @@ struct System::Impl {
         }
 
         host1x_core.emplace(system);
-        VideoCore::CreateGPU(gpu_core, emu_window, system);
+        VideoCore::CreateGPU(gpu_core, emu_window, system, application_program_id);
         if (!gpu_core)
             return SystemResultStatus::ErrorVideoCore;
 
@@ -645,7 +612,8 @@ struct System::Impl {
         }
 
         // Set up the rest of the system.
-        SystemResultStatus init_result{SetupForApplicationProcess(system, emu_window)};
+        SystemResultStatus init_result{
+            SetupForApplicationProcess(system, emu_window, params.program_id)};
         if (init_result != SystemResultStatus::Success) {
             LOG_CRITICAL(Core, "Failed to initialize system (Error {})!", int(init_result));
             process.reset();
@@ -787,6 +755,9 @@ struct System::Impl {
             guest_memory_released = true;
         }
 
+        // The back releases its core when it stops; this covers a back that never got to.
+        Common::ReleaseGpuBackCore();
+        Settings::values.UpdateRescalingInfo(0);
         LOG_DEBUG(Core, "Shutdown OK");
     }
 

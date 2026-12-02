@@ -38,6 +38,12 @@ layout(set=0,binding=0) uniform sampler2D InputTexture;
 #define A_GLSL 1
 #define FSR_RCAS_PASSTHROUGH_ALPHA 1
 
+#if USE_RCAS
+vec4 RcasFetch(ivec2 position) {
+    return texelFetch(InputTexture, clamp(position, ivec2(0), textureSize(InputTexture, 0) - 1), 0);
+}
+#endif
+
 #ifndef LICHII_USE_FP16
     #include "ffx_a.h"
 
@@ -49,7 +55,7 @@ layout(set=0,binding=0) uniform sampler2D InputTexture;
     #endif
     #if USE_RCAS
         #define FSR_RCAS_F 1
-        AF4 FsrRcasLoadF(ASU2 p) { return texelFetch(InputTexture, ASU2(p), 0); }
+        AF4 FsrRcasLoadF(ASU2 p) { return RcasFetch(p); }
         void FsrRcasInputF(inout AF1 r, inout AF1 g, inout AF1 b) {}
     #endif
 #else
@@ -64,7 +70,7 @@ layout(set=0,binding=0) uniform sampler2D InputTexture;
     #endif
     #if USE_RCAS
         #define FSR_RCAS_H 1
-        AH4 FsrRcasLoadH(ASW2 p) { return AH4(texelFetch(InputTexture, ASU2(p), 0)); }
+        AH4 FsrRcasLoadH(ASW2 p) { return AH4(RcasFetch(ASU2(p))); }
         void FsrRcasInputH(inout AH1 r,inout AH1 g,inout AH1 b){}
     #endif
 #endif

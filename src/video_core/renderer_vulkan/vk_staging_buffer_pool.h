@@ -6,10 +6,9 @@
 #pragma once
 
 #include <climits>
-#include <unordered_map>
-#include <vector>
 
 #include "common/common_types.h"
+#include "video_core/renderer_vulkan/vk_staging_buffer_entries.h"
 #include "video_core/renderer_vulkan/vk_stream_ring.h"
 
 #include "video_core/vulkan_common/vulkan_memory_allocator.h"
@@ -39,7 +38,7 @@ public:
     ~StagingBufferPool();
 
     StagingBufferRef Request(size_t size, MemoryUsage usage, bool deferred = false);
-    void FreeDeferred(StagingBufferRef& ref);
+    void FreeDeferred(StagingBufferRef& ref) noexcept;
 
     [[nodiscard]] VkBuffer StreamBuf() const noexcept {
         return *stream_buffer;
@@ -68,6 +67,7 @@ private:
         u32 log2_level;
         u64 index;
         u64 tick = 0;
+        bool retired{};
 
         StagingBufferRef Ref() const noexcept {
             return {
@@ -82,17 +82,8 @@ private:
         }
     };
 
-    struct StagingBuffers {
-        std::vector<StagingBuffer> entries;
-        /// Handed out deferred, by index, until FreeDeferred: lookups don't scan them. Tens of
-        /// thousands of copies of GPU-written command list pages stay held in Hyrule Warriors:
-        /// Age of Imprisonment fights, which made each dispatch's copies scan them all.
-        std::unordered_map<u64, StagingBuffer> deferred;
-        size_t delete_index = 0;
-        size_t iterate_index = 0;
-    };
-
     static constexpr size_t NUM_LEVELS = sizeof(size_t) * CHAR_BIT;
+    using StagingBuffers = StagingBufferEntries<StagingBuffer>;
     using StagingBuffersCache = std::array<StagingBuffers, NUM_LEVELS>;
 
     StagingBufferRef GetStreamBuffer(size_t size);

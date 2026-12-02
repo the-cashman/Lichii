@@ -3,8 +3,11 @@
 `Dynamic FPS by Dark (built-in)` is a game Add-On, enabled by default for Ocarina.
 It targets title `0400486024DEC000`, module `main`, build ID
 `E0F3CCFAF50065AE4EA01EB5AEB13B1A45DA3348` only. Max Resolution remains a
-separate, default-on Add-On. Either can be disabled independently in Add-Ons;
-the existing disabled-add-on configuration persists that choice.
+separate Add-On, on by default except on macOS: most Macs' GPUs can't hold its
+2560x1440 docked render, so there the game keeps its own 1920x1080 until it is
+turned on. Either can be turned on or off independently in Add-Ons; the
+existing disabled-add-on configuration persists that choice (a disabled
+default-on add-on is stored by name, an enabled default-off one as `+<name>`).
 
 ## Credit and source
 
@@ -292,7 +295,8 @@ The drifting dust fog (full-screen shader `3ddfb1d7a854c849`) needs no fix: its 
 The `[patch_manager]` tests call production `PatchManager::PatchNSO` with
 synthetic module images and real IPS/IPS32 user mods. They cover default-on and
 disable behavior, title/module/build gates, original-byte and layout
-guards, truncated inputs, all-record user-mod precedence, and Max Resolution.
+guards, truncated inputs, all-record user-mod precedence, and Max Resolution,
+including its macOS default and explicit choices on every platform.
 The `[addon_config]` tests round-trip the production configuration reader and
 writer, including legacy configurations and repeated enable/disable cycles.
 

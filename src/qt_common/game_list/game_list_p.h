@@ -12,12 +12,13 @@
 #include <string_view>
 #include <utility>
 
+#include <QBuffer>
 #include <QCoreApplication>
 #include <QFileInfo>
 #include <QImage>
+#include <QImageReader>
 #include <QObject>
 #include <QPainter>
-#include <QPainterPath>
 #include <QRegularExpression>
 #include <QStandardItem>
 #include <QString>
@@ -46,17 +47,13 @@ Q_DECLARE_METATYPE(GameListItemType);
  * @param size The desired width and height of the default icon.
  * @return QPixmap default icon
  */
-static bool IsLichiiTheme() {
-    return UISettings::values.theme == "lichii";
-}
-
 static QPixmap GetDefaultIcon(u32 size) {
-    if (size == 0 || !IsLichiiTheme()) {
+    if (size == 0 || !UISettings::IsLichiiTheme()) {
         QPixmap icon(size, size);
         icon.fill(Qt::transparent);
         return icon;
     }
-    // Lichii Dark draws a game without art as a tile with a controller glyph.
+    // Spotlight draws a game without art as a tile with a controller glyph.
     const int side = static_cast<int>(size);
     QImage icon(side, side, QImage::Format_ARGB32_Premultiplied);
     icon.fill(Qt::transparent);
@@ -73,26 +70,9 @@ static QPixmap GetDefaultIcon(u32 size) {
     return QPixmap::fromImage(icon);
 }
 
-static QPixmap RoundedIcon(const QPixmap& picture) {
-    if (!IsLichiiTheme() || picture.isNull()) {
-        return picture;
-    }
-    QImage icon(picture.size(), QImage::Format_ARGB32_Premultiplied);
-    icon.fill(Qt::transparent);
-    QPainter painter(&icon);
-    painter.setRenderHint(QPainter::Antialiasing);
-    QPainterPath path;
-    const qreal radius = picture.width() * 0.18;
-    path.addRoundedRect(QRectF(icon.rect()), radius, radius);
-    painter.setClipPath(path);
-    painter.drawPixmap(0, 0, picture);
-    painter.end();
-    return QPixmap::fromImage(icon);
-}
-
 static QPixmap ThemeIcon(const char* name) {
-    if (IsLichiiTheme()) {
-        // Lichii Dark keeps folder rows compact with the 16 px line icons from its set.
+    if (UISettings::IsLichiiTheme()) {
+        // Spotlight keeps folder rows compact with the 16 px line icons from its set.
         const std::string_view icon{name};
         const char* lichii_name = icon == "sd_card"    ? "sd"
                                   : icon == "chip"     ? "cpu"
@@ -138,6 +118,8 @@ public:
     static constexpr int FileTypeRole = SortRole + 4;
     /// True when the picture comes from the game or its custom artwork, not the default art.
     static constexpr int HasIconRole = SortRole + 5;
+    /// True when the game's main.npdm says it is a Switch 2 program.
+    static constexpr int Switch2Role = SortRole + 6;
 
     GameListItemPath() = default;
     GameListItemPath(const QString& game_path, const std::vector<u8>& picture_data,
@@ -175,17 +157,26 @@ public:
 
     /// Shows an image file as a game's picture, or the default art when it is not an image.
     static void SetPicture(QStandardItem* item, const std::vector<u8>& picture_data) {
-        const u32 size = UISettings::CurrentGameIconSize().GetValue();
-
         QPixmap picture;
-        const bool has_icon =
-            picture.loadFromData(picture_data.data(), static_cast<u32>(picture_data.size()));
-        if (!has_icon) {
-            picture = GetDefaultIcon(size);
+        if (!picture_data.empty()) {
+            constexpr QSize max_size{768, 768};
+            QBuffer source;
+            source.setData(QByteArray::fromRawData(reinterpret_cast<const char*>(picture_data.data()),
+                                                   static_cast<qsizetype>(picture_data.size())));
+            QImageReader reader(&source);
+            const QSize size = reader.size();
+            if (size.width() > max_size.width() || size.height() > max_size.height()) {
+                reader.setScaledSize(size.scaled(max_size, Qt::KeepAspectRatio).expandedTo({1, 1}));
+            }
+            picture = QPixmap::fromImage(reader.read());
         }
-        picture = picture.scaled(size, size, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+        const bool has_icon = !picture.isNull();
+        if (!has_icon) {
+            const auto size = UISettings::CurrentGameIconSize().GetValue();
+            picture = GetDefaultIcon(size == UISettings::AutomaticGameIconSize ? 64 : size);
+        }
 
-        item->setData(RoundedIcon(picture), Qt::DecorationRole);
+        item->setData(picture, Qt::DecorationRole);
         item->setData(has_icon, HasIconRole);
     }
 

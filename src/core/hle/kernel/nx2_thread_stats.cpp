@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -11,8 +12,10 @@
 #include <fmt/format.h>
 #include "common/cpu_features.h"
 #include "common/logging.h"
+#include "core/arm/debug.h"
 #include "core/hardware_properties.h"
 #include "core/hle/kernel/k_process.h"
+#include "core/hle/kernel/k_light_lock.h"
 #include "core/hle/kernel/k_thread.h"
 #include "core/hle/kernel/nx2_thread_stats.h"
 
@@ -269,6 +272,10 @@ void Report(u64 now) {
     }
 }
 
+constexpr u32 StackDumps = 12;
+std::atomic<u32> g_stack_dumps_left{StackDumps};
+std::atomic<bool> g_stack_dump_due{false};
+
 void MaybeReport(u64 now) {
     std::unique_lock lk{g_report_mutex, std::try_to_lock};
     if (!lk.owns_lock() || now < g_next_report.load(std::memory_order_relaxed)) {
@@ -276,6 +283,9 @@ void MaybeReport(u64 now) {
     }
     if (g_next_report.load(std::memory_order_relaxed) != 0) {
         Report(now);
+        if (g_stacks && g_stack_dumps_left.load(std::memory_order_relaxed) != 0) {
+            g_stack_dump_due.store(true, std::memory_order_relaxed);
+        }
     }
     g_window_ticks = now;
     g_window_ns = SteadyNs();
@@ -285,6 +295,46 @@ void MaybeReport(u64 now) {
 }
 
 } // Anonymous namespace
+
+bool TakeStackDump() {
+    return g_stack_dump_due.load(std::memory_order_relaxed) &&
+           g_stack_dump_due.exchange(false, std::memory_order_relaxed);
+}
+
+void DumpStacks(KernelCore& kernel, KProcess* process) {
+    if (!process->IsApplication()) {
+        g_stack_dump_due.store(true, std::memory_order_relaxed);
+        return;
+    }
+    g_stack_dumps_left.fetch_sub(1, std::memory_order_relaxed);
+    std::vector<const KThread*> threads;
+    {
+        KScopedLightLock lk{process->GetListLock()};
+        for (KThread& thread : process->GetThreadList()) {
+            if (thread.Open(kernel)) {
+                threads.push_back(&thread);
+            }
+        }
+    }
+    const auto backtraces = Core::GetBacktraces(process, threads);
+    LOG_INFO(Kernel, "Guest thread stacks, {} threads:", threads.size());
+    for (size_t i = 0; i < threads.size(); ++i) {
+        const KThread* const thread = threads[i];
+        std::string frames;
+        for (size_t f = 0; f < backtraces[i].size() && f < 16; ++f) {
+            const auto& entry = backtraces[i][f];
+            fmt::format_to(std::back_inserter(frames), "{}{}+{:#x}{}{}", f == 0 ? "" : " <- ",
+                           entry.module, entry.offset, entry.name.empty() ? "" : " ",
+                           entry.name.substr(0, 80));
+        }
+        LOG_INFO(Kernel, "  t{} '{}' prio {} {}: {}", thread->GetThreadId(),
+                 Core::GetThreadName(thread).value_or(""), thread->GetPriority(),
+                 Core::GetThreadState(thread), frames);
+    }
+    for (const KThread* const thread : threads) {
+        const_cast<KThread*>(thread)->Close(kernel);
+    }
+}
 
 void EndRun(KThread* thread, size_t core, u64 start, u64 end, Exit exit, u32 svc,
             u64 block_lookups, u64 blocks_compiled, u64 cache_clears, u64 fastmem_faults,

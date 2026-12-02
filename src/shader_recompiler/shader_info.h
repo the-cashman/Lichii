@@ -263,6 +263,9 @@ struct ImageDescriptor {
     /// Index in Info::handle_programs when the handle is computed at draw time (read from a
     /// storage buffer), ~0 when it is the constant buffer word.
     u32 handle_program{~0U};
+    /// Format a typeless read declares, and its storage view takes, on hosts without formatless
+    /// storage image reads (see TypelessReadFormat)
+    std::optional<TexturePixelFormat> read_format{};
 
     auto operator<=>(const ImageDescriptor&) const = default;
 };
