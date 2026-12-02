@@ -100,6 +100,11 @@ mode changes one instruction sequence above 60 (below).
   game at its own rate.
 - The fallback measures about a second of presents before it drops, so a scene that becomes
   heavy at once can play briefly in slow motion.
+- Turning a mode off puts back the value the game last wrote, as far as reading the field back
+  can tell. A game write of the value the mode had written (a menu's 60 while the mode wrote 60)
+  looks like no write, so turning the mode off in such a menu puts back gameplay's 30: the menu
+  then runs at 30 FPS at normal speed until the game next writes the field. Telling the writes
+  apart would need a patch at the game's own stores.
 - Above 60 FPS: see [Dynamic FPS up to 120](#dynamic-fps-up-to-120).
 - Movies are not capped separately. nxnative's tests with this field at 60 played the AV1
   movies; if a cutscene's picture rate is lower than the target, the scene may play at the wrong
@@ -116,9 +121,11 @@ after its shaders compiled; its heavier loading moments dropped to 30 and return
 `fe_dynamic_fps` (Game Settings > Graphics, the native game modes card) writes a target between 30
 and 120 every frame, following what the PC holds, and holds each present so the game keeps real
 time. The game starts its frames on the Switch 2 vsync event, so the mode raises that event to
-120 Hz for this game when `nx2_frame_rate_limit` is lower (a higher limit is kept); the log says
-`nx2:vi2 vsync rate: 120 Hz`. This happens only when the loader found the target frame rate, so
-a game build the scan doesn't recognise keeps the user's limit and its own rate.
+the top of the range it may use (below) when `nx2_frame_rate_limit` is lower (a higher limit is
+kept): 120 Hz with the default range and no cap, where the log says `nx2:vi2 vsync rate: 120 Hz`;
+90 Hz with an FPS limit of 90; not at all when the range ends at 60. This happens only when the
+loader found the target frame rate, so a game build the scan doesn't recognise keeps the user's
+limit and its own rate.
 
 What the mode may use (`Loader::FpsTarget::Limit`, `Nx2FortuneWeave::Mode` in `nx2_gsv.h`):
 
@@ -127,8 +134,13 @@ What the mode may use (`Loader::FpsTarget::Limit`, `Nx2FortuneWeave::Mode` in `n
   target above 60 is written: the dynamic range becomes 30 to 60 and the vsync event isn't
   raised. The log says `result list step not found ... targets stay at 60 or below` and `120 fps
   asked for, at most 60: the loader did not keep the result list step fractional`.
-- **The FPS limit** (`fps_limit`, or `EDEN_NX2_FPS_LIMIT`) caps the range. A limit at or below
-  the range's floor makes it a fixed rate at the limit (at least 30) with the usual 30 fallback.
+- **The FPS limit** (`fps_limit`, or `EDEN_NX2_FPS_LIMIT`) is a cap on presents: the present path
+  holds every game's presents to it. For this game the mode also keeps the target it writes (the
+  step the game counts) at or under the limit, so the game keeps its speed at the capped rate. A
+  limit at or below the range's floor makes it a fixed rate at the limit with the usual 30
+  fallback. Below 30 no target fits (the game's slowest step is 2.0): the mode is off, the game
+  keeps its own targets, and the present path still holds presents to the limit, so the game runs
+  slower than real time, as it does at such a limit without the mode.
 - **The online speed lock** (Nextendo, `Settings::OnlineSpeedLocked`) holds the vsync event and
   the FPS limit at 60 for live game connections. The dynamic and fixed modes beyond 60 are off
   while it holds; the 60 FPS mode keeps working at 60 Hz. The vsync timer reads the lock again at
@@ -164,8 +176,9 @@ Read from the code of build `DB93B0125F485060`:
 
 ### The controller (`src/core/hle/service/nx2_fe_dynamic.h`)
 
-- Each present is held to the previous release plus `1000 / rate` ms, so frames are even and
-  never shorter than their step.
+- Each present is held to the previous release plus `1000 / rate` ms, so frames are even. The
+  step the game counts (`1000 / target`, an integer target) can differ from the frame: by
+  rounding (target 93, a 10.75 ms step, in a 10.6 ms frame) and by the payback below.
 - The rate follows the game's work time (the time from one release to the next present): the
   80th percentile of the last 32 frames, plus 3 % and 0.3 ms. It goes down at once and up by at
   most 1 % a frame, between 30 and 120.
@@ -175,6 +188,14 @@ Read from the code of build `DB93B0125F485060`:
   at the top rate stays carried (at most 33.4 ms) instead of being paid back with a target above
   the top, and 30 is a floor (the game's own slowest step is 2.0). Frames over 100 ms (loads) are
   not caught up.
+- For a frame shorter than `step + 0.1` 60 Hz frames, `app::time::Manager` counts the step like
+  the rest of the logic, so the carried error covers both, whether the frame is shorter or longer
+  than its step. They differ only for a frame late by more than that: `app::time::Manager` counts
+  its real length, the rest the step. The error follows the step logic, so its payback runs
+  `app::time::Manager` ahead by those frames' lateness; not paying it back would leave the step
+  logic behind by as much instead. A model of both clocks in the unit tests: no difference with
+  even work, 0.3-5 % ahead with the jittery loads tried. Not measured in the game: the guest
+  timing below can't tell the two clocks apart.
 - Every 600 presents the log has `Fire Emblem: Fortune's Weave dynamic FPS: last 600 presents
   target mean ... paced at ... fps, carried error ... ms, unpaid since start ... ms`.
 
