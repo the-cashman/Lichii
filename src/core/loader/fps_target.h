@@ -39,6 +39,8 @@ struct Forced {
     u32 top{};
     u32 fallback{};
     bool dynamic{};
+
+    friend constexpr bool operator==(const Forced&, const Forced&) = default;
 };
 
 inline Forced ParseForced(const char* text) {
@@ -84,6 +86,62 @@ inline const Forced& ForcedTargets() {
 
 inline u32 ForcedTarget() {
     return ForcedTargets().top;
+}
+
+/// The mode the emulator may use: no target above 60 unless the loader kept the result list's
+/// step fractional (result_step_patched, PatchResultStep), and none above an explicit FPS limit
+/// (fps_limit, 0: none). A dynamic range keeps its floor while the cap is above it; otherwise the
+/// mode becomes a fixed rate at the cap that falls back to 30 at or below 60, as the 60 FPS mode
+/// does, or to its own fallback (or half) above. The game's slowest target is 30 (a step of 2.0),
+/// so a limit below 30 leaves no target the mode could write: it is off (top 0), the game keeps
+/// its own targets, and only the present path's hold to the limit applies.
+inline Forced Limit(const Forced& mode, bool result_step_patched, u32 fps_limit) {
+    if (mode.top == 0) {
+        return mode;
+    }
+    if (fps_limit != 0 && fps_limit < 30) {
+        return {};
+    }
+    u32 cap = mode.top;
+    if (!result_step_patched) {
+        cap = (std::min)(cap, 60U);
+    }
+    if (fps_limit != 0) {
+        cap = (std::min)(cap, fps_limit);
+    }
+    if (cap >= mode.top) {
+        return mode;
+    }
+    if (mode.dynamic && cap > mode.fallback) {
+        return {cap, mode.fallback, true};
+    }
+    const u32 top = cap;
+    if (top <= 60) {
+        return {top, 30, false};
+    }
+    return {top, mode.fallback < top ? mode.fallback : top / 2, false};
+}
+
+/// Fortune's Weave's result list count step (game::telop::ListResultMenuBase; build
+/// DB93B0125F485060: main+0x17885f8) truncates the target's step 60 / target to an integer of at
+/// least 1: fcvtzs w8, s0; cmp w8, #1; csinc w8, w8, wzr, gt; ucvtf s8, w8. Above 60 the step is
+/// below 1, and the lists would count twice as fast at 120. fmov s8, s0 keeps the step itself
+/// (the same value at 30 and 60, half at 120); csinc and ucvtf become nop. Patches `image` only
+/// when the four original words are at `site` inside the text segment; returns whether it did.
+inline bool PatchResultStep(std::span<u8> image, u64 site, u64 text_offset, u64 text_size) {
+    constexpr std::array<u32, 4> Original{0x1E380008, 0x7100051F, 0x1A9FC508, 0x1E230108};
+    constexpr std::array<u32, 4> Patched{0x1E204008, 0x7100051F, 0xD503201F, 0xD503201F};
+    if (site < text_offset || site - text_offset > text_size ||
+        sizeof(Original) > text_size - (site - text_offset) || site > image.size() ||
+        sizeof(Original) > image.size() - site) {
+        return false;
+    }
+    u8* const at = image.data() + site;
+    if (std::memcmp(at, Original.data(), sizeof(Original)) != 0) {
+        return false;
+    }
+    std::memcpy(at, Patched.data(), sizeof(Patched));
+    return true;
 }
 
 namespace detail {

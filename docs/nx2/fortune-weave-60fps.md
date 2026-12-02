@@ -70,6 +70,12 @@ target frame rate, as nxnative's host does. No game code is patched.
    vblank and steps 2.0, so a slow PC keeps normal game speed instead of slow motion. Turning
    the mode off writes the game's own value back.
 
+   With `nx2_frame_rate_limit` above 60 the vsync event is faster than the target, and the game's
+   own interval (display 60 / target) can't ask for fewer frames than vsyncs. The present path
+   then holds each present to `1/target` (60, or 30 at the fallback), so the mode keeps normal
+   speed at such a limit. Without a mode the game runs fast at such a limit, as the setting's
+   tooltip says.
+
    **Why 1.12 rather than Hyrule's 1.2:** 1.2 is 50 FPS. At 50–53 FPS this game's logic runs
    10–17% slow, because its step is `60 / target`, while 30 FPS with step 2.0 is normal speed.
    Fortune's Weave is turn-based, so it prefers the correct speed. 1.12 is also the mean a probe
@@ -109,6 +115,30 @@ after its shaders compiled; its heavier loading moments dropped to 30 and return
 (`fe_60fps` isn't needed) with another target. It needs a guest vsync at least as fast as the top
 rate: `nx2_frame_rate_limit=120` in the game's settings (the vsync event starts the game's frames).
 
+What the mode may use (`Loader::FpsTarget::Limit`, `Nx2FortuneWeave::Mode` in `nx2_gsv.h`):
+
+- **Above 60 only with the loader's result list patch** (below). When the loader didn't apply it
+  (the original words differ, or a build other than `DB93B0125F485060` that the scan found), no
+  target above 60 is written: the dynamic range becomes 30 to 60 and the vsync event isn't
+  raised. The log says `result list step not found ... targets stay at 60 or below` and `120 fps
+  asked for, at most 60: the loader did not keep the result list step fractional`.
+- **The FPS limit** (`fps_limit`, or `EDEN_NX2_FPS_LIMIT`) caps the range. A limit at or below
+  the range's floor makes it a fixed rate at the limit with the usual 30 fallback; a limit below
+  30 turns the mode off (the game's slowest step is 2.0, so no target fits; presents are still
+  held to the limit).
+- **The online speed lock** (Nextendo, `Settings::OnlineSpeedLocked`) holds the vsync event and
+  the FPS limit at 60 for live game connections. The dynamic and fixed modes beyond 60 are off
+  while it holds; the 60 FPS mode keeps working at 60 Hz. The vsync timer reads the lock again at
+  every tick, so the rate goes back up when the lock ends.
+- **The vsync event** rises to the mode's top rate when `nx2_frame_rate_limit` is lower (120 Hz
+  for `dynamic`, 90 Hz with an FPS limit of 90).
+
+These can change while the game runs (except the loader's patch, decided when it starts); the
+dynamic controller then starts again for the new range, and the 600-present statistics window
+starts again. Turning the mode off stops the dynamic pacing at once; putting the game's value back
+waits until its graphics object is there. The dynamic mode paces every present itself, so the
+speed limit (slow or turbo) doesn't apply to it, as with any frame rate limit other than 60 Hz.
+
 **What the game does with a target above 60** (build `DB93B0125F485060`, read from its code):
 
 - The display rate `+0x1d8` is written once, in the graphics object's constructor (60), and read only
@@ -120,7 +150,9 @@ rate: `nx2_frame_rate_limit=120` in the game's settings (the vsync event starts 
   `duration / step`). One doesn't: `game::telop::ListResultMenuBase`'s count step
   (`max(1, (int)step)`, main+0x17885f8, the camp/training result lists) would count twice as fast at
   120. The loader patches it, only with `EDEN_NX2_FE_TARGET` above 60, to keep the step fractional
-  (`fcvtzs w8, s0` -> `fmov s8, s0`, the clamp and `ucvtf` -> `nop`; the same value at 30 and 60).
+  (`fcvtzs w8, s0` -> `fmov s8, s0`, the clamp and `ucvtf` -> `nop`; the same value at 30 and 60),
+  after checking the four original words; when they differ it leaves them and no target above 60 is
+  written (above).
 - The talk window (`game::talk::Seq`'s text step, main+0x1154310) never reads the target: it
   reveals its text 3 characters per frame (`mov w1, #3` at main+0x11546b4 and main+0x1154754, then
   `bl` main+0x115d330, which moves the reveal marker in the string by that many characters; 0x400
@@ -140,7 +172,10 @@ rate: `nx2_frame_rate_limit=120` in the game's settings (the vsync event starts 
 
 **Fixed targets** (`EDEN_NX2_FE_TARGET=100`, `120:90`): the game gets that target; with
 `fe_60fps_fallback` the `Nx2FrameInterval::Controller` drops to the fallback rate (default half) when
-frames don't fit. A target below the vsync rate is held to 1/target per present.
+frames don't fit. With a vsync event faster than the target written, every mode (the 60 FPS mode
+on a 120 Hz event too, and the 30 fallback) holds each present to 1/target: the game's own
+interval can't ask for fewer frames than vsyncs, so it would step the target's distance at every
+vsync and run fast.
 
 **Dynamic** (`EDEN_NX2_FE_TARGET=dynamic`, default 30..120; `nx2_fe_dynamic.h`): the rate follows what
 the PC holds and the game keeps real time:
@@ -151,8 +186,9 @@ the PC holds and the game keeps real time:
   down at once, up by at most 1 % a frame;
 - the target written for the next frame is the one whose step equals the hold plus 1/8 of the carried
   error (real frame time minus `1000 / target` credited), so rounding and late frames are paid back;
-  targets up to 1.25 x max pay back a debt, `min` is a floor (the game's own slowest step is 2.0);
-  frames over 100 ms (loads) are not caught up.
+  targets stay within the range: time the game ran ahead at the top rate stays carried (at most
+  33.4 ms) instead of being paid back with a target above the top, and `min` is a floor (the game's
+  own slowest step is 2.0); frames over 100 ms (loads) are not caught up.
 - The log line every 600 presents gives the mean, min and max target, the paced rate, the carried
   error and the time left unpaid (loads).
 - `EDEN_NX2_FE_SWING=<period ms>:<fps>` (test) adds work to every other period so the rate swings.
