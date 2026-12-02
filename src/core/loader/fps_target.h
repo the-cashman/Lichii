@@ -97,11 +97,16 @@ inline Forced Mode(bool dynamic_setting) {
 /// The mode the emulator may use: no target above 60 unless the loader kept the result list's
 /// step fractional (result_step_patched, PatchResultStep), and none above an explicit FPS limit
 /// (fps_limit, 0: none). A dynamic range keeps its floor while the cap is above it; otherwise the
-/// mode becomes a fixed rate at the cap (at least 30) that falls back to 30 at or below 60, as
-/// the 60 FPS mode does, or to its own fallback (or half) above.
+/// mode becomes a fixed rate at the cap that falls back to 30 at or below 60, as the 60 FPS mode
+/// does, or to its own fallback (or half) above. The game's slowest target is 30 (a step of 2.0),
+/// so a limit below 30 leaves no target the mode could write: it is off (top 0), the game keeps
+/// its own targets, and only the present path's hold to the limit applies.
 inline Forced Limit(const Forced& mode, bool result_step_patched, u32 fps_limit) {
     if (mode.top == 0) {
         return mode;
+    }
+    if (fps_limit != 0 && fps_limit < 30) {
+        return {};
     }
     u32 cap = mode.top;
     if (!result_step_patched) {
@@ -116,7 +121,7 @@ inline Forced Limit(const Forced& mode, bool result_step_patched, u32 fps_limit)
     if (mode.dynamic && cap > mode.fallback) {
         return {cap, mode.fallback, true};
     }
-    const u32 top = (std::max)(cap, 30U);
+    const u32 top = cap;
     if (top <= 60) {
         return {top, 30, false};
     }

@@ -22,12 +22,18 @@ namespace Service::Nx2FeDynamic {
 //   frames (a short catch-up frame after a slow one) therefore run it ahead of real time
 //   (measured: 2-5 % ahead with a floating, unheld rate at 110-120 fps).
 // So the controller paces as well: each present is released no earlier than the previous
-// release plus the hold (1000 / rate), the rate follows the game's work time (80th percentile
-// of the last 32 frames, +3 % and 0.3 ms margin; down at once, up by at most 1 % a frame), and
-// frames are never shorter than their step. The target written for the next frame is the one
-// whose step equals the hold plus 1/CarryFrames of the carried error (real frame time minus the
-// time credited, 1000 / target of the target that frame ran with), so integer rounding and late
-// frames are paid back. Targets stay between min and max (TargetFor): above 60 the game needs
+// release plus the hold (1000 / rate), and the rate follows the game's work time (80th
+// percentile of the last 32 frames, +3 % and 0.3 ms margin; down at once, up by at most 1 % a
+// frame), so frames are even. The target written for the next frame is the one whose step equals
+// the hold plus 1/CarryFrames of the carried error (real frame time minus the time credited,
+// 1000 / target of the target that frame ran with), so integer rounding and late frames are paid
+// back. The step can therefore differ from the frame (rounding: target 93, a 10.75 ms step, in a
+// 10.6 ms frame; payback: longer or shorter steps). For any frame shorter than step + 0.1 60 Hz
+// frames both parts of the game count the step, and the carried error accounts for it. They
+// differ only for a frame late by more than that: app::time::Manager counts its real length, the
+// rest of the logic the step. The error follows the step logic, so paying it back runs
+// app::time::Manager ahead by those frames' lateness (a model in the unit tests: none with even
+// work, 0.3-5 % with the jittery loads tried); not paying it back would leave the step logic behind by as much instead. Targets stay between min and max (TargetFor): above 60 the game needs
 // the loader's result list patch, which max accounts for (loader/fps_target.h Limit), and steps
 // beyond the game's 30 FPS step (2.0) are not used. Time the game ran ahead at max stays carried
 // (at most MaxCarryMs).

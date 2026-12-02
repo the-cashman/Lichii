@@ -2522,6 +2522,7 @@ private:
         u32 probes{};
         // Dynamic FPS (fe_dynamic_fps, nx2_fe_dynamic.h)
         Loader::FpsTarget::Forced mode{}; ///< the mode the targets were chosen for
+        bool restore_pending{}; ///< turned off; the game's value goes back once its object is valid
         std::optional<Nx2FeDynamic::Controller> dynamic;
         std::optional<std::chrono::steady_clock::time_point> release; ///< hold this present until
         std::chrono::nanoseconds hold{};
@@ -2557,7 +2558,17 @@ private:
                                        Nx2FrameInterval::Controller::Clock::time_point now) {
         const auto mode = FortuneWeaveMode(process);
         const bool enabled = Settings::values.fe_60fps.GetValue() || mode.top != 0;
-        if (!enabled && !m_fe_target.enabled) {
+        if (!enabled && m_fe_target.enabled) {
+            // Off: stop pacing now, even while the game's object is unavailable. Putting the
+            // game's value back waits for the object (restore_pending).
+            FortuneWeaveTarget off{};
+            off.game_value = m_fe_target.game_value;
+            off.last = m_fe_target.last;
+            off.restore_pending = true;
+            m_fe_target = std::move(off);
+            LOG_INFO(Service, "nx2:vi2 Fire Emblem: Fortune's Weave 60 FPS mode off");
+        }
+        if (!enabled && !m_fe_target.restore_pending) {
             return;
         }
         const u64 global = process.GetFrameTargetAddress();
@@ -2589,14 +2600,11 @@ private:
         }
 
         if (!enabled) {
-            if (std::exchange(m_fe_target.enabled, false)) {
-                // Put back the value the game last wrote: gameplay's 30, or a menu's 60 that the
-                // fallback had replaced with 30. Leave a value the game did not use.
-                const u32 restore = m_fe_target.game_value.value_or(0);
-                if (restore != 0 && current != restore) {
-                    memory.Write32(address, restore);
-                }
-                LOG_INFO(Service, "nx2:vi2 Fire Emblem: Fortune's Weave 60 FPS mode off");
+            // Put back the value the game last wrote: gameplay's 30, or a menu's 60 that the
+            // fallback had replaced with 30. Leave a value the game did not use.
+            const u32 restore = m_fe_target.game_value.value_or(0);
+            if (restore != 0 && current != restore) {
+                memory.Write32(address, restore);
             }
             m_fe_target = {};
             return;
@@ -2606,10 +2614,15 @@ private:
         // The mode can change while the game runs (the settings, the FPS limit, the online speed
         // lock): a dynamic controller starts again for its new range.
         const bool changed = m_fe_target.enabled && m_fe_target.mode != mode;
+        m_fe_target.restore_pending = false;
         if (!std::exchange(m_fe_target.enabled, true) || changed) {
             m_fe_target.mode = mode;
             m_fe_target.dynamic.reset();
             m_fe_target.release.reset();
+            // A new 600-present statistics window for the new mode.
+            m_fe_target.target_sum = 0;
+            m_fe_target.target_min = m_fe_target.target_max = 0;
+            m_fe_target.presents = m_fe_target.at_thirty = m_fe_target.probes = 0;
             if (mode.dynamic) {
                 LOG_INFO(Service,
                          "nx2:vi2 Fire Emblem: Fortune's Weave dynamic FPS mode on ({} to {} fps)",
