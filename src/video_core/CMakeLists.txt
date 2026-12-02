@@ -107,6 +107,7 @@ add_library(video_core STATIC
     macro_hle_oot.h
     macro_memo.h
     macro_turing.h
+    fence_forced_wait.h
     fence_manager.h
     frame_gen_choice.h
     gpu.cpp

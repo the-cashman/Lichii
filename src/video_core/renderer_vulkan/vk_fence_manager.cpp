@@ -77,6 +77,23 @@ void FenceManager::WaitFence(Fence& fence) {
     fence->Wait();
 }
 
+u64 FenceManager::GpuTickNow() {
+    return scheduler.CurrentTick();
+}
+
+bool FenceManager::GpuTickDone(u64 tick) {
+    return scheduler.IsFree(tick);
+}
+
+bool FenceManager::WaitGpuTick(u64 tick) {
+    // Only the split's back may submit what the tick still needs.
+    if (!VideoCommon::GpuSplit::OnBackThread()) {
+        return false;
+    }
+    scheduler.Wait(tick);
+    return true;
+}
+
 void FenceManager::SubmitDeferredWork() {
     if (VideoCommon::GpuSplit::OnBackThread()) {
         scheduler.FlushDeferred();

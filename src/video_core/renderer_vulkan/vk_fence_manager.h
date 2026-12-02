@@ -63,6 +63,9 @@ protected:
     bool IsFenceSignaled(Fence& fence) const override;
     void WaitFence(Fence& fence) override;
     void SubmitDeferredWork() override;
+    u64 GpuTickNow() override;
+    bool GpuTickDone(u64 tick) override;
+    bool WaitGpuTick(u64 tick) override;
 
 private:
     Scheduler& scheduler;

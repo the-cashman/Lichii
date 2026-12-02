@@ -21,6 +21,7 @@
 #include "shader_recompiler/exception.h"
 #include "shader_recompiler/frontend/ampere/program_override.h"
 #include "core/core.h"
+#include "video_core/fence_forced_wait.h"
 #include "video_core/gpu_split.h"
 #include "video_core/dlss_contract.h"
 #include "video_core/fire_emblem_upscale.h"
@@ -347,6 +348,7 @@ void KeplerCompute::ProcessNativeReportSemaphore(u32 argument) {
     VideoCommon::GpuSplit::NoteGpuSemaphore(address);
     if ((argument >> 3) & 1) {
         const u32 reduction = (argument >> 9) & 7;
+        const VideoCore::ForcedWait::ComputeReleaseScope compute_release_scope;
         rasterizer->SignalFence([this, address, payload, reduction] {
             memory_manager.Write<u32>(address, ReduceSemaphore(reduction, false,
                                                                memory_manager.Read<u32>(address), payload));
@@ -623,6 +625,7 @@ bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 ar
                 // The split's front: acquires met on this page are host-level waits.
                 VideoCommon::GpuSplit::NoteGpuSemaphore(address);
                 if (flags & (1U << 26)) {
+                    const VideoCore::ForcedWait::ComputeReleaseScope compute_release_scope;
                     rasterizer->SignalFence([this, address, payload, flags] {
                         const auto combine = [&](u32 current) {
                             return ReduceSemaphore((flags >> 20) & 7, (flags >> 24) & 1, current, payload);
@@ -653,6 +656,7 @@ bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 ar
                     // NVN2 tracks QMD completion with a max release (bit 19) into a word other
                     // releases also advance: a plain write would move it backwards and leave
                     // GEQ acquires waiting forever.
+                    const VideoCore::ForcedWait::ComputeReleaseScope compute_release_scope;
                     rasterizer->SignalFence([this, address, payload] {
                         const auto combine = [payload](u32 current) { return (std::max)(current, payload); };
                         const u32 guest = memory_manager.Read<u32>(address);

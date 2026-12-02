@@ -23,6 +23,7 @@
 #include "common/scope_exit.h"
 #include "common/settings.h"
 #include "video_core/engines/maxwell_3d.h"
+#include "video_core/fence_forced_wait.h"
 #include "video_core/gpu.h"
 #include "video_core/host1x/gpu_device_memory_manager.h"
 #include "video_core/memory_manager.h"
@@ -959,6 +960,7 @@ void QueryCacheBase<Traits>::FinishReads(DAddr address, size_t size) {
 
 template <typename Traits>
 void QueryCacheBase<Traits>::RequestGuestHostSync() {
+    const VideoCore::ForcedWait::SiteScope site_scope{VideoCore::ForcedWait::Site::QuerySync};
     impl->rasterizer.ReleaseFences();
 }
 
