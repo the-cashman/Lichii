@@ -80,14 +80,23 @@ public:
         pc += words * sizeof(u32);
     }
 
-    void Reader(u64 global = Global, u32 field = Field, u32 constant = 0x4270) {
+    /// `between` (if not 0) goes between the field's load and its conversion, `after` between the
+    /// conversion and the division.
+    void Reader(u64 global = Global, u32 field = Field, u32 constant = 0x4270, u32 between = 0,
+                u32 after = 0) {
         Put(Adrp(1, pc, global));
         Put(AddImm(1, 1, static_cast<u32>(global & 0xFFF)));
         Put(LdrX(0, 1, 0));
         Put(Movz(4, constant, 16));
         Put(FmovSw(1, 4));
         Put(LdrS(2, 0, field));
+        if (between != 0) {
+            Put(between);
+        }
         Put(Scvtf(3, 2));
+        if (after != 0) {
+            Put(after);
+        }
         Put(Fdiv(3, 1, 3));
     }
 
@@ -212,6 +221,121 @@ TEST_CASE("FPS target follows a global through its GOT slot", "[core][fps_target
     REQUIRE(found);
     CHECK(found->global_offset == Global);
     CHECK(found->field_offset == Field);
+}
+
+TEST_CASE("FPS target ignores a GOT slot address that wraps around", "[core][fps_target]") {
+    // adrp to the page below 0 and slot 0x1ff: the slot's address is 2^64 - 8, and adding the
+    // slot's size wrapped to 0, inside the image.
+    using Loader::FpsTarget::detail::Fits;
+    CHECK_FALSE(Fits(~u64{7}, sizeof(u64), 0x10000));
+    CHECK(Fits(0xFFF8, sizeof(u64), 0x10000));
+    CHECK_FALSE(Fits(0xFFF9, sizeof(u64), 0x10000));
+    Image image;
+    for (int i = 0; i < 8; ++i) {
+        image.Put(Adrp(1, image.pc, ~u64{0xFFF}));
+        image.Put(LdrX(1, 1, 0x1FF * 8));
+        image.Put(LdrX(0, 1, 0));
+        image.Put(Movz(4, 0x4270, 16));
+        image.Put(FmovSw(1, 4));
+        image.Put(LdrS(2, 0, Field));
+        image.Put(Scvtf(3, 2));
+        image.Put(Fdiv(3, 1, 3));
+        image.Gap();
+    }
+    image.Store(30);
+    CHECK_FALSE(image.Find());
+}
+
+TEST_CASE("FPS target: a general register write doesn't hide the dividend", "[core][fps_target]") {
+    // mov w1, #0 between the dividend's fmov s1, w4 and the fdiv: s1 still holds 60.0f.
+    Image image;
+    for (int i = 0; i < 8; ++i) {
+        image.Reader(Global, Field, 0x4270, Movz(1, 0, 0));
+        image.Gap();
+    }
+    image.Store(30);
+    const auto found = image.Find();
+    REQUIRE(found);
+    CHECK(found->readers == 8);
+}
+
+TEST_CASE("FPS target: a dividend replaced by an FP write is not 60", "[core][fps_target]") {
+    // fadd s1, s1, s1 between the fmov and the fdiv: the dividend is 120.0f.
+    Image image;
+    for (int i = 0; i < 8; ++i) {
+        image.Reader(Global, Field, 0x4270, 0x1E212821);
+        image.Gap();
+    }
+    image.Store(30);
+    CHECK_FALSE(image.Find());
+}
+
+TEST_CASE("FPS target: register writes by instruction class", "[core][fps_target]") {
+    using Loader::FpsTarget::detail::WritesFloat;
+    using Loader::FpsTarget::detail::WritesGeneral;
+    CHECK(WritesFloat(FmovSw(1, 4), 1));      // fmov s1, w4
+    CHECK_FALSE(WritesGeneral(FmovSw(1, 4), 1));
+    CHECK(WritesFloat(0x1E212821, 1));        // fadd s1, s1, s1
+    CHECK(WritesFloat(LdrS(1, 0, 0), 1));     // ldr s1, [x0]
+    CHECK_FALSE(WritesFloat(0xBD000001, 1));  // str s1, [x0]
+    CHECK(WritesFloat(0x1C000001, 1));        // ldr s1, <literal>
+    CHECK(WritesFloat(0x2D400801, 2));        // ldp s1, s2, [x0]
+    CHECK_FALSE(WritesFloat(Movz(1, 0, 0), 1));
+    CHECK(WritesGeneral(Movz(1, 0, 0), 1));
+    CHECK_FALSE(WritesFloat(0x1E380008, 8));  // fcvtzs w8, s0
+    CHECK(WritesGeneral(0x1E380008, 8));
+    CHECK(WritesGeneral(0x1E260008, 8));      // fmov w8, s0
+    CHECK_FALSE(WritesGeneral(0x1E220008, 8)); // scvtf s8, w0
+    CHECK(WritesFloat(0x1E220008, 8));
+    CHECK(WritesGeneral(0x18000001, 1));      // ldr w1, <literal>
+}
+
+TEST_CASE("FPS target: a second load into the field's register is not a reader",
+          "[core][fps_target]") {
+    // ldr s2, [x0, #field + 4] before the scvtf: the conversion reads the other field.
+    Image image;
+    for (int i = 0; i < 8; ++i) {
+        image.Reader(Global, Field, 0x4270, LdrS(2, 0, Field + 4));
+        image.Gap();
+    }
+    image.Store(30);
+    CHECK_FALSE(image.Find());
+}
+
+TEST_CASE("FPS target: a converted value replaced before the division is not a reader",
+          "[core][fps_target]") {
+    // ldr s3, [x0, #field + 4] between the scvtf and the fdiv.
+    Image image;
+    for (int i = 0; i < 8; ++i) {
+        image.Reader(Global, Field, 0x4270, 0, LdrS(3, 0, Field + 4));
+        image.Gap();
+    }
+    image.Store(30);
+    CHECK_FALSE(image.Find());
+    // An instruction that leaves s2 and s3 alone keeps the reader.
+    Image other;
+    for (int i = 0; i < 8; ++i) {
+        other.Reader(Global, Field, 0x4270, Movz(2, 0, 0), Movz(3, 0, 0));
+        other.Gap();
+    }
+    other.Store(30);
+    REQUIRE(other.Find());
+    CHECK(other.Find()->readers == 8);
+}
+
+TEST_CASE("FPS target: general register writes of load pairs and writeback", "[core][fps_target]") {
+    using Loader::FpsTarget::detail::WritesGeneral;
+    CHECK(WritesGeneral(0xA9400801, 1));       // ldp x1, x2, [x0]
+    CHECK(WritesGeneral(0xA9400801, 2));       // its second destination
+    CHECK_FALSE(WritesGeneral(0xA9400801, 0)); // its base, no writeback
+    CHECK_FALSE(WritesGeneral(0xA9400801, 3));
+    CHECK(WritesGeneral(0xA9C00801, 0));       // ldp x1, x2, [x0, #0]!
+    CHECK_FALSE(WritesGeneral(0xA9000801, 2)); // stp x1, x2, [x0]
+    CHECK(WritesGeneral(0xA8800801, 0));       // stp x1, x2, [x0], #0
+    CHECK(WritesGeneral(0xF8408C01, 0));       // ldr x1, [x0, #8]!
+    CHECK(WritesGeneral(0xF8008401, 0));       // str x1, [x0], #8
+    CHECK_FALSE(WritesGeneral(0xF8400001, 0)); // ldur x1, [x0]
+    CHECK_FALSE(WritesGeneral(LdrX(1, 0, 8), 0));
 }
 
 TEST_CASE("FPS target ignores a GOT slot that points outside the module", "[core][fps_target]") {
