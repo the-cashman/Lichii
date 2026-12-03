@@ -10,6 +10,7 @@
 #include <thread>
 
 #include "common/nx2_address_wait.h"
+#include "common/nx2_trap_queue.h"
 
 #if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
 #include <immintrin.h>
@@ -89,6 +90,11 @@ public:
         }
     }
 
+    /// Whether the calling thread holds it (EDEN_NX2_TRAP_QUEUE never queues on the holder).
+    [[nodiscard]] bool HeldByCurrentThread() const {
+        return owner.load(std::memory_order_relaxed) == std::this_thread::get_id();
+    }
+
     /// fn(context) runs on the owner right after each outermost lock and right before each
     /// outermost unlock (EDEN_NX2_WRITE_HANDOFF applies the guest writes queued meanwhile). Set
     /// it before other threads use the mutex, clear it before the context goes away.
@@ -127,13 +133,16 @@ private:
     }
 
     void LockContended() {
-        if (g_count_spin_contention) {
+        if (g_count_spin_contention || Nx2TrapQueue::StatsEnabled()) {
             const auto start = std::chrono::steady_clock::now();
             const bool slept = Acquire();
             const auto ns = static_cast<std::uint64_t>(
                 std::chrono::duration_cast<std::chrono::nanoseconds>(
                     std::chrono::steady_clock::now() - start)
                     .count());
+            if (Nx2TrapQueue::StatsEnabled()) {
+                Nx2TrapQueue::NoteContention(ns, slept, Nx2TrapQueue::PhaseAt(start));
+            }
             ++t_spin_contention.count;
             t_spin_contention.ns += ns;
             t_spin_contention.sleeps += slept ? 1 : 0;

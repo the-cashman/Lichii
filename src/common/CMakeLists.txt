@@ -56,6 +56,8 @@ add_library(
     nx2_address_wait.h
     nx2_ab.cpp
     nx2_ab.h
+    nx2_trap_queue.cpp
+    nx2_trap_queue.h
     nx2_huge_pages.cpp
     nx2_huge_pages.h
     dynamic_library.cpp

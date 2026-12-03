@@ -31,6 +31,7 @@
 
 #include "common/assert.h"
 #include "common/dkb_frame_trace.h"
+#include "common/nx2_trap_queue.h"
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "shader_recompiler/exception.h"
 #include "common/logging.h"
@@ -596,6 +597,11 @@ RasterizerVulkan::RasterizerVulkan(Core::Frontend::EmuWindow& emu_window_, Tegra
             [](void* argument) {
                 auto& self = *static_cast<RasterizerVulkan*>(argument);
                 self.write_handoff.Drain([&self](DAddr addr, u64 size) {
+                    if (Common::Nx2TrapQueue::StatsEnabled()) {
+                        const bool ab = Common::Nx2TrapQueue::AbMs() > 0;
+                        Common::Nx2TrapQueue::Note(Common::Nx2TrapQueue::Trap::Drained,
+                                                   !ab || Common::Nx2TrapQueue::Now() ? 1u : 0u);
+                    }
                     if (!self.buffer_cache.OnCPUWrite(addr, size)) {
                         return;
                     }
@@ -3329,8 +3335,24 @@ bool RasterizerVulkan::OnCPUWrite(DAddr addr, u64 size) {
                          !Tegra::Nx2MayBeGpuWritten(addr, size) &&
                          !texture_cache.page_filter.Any(addr, size) &&
                          !pipeline_cache.page_filter.Any(addr, size);
-    if (handoff && !buffer_cache.mutex.try_lock()) {
+    // [dkbx-guest] EDEN_NX2_TRAP_QUEUE: queue at once, without taking the free lock in a gap
+    // between the back's draws (common/nx2_trap_queue.h).
+    namespace TrapQueue = Common::Nx2TrapQueue;
+    const bool queue_first =
+        handoff && TrapQueue::Now() && !buffer_cache.mutex.HeldByCurrentThread();
+    const bool trap_stats = TrapQueue::StatsEnabled();
+    // Stats phase: the A/B period's (1 = queueing) or 1 without A/B.
+    const u32 trap_phase = trap_stats && TrapQueue::AbMs() > 0 && !TrapQueue::Now() ? 0u : 1u;
+    if (trap_stats) {
+        TrapQueue::Note(handoff ? TrapQueue::Trap::Eligible : TrapQueue::Trap::Other, trap_phase);
+    }
+    if (handoff && (queue_first || !buffer_cache.mutex.try_lock())) {
         if (write_handoff.Push(addr, size)) {
+            if (trap_stats) {
+                TrapQueue::Note(queue_first ? TrapQueue::Trap::QueuedFirst
+                                            : TrapQueue::Trap::QueuedBusy,
+                                trap_phase);
+            }
             // The GPU may have marked the page meanwhile, before the queue was visible: then it
             // may also download over it before a holder sees the queue. Wait for the holder as
             // before; taking the lock applies the queue.
@@ -3342,9 +3364,14 @@ bool RasterizerVulkan::OnCPUWrite(DAddr addr, u64 size) {
             }
             return false;
         }
+        if (trap_stats) {
+            TrapQueue::Note(TrapQueue::Trap::QueueFull, trap_phase);
+        }
         buffer_cache.mutex.lock();
     } else if (!handoff) {
         buffer_cache.mutex.lock();
+    } else if (trap_stats) {
+        TrapQueue::Note(TrapQueue::Trap::Locked, trap_phase);
     }
     {
         // The pages the write untracks change their host protection after the lock is dropped:
