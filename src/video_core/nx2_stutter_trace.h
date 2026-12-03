@@ -20,6 +20,10 @@
 // lookups (Nx2StutterSummary); and the boot phases with the process memory (Nx2Boot).
 // tools/nx2/cache_metrics.py reads them. Frames longer than EDEN_NX2_STUTTER_DETAIL_MS (default
 // 50) also get an Nx2StutterDetail line: each thread's largest zones and the sites below that ran.
+// EDEN_NX2_STUTTER_FRAMES=<file> (with the trace on): one line per presented frame with every
+// thread's zones, the front's waits for its back by site (counted with EDEN_NX2_ACQUIRE_STATS),
+// host GPU waits by reason (WaitReason) or zone, buffer downloads and the guest's presents and
+// GPU fence waits in it (tools: oot-bench/dkbx/stall/frames.py).
 namespace VideoCommon::StutterTrace {
 
 enum class Category : u8 {
@@ -108,6 +112,52 @@ inline constexpr std::array<std::string_view, SiteCount> site_names{
     "memory_allocate_back",
 };
 
+/// Why a thread waits for the host GPU (EDEN_NX2_STUTTER_FRAMES), set by the callers that wait.
+/// The outermost reason set on the thread wins; a wait with none is counted by its zone.
+enum class WaitReason : u8 {
+    None,
+    ListPages,      ///< Command list pages flushed for the front (FlushGpuWrittenCommandListPages)
+    DownloadRanges, ///< BufferCache::DownloadRangesMemory
+    DownloadBuffer, ///< BufferCache::DownloadBufferMemory, DownloadBuffersMemory
+    DmaCopy,        ///< BufferCache::DMACopy's sync
+    HostRead,       ///< BufferCacheRuntime::WaitForHostRead (async readbacks, fences' downloads)
+    ListCopy,       ///< BufferCacheRuntime::WaitSubmittedTick (command list copies)
+    FenceManager,   ///< FenceManager's wait for a fence's tick
+    TextureCache,   ///< Texture cache downloads
+    FlushRegion,    ///< RasterizerVulkan::FlushRegion (reads of GPU-written guest memory)
+    Present,        ///< Swapchain, blit and layer waits
+    Count,
+};
+
+inline constexpr size_t WaitReasonCount = static_cast<size_t>(WaitReason::Count);
+inline constexpr std::array<std::string_view, WaitReasonCount> wait_reason_names{
+    "none",     "list pages", "download ranges", "download buffer", "dma copy",     "host read",
+    "list copy", "fence mgr", "texture",         "flush region",    "present",
+};
+
+inline thread_local WaitReason t_wait_reason = WaitReason::None;
+
+/// Names why the calling thread may wait for the host GPU until the scope ends (outer wins).
+class WaitReasonScope {
+public:
+    explicit WaitReasonScope(WaitReason reason) : previous{t_wait_reason} {
+        if (previous == WaitReason::None) {
+            t_wait_reason = reason;
+        }
+    }
+    ~WaitReasonScope() {
+        t_wait_reason = previous;
+    }
+    WaitReasonScope(const WaitReasonScope&) = delete;
+    WaitReasonScope& operator=(const WaitReasonScope&) = delete;
+
+private:
+    WaitReason previous;
+};
+
+/// GPU waits are keyed by reason, or with none by the zone they ran in (WaitReasonCount + zone).
+inline constexpr size_t WaitKeys = WaitReasonCount + ZoneSlots;
+
 [[nodiscard]] inline bool ReadEnv() {
     const char* const value = std::getenv("EDEN_NX2_STUTTER_TRACE");
     return value != nullptr && value[0] == '1';
@@ -155,6 +205,14 @@ struct Totals {
     std::atomic<u64> jit_fastmem_recompiles{};
     /// Each core's code cache in use, as last reported.
     std::array<std::atomic<u64>, 8> jit_code_bytes{};
+    /// EDEN_NX2_STUTTER_FRAMES: host GPU waits by thread (ThreadCount: any other thread) and
+    /// WaitKeys, the longest single wait by thread since the last frame, and buffer downloads
+    /// (0: the caller waits for them, 1: copied at fences and read later).
+    std::array<std::array<std::atomic<u64>, WaitKeys>, ThreadCount + 1> wait_ticks{};
+    std::array<std::array<std::atomic<u64>, WaitKeys>, ThreadCount + 1> wait_counts{};
+    std::array<std::atomic<u64>, ThreadCount + 1> wait_max{};
+    std::array<std::atomic<u64>, 2> download_bytes{};
+    std::array<std::atomic<u64>, 2> download_copies{};
 };
 
 inline Totals g_totals;
@@ -296,6 +354,18 @@ struct Attribution {
 
 /// Called by the renderer for each presented frame, by one thread at a time.
 void OnPresent();
+
+/// A host GPU wait of `ticks` (Nx2Profile::Ticks) ended on the calling thread, inside parent_zone.
+void AddGpuWait(size_t parent_zone, u64 ticks);
+
+/// Buffer data copied back from the host GPU: sync = the caller waits for it now.
+inline void AddDownload(bool sync, u64 bytes, u64 copies) {
+    if (!Enabled()) {
+        return;
+    }
+    g_totals.download_bytes[sync ? 0 : 1].fetch_add(bytes, std::memory_order_relaxed);
+    g_totals.download_copies[sync ? 0 : 1].fetch_add(copies, std::memory_order_relaxed);
+}
 
 struct JitDelta {
     u64 compile_ns{};

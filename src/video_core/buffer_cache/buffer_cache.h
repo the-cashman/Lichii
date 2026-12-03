@@ -537,6 +537,7 @@ void BufferCache<P>::DownloadMemory(DAddr device_addr, u64 size) {
 
 template <class P>
 void BufferCache<P>::DownloadRangesMemory(std::span<const std::pair<DAddr, u64>> ranges) {
+    const VideoCommon::StutterTrace::WaitReasonScope wait_reason{VideoCommon::StutterTrace::WaitReason::DownloadRanges};
     constexpr bool has_mapped = requires(Buffer& buffer) { buffer.Mapped(); };
     if constexpr (!USE_MEMORY_MAPS) {
         for (const auto& [device_addr, size] : ranges) {
@@ -625,6 +626,7 @@ void BufferCache<P>::DownloadRangesMemory(std::span<const std::pair<DAddr, u64>>
             }
             land(nullptr);
         } else {
+            StutterTrace::AddDownload(true, total_size_bytes, staged.size());
             auto staging = runtime.DownloadStagingBuffer(total_size_bytes);
             for (Download& download : staged) {
                 download.copy.dst_offset += staging.offset;
@@ -1726,6 +1728,7 @@ bool BufferCache<P>::DMACopy(
         DemoteHotPages(*cpu_dest_address, amount);
         const bool should_sync = Settings::IsGPUFenceBehaviorBalanced() || Settings::IsGPUFenceBehaviorAccurate();
         if (should_sync) {
+            const VideoCommon::StutterTrace::WaitReasonScope wait_reason{VideoCommon::StutterTrace::WaitReason::DmaCopy};
             runtime.Finish();
         }
     }
@@ -2408,6 +2411,7 @@ void BufferCache<P>::CommitAsyncFlushesHigh() {
     }
     Nx2Profile::Add(Nx2Profile::Counter::DownloadBytes, total_size_bytes);
     Nx2Profile::Add(Nx2Profile::Counter::DownloadCopies, downloads.size());
+    StutterTrace::AddDownload(false, total_size_bytes, downloads.size());
     auto download_staging = runtime.DownloadStagingBuffer(total_size_bytes, true);
     boost::container::small_vector<BufferCopy, 4> normalized_copies;
     Common::RangeSet<DAddr> download_ranges;
@@ -5515,6 +5519,7 @@ void BufferCache<P>::DownloadBufferMemory(Buffer& buffer) {
 
 template <class P>
 void BufferCache<P>::DownloadBuffersMemory(std::span<const BufferId> buffer_ids) {
+    const VideoCommon::StutterTrace::WaitReasonScope wait_reason{VideoCommon::StutterTrace::WaitReason::DownloadBuffer};
     struct Download {
         BufferId buffer_id;
         BufferCopy copy;
@@ -5543,6 +5548,7 @@ void BufferCache<P>::DownloadBuffersMemory(std::span<const BufferId> buffer_ids)
         return;
     }
     const StutterTrace::SiteScope site{StutterTrace::Site::BufferDownload};
+    StutterTrace::AddDownload(true, total_size_bytes, downloads.size());
     auto download_staging = runtime.DownloadStagingBuffer(total_size_bytes);
     for (Download& download : downloads) {
         download.copy.dst_offset += download_staging.offset;
@@ -5572,6 +5578,7 @@ void BufferCache<P>::DownloadBuffersMemory(std::span<const BufferId> buffer_ids)
 
 template <class P>
 void BufferCache<P>::DownloadBufferMemory(Buffer& buffer, DAddr device_addr, u64 size) {
+    const VideoCommon::StutterTrace::WaitReasonScope wait_reason{VideoCommon::StutterTrace::WaitReason::DownloadBuffer};
     boost::container::small_vector<BufferCopy, 1> copies;
     u64 total_size_bytes = 0;
     u64 largest_copy = 0;
@@ -5623,6 +5630,7 @@ void BufferCache<P>::DownloadBufferMemory(Buffer& buffer, DAddr device_addr, u64
         }
     }
     if constexpr (USE_MEMORY_MAPS) {
+        StutterTrace::AddDownload(true, total_size_bytes, copies.size());
         auto download_staging = runtime.DownloadStagingBuffer(total_size_bytes);
         const u8* const mapped_memory = download_staging.mapped_span.data();
         const std::span<BufferCopy> copies_span(copies.data(), copies.data() + copies.size());

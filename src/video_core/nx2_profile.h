@@ -269,6 +269,9 @@ public:
         if (zone == Zone::GpuWait) {
             data.gpu_wait_ns[static_cast<size_t>(parent)] += elapsed;
             ++data.gpu_wait_count[static_cast<size_t>(parent)];
+            if (traced) {
+                StutterTrace::AddGpuWait(static_cast<size_t>(parent), elapsed);
+            }
         }
         if (traced) {
             // Time outside every zone is no zone's: it may be a wait no zone covers.

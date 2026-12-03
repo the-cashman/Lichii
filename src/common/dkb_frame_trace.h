@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -29,6 +30,11 @@ inline bool GpuSitesEnabled() {
     }();
     return enabled;
 }
+
+/// The guest's presents (nx2:vi2) and the time they waited for the GPU fence, summed; read per
+/// host frame by EDEN_NX2_STUTTER_FRAMES.
+inline std::atomic<u64> g_guest_presents{};
+inline std::atomic<u64> g_guest_fence_ns{};
 
 struct RateLimit {
     std::chrono::steady_clock::time_point next{};
