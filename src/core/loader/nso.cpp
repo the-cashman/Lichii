@@ -496,9 +496,15 @@ std::optional<VAddr> AppLoader_NSO::LoadModule(Kernel::KProcess& process, Core::
                                 ResultStepSite);
                 }
                 const u64 text_end = text.location + text.size;
-                const u64 cave_end = nso_header.segments[1].location;
+                // The stub must be executable: inside the code segment's page-aligned mapping
+                // (KProcess::LoadModule) as well as before the next segment.
+                const auto& code_segment = codeset.CodeSegment();
+                const u64 cave_end = (std::min)(
+                    u64{nso_header.segments[1].location},
+                    GetInteger(code_segment.addr) - module_start + u64{code_segment.size});
                 const char* why = "";
-                if (const auto talk = FpsTarget::PatchTalkText(code, text_end, cave_end, &why)) {
+                if (const auto talk =
+                        FpsTarget::PatchTalkText(code, text.location, text_end, cave_end, &why)) {
                     talk_text_word_offset = talk->word;
                     LOG_INFO(Loader,
                              "Fire Emblem: Fortune's Weave: talk text reveal follows the target "

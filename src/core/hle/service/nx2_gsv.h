@@ -2533,10 +2533,12 @@ private:
     } m_fe_target;
 
     /// What the patched talk window's word (KProcess::GetTalkTextWordAddress) holds. Kept apart
-    /// from m_fe_target, which turning the mode off resets.
+    /// from m_fe_target, which turning the mode off resets. Unwritten: not known, since an earlier
+    /// session of the same process can have left any value there, so the next write happens.
+    static constexpr u32 TalkWordUnwritten = ~u32{0};
     struct {
         u64 address{};
-        u32 chars{Loader::FpsTarget::TalkText::PerFrame};
+        u32 chars{TalkWordUnwritten};
     } m_fe_talk_word;
 
     void WriteFortuneWeaveTalkText(const Kernel::KProcess& process, u32 chars) {
@@ -2545,8 +2547,8 @@ private:
             return;
         }
         if (address != m_fe_talk_word.address) {
-            // A new process: the loader left the game's 3 there.
-            m_fe_talk_word = {.address = address};
+            // A new process, or the first write of this session.
+            m_fe_talk_word = {.address = address, .chars = TalkWordUnwritten};
         }
         if (chars == m_fe_talk_word.chars) {
             return;
@@ -2587,8 +2589,11 @@ private:
                                        Nx2FrameInterval::Controller::Clock::time_point now) {
         const auto mode = FortuneWeaveMode(process);
         const bool enabled = Settings::values.fe_60fps.GetValue() || mode.top != 0;
-        if (!enabled) {
-            // The talk window back to the game's 3 characters a frame.
+        if (mode.top <= 60) {
+            // Not above 60 (off, the 60 FPS mode, or capped by the loader, the FPS limit or the
+            // online speed lock): the talk window back to the game's 3 characters a frame now,
+            // before the game's object is looked up, which can be unavailable.
+            m_fe_target.talk = {};
             WriteFortuneWeaveTalkText(process, Loader::FpsTarget::TalkText::PerFrame);
         }
         if (!enabled && m_fe_target.enabled) {
