@@ -1623,6 +1623,12 @@ private:
         GPUVAddr begin;
         DAddr device;
     };
+    struct ChainSlot {
+        enum : u8 { None, Stream, Classic };
+        u8 kind{};
+        u32 copy{};
+        u32 serial{};
+    };
     struct ChainKeepState {
         bool valid{};
         bool is_indexed{};
@@ -1640,6 +1646,7 @@ private:
         std::array<u32, NUM_STAGES> uniform_count{};
         std::array<u32, NUM_STAGES> rest_count{};    ///< storage entries after the uniforms
         std::array<std::array<Binding, NUM_GRAPHICS_UNIFORM_BUFFERS>, NUM_STAGES> uniforms{};
+        std::array<std::array<ChainSlot, NUM_GRAPHICS_UNIFORM_BUFFERS>, NUM_STAGES> slots{};
         std::vector<ChainEntry> entries;
         std::vector<std::pair<DAddr, DAddr>> reads;  ///< reached by constant data: no replay
         std::vector<std::pair<DAddr, DAddr>> writes; ///< storage the chain's draws write
@@ -1653,6 +1660,8 @@ private:
     const Nx2FastDraw::Delta* chain_delta{};
     const Nx2FastDraw::Delta* chain_check_delta{};
     std::array<u32, NUM_STAGES> chain_rebind{};
+    /// How each uniform slot's latest bind went (set while EDEN_NX2_CHAIN_KEEP is on).
+    std::array<std::array<ChainSlot, NUM_GRAPHICS_UNIFORM_BUFFERS>, NUM_STAGES> chain_slots_now{};
     bool chain_vertex_update{};
     bool chain_index_update{};
     std::array<std::vector<ChainEntry>, NUM_STAGES> chain_verify_entries;
