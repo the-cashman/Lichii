@@ -2323,9 +2323,14 @@ void Maxwell3D::FrontRunMacro(Core::System& system, VideoCommon::GpuSplit& split
                 if (address == MAXWELL3D_REG_INDEX(draw.end) && fs.list_indexed_draw != 0)
                     [[unlikely]] {
                     // The draw this draw.end issues takes its arguments from the list.
-                    split.Defer([this, list = std::exchange(fs.list_indexed_draw, GPUVAddr{0})] {
-                        draw_manager.draw_state.list_indexed_draw_address = list;
-                    });
+                    // EDEN_NX2_LIST_DRAW_DELTA: the address changes no state a draw resolves
+                    // to, so the delta chain goes on through it.
+                    split.Defer(
+                        [this, list = std::exchange(fs.list_indexed_draw, GPUVAddr{0})] {
+                            draw_manager.draw_state.list_indexed_draw_address = list;
+                        },
+                        Nx2ListIndexedDraw::DeltaOn() ? VideoCommon::GpuSplit::FastDrawNeutral
+                                                      : u64{0});
                 }
                 FrontWrite(split, fs, address, value, true, true);
                 // MME_DMA_READ (into data RAM) and MME_DMA_READ_FIFOED (into the load FIFO).

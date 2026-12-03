@@ -86,6 +86,7 @@
 #include "video_core/nx2_fast_draw.h"
 #include "video_core/nx2_list_dispatch.h"
 #include "video_core/nx2_list_draw.h"
+#include "video_core/nx2_list_indexed_draw.h"
 #include "video_core/nx2_profile.h"
 #include "video_core/nx2_query_fast.h"
 
@@ -1141,8 +1142,13 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool is_in
                         regs.rt[0].Address(), regs.rt[0].width, regs.rt[0].height);
         }
     };
+    // EDEN_NX2_LIST_DRAW_DELTA: list indexed draws (nx2_list_indexed_draw.h) are no indirect draws
+    // to the fast draw path; other indirect draws still resolve in full and end its chain.
+    const bool list_indexed = is_indirect && maxwell3d->draw_manager.indirect_state.list_indexed;
+    const bool list_delta = list_indexed && Tegra::Nx2ListIndexedDraw::DeltaOn();
+    const bool delta_indirect = is_indirect && !list_delta;
     GraphicsPipeline* const delta_pipeline =
-        fast_draw_on ? TakeReusableDraw(is_indexed, is_indirect) : nullptr;
+        fast_draw_on ? TakeReusableDraw(is_indexed, delta_indirect) : nullptr;
     // EDEN_NX2_FAST_DRAW_VERIFY: resolve in full and compare with what the delta path keeps.
     GraphicsPipeline* const verify_pipeline = fast_draw_verify ? delta_pipeline : nullptr;
     GraphicsPipeline* const pipeline{delta_pipeline && !verify_pipeline ? delta_pipeline : [&] {
@@ -1359,6 +1365,12 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool is_in
         fast_draw_stats.pipeline_mismatches += verify_pipeline != pipeline ? 1 : 0;
     }
     const DrawPath path = delta_holds && !verify_pipeline ? DrawPath::Delta : DrawPath::Full;
+    if (list_indexed && Tegra::Nx2ListIndexedDraw::Diagnostics()) {
+        namespace ListDraw = Tegra::Nx2ListIndexedDraw;
+        ListDraw::Count(path == DrawPath::Delta ? ListDraw::g_stats.delta
+                        : list_delta            ? ListDraw::g_stats.full_on
+                                                : ListDraw::g_stats.full_off);
+    }
     // EDEN_NX2_FAST_DRAW_VERIFY compares only draws that would have taken the delta path.
     const bool verify_kept = verify_views && delta_holds;
     verify_vertex_input = verify_kept;
@@ -1540,7 +1552,7 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool is_in
         }
     }
     if (fast_draw_on) {
-        NoteResolvedDraw(pipeline, is_indexed, is_indirect, draw_serial, draw_map_serial);
+        NoteResolvedDraw(pipeline, is_indexed, delta_indirect, draw_serial, draw_map_serial);
     }
     if (time_fast_draw) {
         const size_t index = static_cast<size_t>(path);
