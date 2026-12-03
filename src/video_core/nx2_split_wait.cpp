@@ -48,10 +48,12 @@ void Add(std::atomic<u64>& c, u64 v) {
 #if defined(__x86_64__) && defined(__clang__)
 __attribute__((target("waitpkg,mwaitx")))
 #endif
+bool SpinMode();
+
 bool WaitChangeImpl(const std::atomic<u32>& word, u32 seen, std::chrono::nanoseconds budget) {
     const auto deadline = std::chrono::steady_clock::now() + budget;
 #if defined(__x86_64__)
-    if (const auto& caps = Common::g_cpu_caps; caps.monitorx || caps.waitpkg) {
+    if (const auto& caps = Common::g_cpu_caps; (caps.monitorx || caps.waitpkg) && !SpinMode()) {
         auto* const line = const_cast<std::atomic<u32>*>(&word);
         const u64 ticks_per_second = Common::g_wall_clock.NsToTicks(std::chrono::seconds{1});
         while (true) {
@@ -91,6 +93,13 @@ bool WaitChangeImpl(const std::atomic<u32>& word, u32 seen, std::chrono::nanosec
     return true;
 }
 
+// EDEN_NX2_SPLIT_HWWAIT_SPIN=1: a pause loop instead of MWAITX/UMWAIT (the core stays in C0 at full
+// clock: the hardware's frequency choice sees it busy).
+bool SpinMode() {
+    static const bool spin = ReadInt("EDEN_NX2_SPLIT_HWWAIT_SPIN", 0) != 0;
+    return spin;
+}
+
 } // Anonymous namespace
 
 s64 BudgetUs() {
@@ -99,8 +108,9 @@ s64 BudgetUs() {
         if (us > 0) {
             LOG_INFO(HW_GPU,
                      "EDEN_NX2_SPLIT_HWWAIT={}: split handoffs and the back's host GPU waits stay "
-                     "in a hardware wait for up to {} us (A/B period {} ms, poll {} us)",
-                     us, us, AbPeriodMs(), ReadInt("EDEN_NX2_SPLIT_HWWAIT_POLL_US", 8));
+                     "in a hardware wait for up to {} us (A/B period {} ms, poll {} us, {})",
+                     us, us, AbPeriodMs(), ReadInt("EDEN_NX2_SPLIT_HWWAIT_POLL_US", 8),
+                     SpinMode() ? "pause loop" : "MWAITX/UMWAIT");
         }
         return us;
     }();
