@@ -141,6 +141,11 @@ public:
         payload_cursor = std::copy_n(entries, count, payload_cursor);
     }
 
+    /// Drops the entries added after the first `count` of this draw (EDEN_NX2_CHAIN_KEEP verify).
+    void Rewind(size_t count) {
+        payload_cursor = upload_start + count;
+    }
+
     /// Adds an entry kept as raw bytes (TextureCache::BindingMemo::payload).
     void AddPayload(const void* entry) {
         std::memcpy(static_cast<void*>(payload_cursor++), entry, sizeof(DescriptorUpdateEntry));

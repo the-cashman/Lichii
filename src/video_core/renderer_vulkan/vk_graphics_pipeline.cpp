@@ -1386,6 +1386,9 @@ bool GraphicsPipeline::ConfigureDelta(bool is_indexed) {
                 buffer_cache.ChainReplayStage(stage);
             } else {
                 const u32 chain_first = static_cast<u32>(guest_descriptor_queue.UpdateCount());
+                if (chain_verify) {
+                    buffer_cache.ChainVerifyStage(stage, chain_first);
+                }
                 buffer_cache.BindHostStageBuffers(stage);
                 chain_ranges[stage] = {chain_first,
                                        static_cast<u32>(guest_descriptor_queue.UpdateCount())};

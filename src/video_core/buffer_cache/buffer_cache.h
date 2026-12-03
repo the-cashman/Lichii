@@ -3364,6 +3364,17 @@ void BufferCache<P>::ChainRecord(const void* pipeline, bool is_indexed,
 }
 
 template <class P>
+void BufferCache<P>::ChainVerifyStage(size_t stage, u32 first) {
+    if constexpr (ChainKeepRuntime<Runtime>) {
+        // What the replay adds, kept aside; the normal binds then add theirs in its place.
+        ChainReplayStage(stage);
+        const ChainEntry* const data = runtime.DescriptorData();
+        chain_verify_entries[stage].assign(data + first, data + runtime.DescriptorCount());
+        runtime.RewindDescriptors(first);
+    }
+}
+
+template <class P>
 void BufferCache<P>::ChainVerify(const std::array<std::pair<u32, u32>, NUM_STAGES>& ranges,
                                  u64 sync_dirty_before) {
     if constexpr (ChainKeepRuntime<Runtime>) {
@@ -3381,36 +3392,42 @@ void BufferCache<P>::ChainVerify(const std::array<std::pair<u32, u32>, NUM_STAGE
                 continue;
             }
             const auto [first, end] = ranges[stage];
-            const u32 count = chain.uniform_count[stage] + chain.rest_count[stage];
-            if (end - first != count) {
+            const auto& replayed = chain_verify_entries[stage];
+            if (end - first != replayed.size()) {
                 mismatch = true;
                 ++chain_stats[ChainStat::VerifyEntryMismatches];
+                if (chain_stats[ChainStat::VerifyEntryMismatches] <= 16) {
+                    LOG_ERROR(HW_GPU, "Chain keep verify: stage {} replayed {} entries, bound {}",
+                              stage, replayed.size(), end - first);
+                }
                 continue;
             }
             any_rebind |= chain_rebind[stage] != 0;
             u32 entry = 0;
             ForEachEnabledBit(chain.uniform_masks[stage], [&](u32 index) {
-                if (((chain_rebind[stage] >> index) & 1) == 0 &&
-                    !same(data[first + entry], chain.entries[chain.first[stage] + entry])) {
+                // Bank 17 streams the root tables into a new allocation at every bind.
+                if (index != 17 && !same(data[first + entry], replayed[entry])) {
                     mismatch = true;
                     ++chain_stats[ChainStat::VerifyEntryMismatches];
                     if (chain_stats[ChainStat::VerifyEntryMismatches] <= 16) {
                         LOG_ERROR(HW_GPU,
-                                  "Chain keep verify: stage {} uniform slot {} bound other "
-                                  "bytes than the kept descriptor",
-                                  stage, index);
+                                  "Chain keep verify: stage {} uniform slot {} ({}) differs from "
+                                  "the normal bind",
+                                  stage, index,
+                                  ((chain_rebind[stage] >> index) & 1) != 0 ? "bound again"
+                                                                            : "kept");
                     }
                 }
                 ++entry;
             });
-            for (; entry < count; ++entry) {
-                if (!same(data[first + entry], chain.entries[chain.first[stage] + entry])) {
+            for (; entry < replayed.size(); ++entry) {
+                if (!same(data[first + entry], replayed[entry])) {
                     mismatch = true;
                     ++chain_stats[ChainStat::VerifyEntryMismatches];
                     if (chain_stats[ChainStat::VerifyEntryMismatches] <= 16) {
                         LOG_ERROR(HW_GPU,
-                                  "Chain keep verify: stage {} storage entry {} differs from "
-                                  "the kept descriptor",
+                                  "Chain keep verify: stage {} storage entry {} differs from the "
+                                  "normal bind",
                                   stage, entry);
                     }
                 }
