@@ -17,6 +17,8 @@
 #include <mutex>
 #include <numeric>
 #include <optional>
+#include <span>
+#include <vector>
 #include <source_location>
 #include <span>
 #include <unordered_map>
@@ -38,6 +40,7 @@
 #include "common/slot_vector.h"
 #include "shader_recompiler/shader_info.h"
 #include "video_core/buffer_cache/buffer_base.h"
+#include "video_core/nx2_fast_draw.h"
 #include "video_core/buffer_cache/nx2_bufcache.h"
 #include "video_core/buffer_cache/read_trap_tracker.h"
 #include "video_core/buffer_cache/uniform_stream_reuse.h"
@@ -99,6 +102,22 @@ enum class ObtainBufferOperation : u32 {
 
 static constexpr BufferId NULL_BUFFER_ID{0};
 static constexpr u32 DEFAULT_SKIP_CACHE_SIZE = static_cast<u32>(4_KiB);
+
+/// Runtimes whose descriptor payload chain keeps can copy (EDEN_NX2_CHAIN_KEEP: Vulkan).
+template <class R>
+concept ChainKeepRuntime = requires(R& runtime, const typename R::DescriptorEntry* entries) {
+    { runtime.DescriptorCount() } -> std::convertible_to<size_t>;
+    { runtime.DescriptorData() } -> std::convertible_to<const typename R::DescriptorEntry*>;
+    runtime.AddDescriptorEntries(entries, size_t{});
+};
+template <class R>
+struct ChainEntryOf {
+    using type = u64;
+};
+template <ChainKeepRuntime R>
+struct ChainEntryOf<R> {
+    using type = typename R::DescriptorEntry;
+};
 
 struct Binding {
     DAddr device_addr{};
@@ -638,6 +657,44 @@ public:
             });
         }
     }
+
+    /// EDEN_NX2_CHAIN_KEEP (Nx2BufCache::g_chain_keep): a storage buffer pointer a pipeline
+    /// reads from a constant buffer.
+    struct ChainHandle {
+        u32 stage;
+        u32 cbuf_index;
+        u32 cbuf_offset;
+        bool indirect;
+    };
+    /// The delta of the draw ConfigureDelta prepares next (null: no chain replay).
+    void SetChainDelta(const Nx2FastDraw::Delta* delta) noexcept {
+        chain_delta = delta;
+    }
+    [[nodiscard]] const Nx2FastDraw::Delta* TakeChainDelta() noexcept {
+        return std::exchange(chain_delta, nullptr);
+    }
+    void ChainInvalidate() noexcept {
+        chain.valid = false;
+    }
+    /// Whether this delta draw of `pipeline` can bind the kept descriptors (no side effects but
+    /// resolving newly bound uniform buffers). Sets which uniform slots bind again.
+    [[nodiscard]] bool ChainReplayCheck(const void* pipeline, bool is_indexed);
+    /// Replaces UpdateGraphicsBuffers + BindHostGeometryBuffers on a replayed draw.
+    void ChainReplayGeometry(bool is_indexed);
+    /// Replaces BindHostStageBuffers on a replayed draw.
+    void ChainReplayStage(size_t stage);
+    /// After the normal binds of a delta draw: keep what they bound. `ranges`: each configured
+    /// stage's [first, end) of the buffer entries BindHostStageBuffers added.
+    void ChainRecord(const void* pipeline, bool is_indexed, std::span<const ChainHandle> handles,
+                     const std::array<std::pair<u32, u32>, NUM_STAGES>& ranges,
+                     const std::array<bool, NUM_STAGES>& configured);
+    /// EDEN_NX2_CHAIN_KEEP=2, after the normal binds of a draw ChainReplayCheck passed: compares
+    /// them with what the replay would have bound (before ChainRecord).
+    void ChainVerify(const std::array<std::pair<u32, u32>, NUM_STAGES>& ranges, u64 sync_dirty_before);
+    [[nodiscard]] u64 ChainSyncDirty() const noexcept {
+        return chain_sync_dirty;
+    }
+    void ChainReport();
 
     /// Draw records: changes whenever a buffer is created, deleted or joined.
     [[nodiscard]] u64 BindingEpoch() const noexcept {
@@ -1553,6 +1610,54 @@ private:
         std::array<UniformStageSlot, NUM_GRAPHICS_UNIFORM_BUFFERS> slots{};
     };
     std::array<UniformStageReplay, NUM_STAGES> uniform_stage_replay{};
+
+    /// EDEN_NX2_CHAIN_KEEP: what the last delta draw of a chain bound (ChainRecord).
+    using ChainEntry = typename ChainEntryOf<Runtime>::type;
+    struct ChainHandleWords {
+        u32 stage;
+        u32 cbuf_index;
+        GPUVAddr cbuf_address;
+        GPUVAddr begin;
+        DAddr device;
+    };
+    struct ChainKeepState {
+        bool valid{};
+        bool is_indexed{};
+        const void* pipeline{};
+        const void* channel{};
+        const void* uniform_sizes{};
+        u64 tick{};
+        u64 binding_epoch{};
+        u64 sync_serial{};
+        u64 map_serial{};
+        size_t as_id{};
+        std::array<u32, NUM_STAGES> uniform_masks{};
+        std::array<bool, NUM_STAGES> stages{};
+        std::array<u32, NUM_STAGES> first{};         ///< into entries
+        std::array<u32, NUM_STAGES> uniform_count{};
+        std::array<u32, NUM_STAGES> rest_count{};    ///< storage entries after the uniforms
+        std::array<std::array<Binding, NUM_GRAPHICS_UNIFORM_BUFFERS>, NUM_STAGES> uniforms{};
+        std::vector<ChainEntry> entries;
+        std::vector<std::pair<DAddr, DAddr>> reads;  ///< reached by constant data: no replay
+        std::vector<std::pair<DAddr, DAddr>> writes; ///< storage the chain's draws write
+        std::vector<ChainHandleWords> handles;
+        GPUVAddr index_begin{};
+        GPUVAddr index_end{};
+        u32 index_format{};
+        Binding index_binding{};
+    };
+    ChainKeepState chain;
+    const Nx2FastDraw::Delta* chain_delta{};
+    const Nx2FastDraw::Delta* chain_check_delta{};
+    std::array<u32, NUM_STAGES> chain_rebind{};
+    u64 chain_sync_dirty{};
+    /// replayed, slots kept, slots bound again, records, then refusals by reason (ChainFail),
+    /// then verify: checked, entry mismatches, draws with a stage mismatch, geometry/storage
+    /// syncs that uploaded, ditto with uniform slots bound again.
+    std::array<u64, 32> chain_stats{};
+    u32 chain_report_calls{};
+    std::chrono::steady_clock::time_point chain_window{};
+    void MarkGraphicsStorageWrites(size_t stage);
     /// Set by BindHostGraphicsUniformBuffer for the replay's record: how its bind streamed.
     u8 last_uniform_reuse{};       ///< VideoCommon::UniformReuseResult
     bool last_uniform_alignment_stream{};

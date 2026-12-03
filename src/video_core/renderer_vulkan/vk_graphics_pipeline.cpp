@@ -1296,7 +1296,24 @@ bool GraphicsPipeline::ConfigureDelta(bool is_indexed) {
     };
     mark(0);
     buffer_cache.SetUniformBuffersState(enabled_uniform_buffer_masks, &uniform_buffer_sizes);
-    {
+    // EDEN_NX2_CHAIN_KEEP: bind the previous delta draw's buffer descriptors again when nothing
+    // they depend on changed (BufferCache::ChainReplayCheck).
+    namespace BufCache = VideoCommon::Nx2BufCache;
+    const bool chain_on = BufCache::g_chain_keep != 0 && BufCache::ChainKeepNow();
+    bool chain_replay = false;
+    bool chain_verify = false;
+    if (chain_on) [[unlikely]] {
+        const bool replayable = buffer_cache.ChainReplayCheck(this, is_indexed);
+        chain_replay = replayable && !BufCache::g_chain_keep_verify;
+        chain_verify = replayable && BufCache::g_chain_keep_verify;
+        buffer_cache.ChainReport();
+    } else if (BufCache::g_chain_keep != 0) {
+        (void)buffer_cache.TakeChainDelta();
+        buffer_cache.ChainInvalidate();
+    }
+    const u64 chain_sync_before = buffer_cache.ChainSyncDirty();
+    std::array<std::pair<u32, u32>, NUM_STAGES> chain_ranges{};
+    if (!chain_replay) {
         Profile::Scope scope{Profile::Zone::ReadHandles};
         for (size_t stage = 0; stage < NUM_STAGES; ++stage) {
             if (!configured_stages[stage]) {
@@ -1317,8 +1334,12 @@ bool GraphicsPipeline::ConfigureDelta(bool is_indexed) {
     const u64 geometry_tick{scheduler.CurrentTick()};
     {
         Profile::Scope scope{Profile::Zone::UpdateBuffers};
-        buffer_cache.UpdateGraphicsBuffers(is_indexed);
-        buffer_cache.BindHostGeometryBuffers(is_indexed);
+        if (chain_replay) {
+            buffer_cache.ChainReplayGeometry(is_indexed);
+        } else {
+            buffer_cache.UpdateGraphicsBuffers(is_indexed);
+            buffer_cache.BindHostGeometryBuffers(is_indexed);
+        }
     }
     mark(2);
     {
@@ -1361,7 +1382,14 @@ bool GraphicsPipeline::ConfigureDelta(bool is_indexed) {
         }
         {
             Profile::Scope scope{Profile::Zone::BindStageBuffers};
-            buffer_cache.BindHostStageBuffers(stage);
+            if (chain_replay) {
+                buffer_cache.ChainReplayStage(stage);
+            } else {
+                const u32 chain_first = static_cast<u32>(guest_descriptor_queue.UpdateCount());
+                buffer_cache.BindHostStageBuffers(stage);
+                chain_ranges[stage] = {chain_first,
+                                       static_cast<u32>(guest_descriptor_queue.UpdateCount())};
+            }
         }
         if (stage == 4) {
             fragment_entry = guest_descriptor_queue.UpdateCount();
@@ -1386,6 +1414,12 @@ bool GraphicsPipeline::ConfigureDelta(bool is_indexed) {
         }
     }
     mark(3);
+    if (chain_on && !chain_replay) {
+        if (chain_verify) {
+            buffer_cache.ChainVerify(chain_ranges, chain_sync_before);
+        }
+        buffer_cache.ChainRecord(this, is_indexed, ChainHandles(), chain_ranges, configured_stages);
+    }
     if (replay_images) {
         rescaling.Assign(kept_rescaling);
         ++delta_descriptor_stats.replayed;
@@ -1447,6 +1481,27 @@ bool GraphicsPipeline::ConfigureDelta(bool is_indexed) {
     const bool configured = ConfigureDraw(rescaling, render_area);
     mark(6);
     return configured;
+}
+
+std::span<const VideoCommon::BufferCache<BufferCacheParams>::ChainHandle>
+GraphicsPipeline::ChainHandles() {
+    if (!chain_handles_built) {
+        chain_handles_built = true;
+        for (size_t stage = 0; stage < NUM_STAGES; ++stage) {
+            if (!configured_stages[stage]) {
+                continue;
+            }
+            for (const auto& desc : stage_infos[stage].storage_buffers_descriptors) {
+                chain_handles.push_back({
+                    .stage = static_cast<u32>(stage),
+                    .cbuf_index = desc.cbuf_index,
+                    .cbuf_offset = desc.cbuf_offset,
+                    .indirect = desc.indirect_offset != ~0U,
+                });
+            }
+        }
+    }
+    return chain_handles;
 }
 
 void GraphicsPipeline::KeepImageDescriptors(size_t stage, size_t first_entry) {

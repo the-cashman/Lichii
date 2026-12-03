@@ -3549,6 +3549,12 @@ private:
     // the front owns the macro code and bindings (the back thread then leaves them alone).
     struct FrontState;
     FrontState& Front(Core::System& system, VideoCommon::GpuSplit& split);
+
+public:
+    /// EDEN_NX2_SEGMENT_PROBE: a hash of the front's 3D register mirror (0 without one).
+    [[nodiscard]] u64 FrontStateHash() const;
+
+private:
     void ReleaseFront();
     void FrontWrite(VideoCommon::GpuSplit& split, FrontState& state, u32 method, u32 argument,
                     bool is_last_call, bool from_macro);

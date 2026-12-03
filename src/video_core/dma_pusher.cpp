@@ -24,6 +24,7 @@
 #include "core/core.h"
 #include "core/memory.h"
 #include "video_core/nx2_profile.h"
+#include "video_core/nx2_segment_probe.h"
 #include "video_core/dma_pusher.h"
 #include "video_core/command_fetch_order.h"
 #include "video_core/control/channel_state.h"
@@ -481,6 +482,9 @@ bool DmaPusher::Step() {
     }
 
     if (header.size > 0) {
+        if (VideoCommon::Nx2SegmentProbe::g_enabled) [[unlikely]] {
+            VideoCommon::Nx2SegmentProbe::BeginEntry();
+        }
         if (header.sync && g_nx2_ampere.load(std::memory_order_relaxed)) {
             VideoCommon::GpuSplit::Get().NoteSync(VideoCommon::UnboundedCause::GpSync);
             VideoCommon::GpuSplit::Get().NoteUnboundedWrite(false,
@@ -1701,6 +1705,19 @@ void DmaPusher::CheckSubmitHash(const CommandListHeader& header, u64 submit_hash
 
 void DmaPusher::RecordParsedEntry(const CommandListHeader& header,
                                   std::span<const CommandHeader> commands) {
+    if (VideoCommon::Nx2SegmentProbe::g_enabled) [[unlikely]] {
+        u64 state_hash = 0;
+        for (size_t i = 0; i < subchannels.size(); ++i) {
+            if (subchannels[i] != nullptr &&
+                subchannel_type[i] == Engines::EngineTypes::Maxwell3D) {
+                state_hash = static_cast<Engines::Maxwell3D*>(subchannels[i])->FrontStateHash();
+                break;
+            }
+        }
+        static_assert(sizeof(CommandHeader) == sizeof(u32));
+        VideoCommon::Nx2SegmentProbe::ParsedEntry(
+            header.addr, reinterpret_cast<const u32*>(commands.data()), commands.size(), state_hash);
+    }
     if (!record_parsed_entries) {
         return;
     }

@@ -258,6 +258,18 @@ public:
         guest_descriptor_queue.AddBuffer(ref.buffer, ref.device_address, ref.offset, size);
     }
 
+    /// EDEN_NX2_CHAIN_KEEP (VideoCommon::ChainKeepRuntime): the draw's descriptor payload so far.
+    using DescriptorEntry = DescriptorUpdateEntry;
+    [[nodiscard]] size_t DescriptorCount() const noexcept {
+        return guest_descriptor_queue.UpdateCount();
+    }
+    [[nodiscard]] const DescriptorUpdateEntry* DescriptorData() const noexcept {
+        return guest_descriptor_queue.UpdateData();
+    }
+    void AddDescriptorEntries(const DescriptorUpdateEntry* entries, size_t count) {
+        guest_descriptor_queue.AddEntries(entries, count);
+    }
+
     [[nodiscard]] VkDeviceSize SparseAlignmentFor(bool sparse_compatible) const noexcept {
         if (!sparse_compatible || !multi_range_buffers.use_sparse) {
             return 0;

@@ -84,6 +84,7 @@
 #include "video_core/nx2_backx.h"
 #include "video_core/nx2_debug_control.h"
 #include "video_core/nx2_fast_draw.h"
+#include "video_core/nx2_segment_probe.h"
 #include "video_core/nx2_list_dispatch.h"
 #include "video_core/nx2_list_draw.h"
 #include "video_core/nx2_profile.h"
@@ -632,7 +633,7 @@ GraphicsPipeline* RasterizerVulkan::TakeReusableDraw(bool is_indexed, bool is_in
     namespace FastDraw = VideoCommon::Nx2FastDraw;
     const ReusableDraw draw = std::exchange(reusable_draw, ReusableDraw{});
     // Only the ranges in use are copied (Delta is ~0.5 KiB and taken for every draw).
-    FastDraw::Delta delta;
+    FastDraw::Delta& delta = draw_delta;
     FastDraw::TakeDelta(delta);
     const auto full = [&](FullDraw reason) -> GraphicsPipeline* {
         ++fast_draw_stats.full[static_cast<size_t>(reason)];
@@ -1374,12 +1375,15 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool is_in
         }
     }
     if (record_used) {
+        buffer_cache.SetChainDelta(nullptr);
         if (Profile::Scope scope{Profile::Zone::Configure}; !pipeline->ConfigureDelta(is_indexed)) {
             report_failure("configure failed");
             TraceRenderState(is_indexed, "configure-failed", nullptr);
             return;
         }
     } else if (path == DrawPath::Delta) {
+        // EDEN_NX2_CHAIN_KEEP: what changed since the previous draw (no ranges: no replay).
+        buffer_cache.SetChainDelta(&draw_delta);
         if (Profile::Scope scope{Profile::Zone::Configure}; !pipeline->ConfigureDelta(is_indexed)) {
             report_failure("configure failed");
             TraceRenderState(is_indexed, "configure-failed", nullptr);
@@ -1397,6 +1401,7 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool is_in
         if (draw_record) [[unlikely]] {
             draw_record->BeforeFull(*pipeline);
         }
+        buffer_cache.ChainInvalidate();
         if (Profile::Scope scope{Profile::Zone::Configure}; !pipeline->Configure(is_indexed)) {
             report_failure("configure failed");
             TraceRenderState(is_indexed, "configure-failed", nullptr);
@@ -4177,6 +4182,7 @@ void RasterizerVulkan::FrameDumpPass(const Framebuffer* framebuffer) {
 }
 
 void RasterizerVulkan::TickFrame() {
+    VideoCommon::Nx2SegmentProbe::g_frame.fetch_add(1, std::memory_order_relaxed);
     if (VideoCommon::Nx2LazyUntrack::Enabled()) {
         VideoCommon::Nx2LazyUntrack::Get().Tick();
     }
