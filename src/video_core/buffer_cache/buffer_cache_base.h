@@ -691,6 +691,9 @@ public:
     /// EDEN_NX2_CHAIN_KEEP=2, after the normal binds of a draw ChainReplayCheck passed: compares
     /// them with what the replay would have bound (before ChainRecord).
     void ChainVerify(const std::array<std::pair<u32, u32>, NUM_STAGES>& ranges, u64 sync_dirty_before);
+    /// EDEN_NX2_CHAIN_KEEP=2, in place of a stage's normal binds: adds what the replay would,
+    /// keeps a copy and removes it again (ChainVerify compares).
+    void ChainVerifyStage(size_t stage, u32 first);
     [[nodiscard]] u64 ChainSyncDirty() const noexcept {
         return chain_sync_dirty;
     }
@@ -1650,6 +1653,7 @@ private:
     const Nx2FastDraw::Delta* chain_delta{};
     const Nx2FastDraw::Delta* chain_check_delta{};
     std::array<u32, NUM_STAGES> chain_rebind{};
+    std::array<std::vector<ChainEntry>, NUM_STAGES> chain_verify_entries;
     u64 chain_sync_dirty{};
     /// replayed, slots kept, slots bound again, records, then refusals by reason (ChainFail),
     /// then verify: checked, entry mismatches, draws with a stage mismatch, geometry/storage

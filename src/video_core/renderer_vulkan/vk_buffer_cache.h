@@ -269,6 +269,9 @@ public:
     void AddDescriptorEntries(const DescriptorUpdateEntry* entries, size_t count) {
         guest_descriptor_queue.AddEntries(entries, count);
     }
+    void RewindDescriptors(size_t count) {
+        guest_descriptor_queue.Rewind(count);
+    }
 
     [[nodiscard]] VkDeviceSize SparseAlignmentFor(bool sparse_compatible) const noexcept {
         if (!sparse_compatible || !multi_range_buffers.use_sparse) {
