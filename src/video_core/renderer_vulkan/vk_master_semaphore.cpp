@@ -13,6 +13,7 @@
 #include "common/settings.h"
 #include "video_core/nx2.h"
 #include "video_core/nx2_profile.h"
+#include "video_core/nx2_split_wait.h"
 #include "video_core/renderer_vulkan/vk_master_semaphore.h"
 #include "video_core/renderer_vulkan/vk_wait_stall.h"
 #include "video_core/vulkan_common/vulkan_device.h"
@@ -170,6 +171,25 @@ void MasterSemaphore::Wait(u64 tick) {
     // Wait in slices: a driver that kills the channel may neither signal the timeline nor
     // return VK_ERROR_DEVICE_LOST from the wait (NVIDIA 580 after Xid 69 on Pascal, #2396).
     const VideoCommon::Nx2Profile::Scope scope{VideoCommon::Nx2Profile::Zone::GpuWait};
+    // EDEN_NX2_SPLIT_HWWAIT: the back polls the timeline from a hardware wait first, so its core
+    // stays out of deep idle and needs no interrupt and wake to resume.
+    namespace SplitWait = VideoCommon::Nx2SplitWait;
+    const s64 os_begin = SplitWait::StatsOn() ? SplitWait::NowNs() : 0;
+    if (SplitWait::t_on_back && SplitWait::On()) {
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::microseconds{SplitWait::BudgetUs()};
+        const std::chrono::nanoseconds poll{std::chrono::microseconds{SplitWait::PollUs()}};
+        bool reached = false;
+        do {
+            SplitWait::Pause(poll);
+            Refresh();
+            reached = IsFree(tick);
+        } while (!reached && std::chrono::steady_clock::now() < deadline);
+        SplitWait::NoteWait(SplitWait::GpuHost, SplitWait::Hw, os_begin, !reached);
+        if (reached) {
+            return;
+        }
+    }
     try {
         u64 last_known = KnownGpuTick();
         auto last_progress = std::chrono::steady_clock::now();
@@ -211,6 +231,9 @@ void MasterSemaphore::Wait(u64 tick) {
     }
 
     Refresh();
+    if (SplitWait::t_on_back) {
+        SplitWait::NoteWait(SplitWait::GpuHost, SplitWait::Os, os_begin, false);
+    }
 }
 
 MasterSemaphore::WaitSample MasterSemaphore::BeginWaitSample(u64 tick) const {

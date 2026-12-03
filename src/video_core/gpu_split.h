@@ -19,6 +19,7 @@
 #include "common/common_types.h"
 #include "common/container/unordered_map.h"
 #include "video_core/nx2_fast_draw.h"
+#include "video_core/nx2_split_wait.h"
 
 namespace Core {
 class System;
@@ -831,6 +832,7 @@ private:
     /// After the back published consumption or finished its idle hook.
     void NotifyFront() {
         if (front_waiting.load(std::memory_order_seq_cst)) {
+            Nx2SplitWait::Stamp(Nx2SplitWait::Front);
             front_wake.fetch_add(1, std::memory_order_seq_cst);
             front_wake.notify_one();
         }

@@ -38,6 +38,7 @@
 #include "video_core/nx2_back_idle_trace.h"
 #include "video_core/nx2_fast_draw.h"
 #include "video_core/nx2_profile.h"
+#include "video_core/nx2_split_wait.h"
 #include "video_core/textures/workers.h"
 
 namespace VideoCommon {
@@ -457,6 +458,7 @@ void GpuSplit::Publish() {
     // Taken back here: the publishes until the back runs again don't wake it once more each.
     if (back_waiting.load(std::memory_order_seq_cst) &&
         back_waiting.exchange(false, std::memory_order_seq_cst)) {
+        Nx2SplitWait::Stamp(Nx2SplitWait::Back);
         wake.fetch_add(1, std::memory_order_seq_cst);
         wake.notify_one();
     }
@@ -1127,7 +1129,22 @@ void GpuSplit::SleepForBack(u64 target, bool wait_for_idle) {
     if (back_running.load(std::memory_order_seq_cst) &&
         (consumed.load(std::memory_order_seq_cst) < target ||
          (wait_for_idle && !back_quiet.load(std::memory_order_seq_cst)))) {
-        front_wake.wait(seen, std::memory_order_seq_cst);
+        // EDEN_NX2_SPLIT_HWWAIT: a hardware wait on the wake word first (nx2_split_wait.h).
+        const s64 begin = Nx2SplitWait::StatsOn() ? Nx2SplitWait::NowNs() : 0;
+        bool woken = false;
+        if (Nx2SplitWait::On()) {
+            woken = Nx2SplitWait::WaitChange(front_wake, seen,
+                                             std::chrono::microseconds{Nx2SplitWait::BudgetUs()});
+            if (woken) {
+                Nx2SplitWait::NoteWake(Nx2SplitWait::Front, Nx2SplitWait::Hw, begin);
+            } else {
+                Nx2SplitWait::NoteWait(Nx2SplitWait::Front, Nx2SplitWait::Hw, begin, true);
+            }
+        }
+        if (!woken) {
+            front_wake.wait(seen, std::memory_order_seq_cst);
+            Nx2SplitWait::NoteWake(Nx2SplitWait::Front, Nx2SplitWait::Os, begin);
+        }
     }
     front_waiting.store(false, std::memory_order_relaxed);
 }
@@ -1423,6 +1440,8 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
         }
     };
     system->RegisterHostThread();
+    Nx2SplitWait::t_on_back = true;
+    Nx2SplitWait::BudgetUs(); // logs the setting once
 #ifdef _WIN32
     g_back_thread_id.store(GetCurrentThreadId(), std::memory_order_relaxed);
 #endif
@@ -1491,7 +1510,24 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
                     !hook_requested.load(std::memory_order_seq_cst) &&
                     (tick_state.load(std::memory_order_seq_cst) & TickRequested) == 0) {
                     Count(g_acquire_stats.back_sleeps);
-                    wake.wait(seen, std::memory_order_seq_cst);
+                    // EDEN_NX2_SPLIT_HWWAIT: a hardware wait on the wake word first.
+                    Nx2SplitWait::MaybeReport();
+                    const s64 begin = Nx2SplitWait::StatsOn() ? Nx2SplitWait::NowNs() : 0;
+                    bool woken = false;
+                    if (Nx2SplitWait::On()) {
+                        woken = Nx2SplitWait::WaitChange(
+                            wake, seen, std::chrono::microseconds{Nx2SplitWait::BudgetUs()});
+                        if (woken) {
+                            Nx2SplitWait::NoteWake(Nx2SplitWait::Back, Nx2SplitWait::Hw, begin);
+                        } else {
+                            Nx2SplitWait::NoteWait(Nx2SplitWait::Back, Nx2SplitWait::Hw, begin,
+                                                   true);
+                        }
+                    }
+                    if (!woken) {
+                        wake.wait(seen, std::memory_order_seq_cst);
+                        Nx2SplitWait::NoteWake(Nx2SplitWait::Back, Nx2SplitWait::Os, begin);
+                    }
                 }
                 back_waiting.store(false, std::memory_order_relaxed);
                 continue;
