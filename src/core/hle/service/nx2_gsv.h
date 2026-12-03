@@ -2325,6 +2325,11 @@ private:
                 return std::chrono::duration_cast<us>(d).count();
             };
             m_stats.fence_us += to_us(waited - entered);
+            Common::DkbFrameTrace::g_guest_presents.fetch_add(1, std::memory_order_relaxed);
+            Common::DkbFrameTrace::g_guest_fence_ns.fetch_add(
+                static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(waited - entered)
+                                     .count()),
+                std::memory_order_relaxed);
             m_stats.composite_us += to_us(composited - waited);
             m_stats.pace_us += to_us(paced - composited);
             m_stats.max_fence_us = (std::max<long long>)(m_stats.max_fence_us, static_cast<long long>(to_us(waited - entered)));

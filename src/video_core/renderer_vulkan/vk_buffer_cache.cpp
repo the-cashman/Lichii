@@ -619,6 +619,8 @@ void BufferCacheRuntime::Wait(u64 tick) {
 }
 
 void BufferCacheRuntime::WaitSubmittedTick(u64 tick) {
+    const VideoCommon::StutterTrace::WaitReasonScope wait_reason{
+        VideoCommon::StutterTrace::WaitReason::ListCopy};
     auto& master = scheduler.GetMasterSemaphore();
     if (master.IsFree(tick)) {
         return;
@@ -668,6 +670,8 @@ void BufferCacheRuntime::WaitForHostRead(u64 tick) {
     if (scheduler.IsFree(tick)) {
         return;
     }
+    const VideoCommon::StutterTrace::WaitReasonScope wait_reason{
+        VideoCommon::StutterTrace::WaitReason::HostRead};
     auto& master = scheduler.GetMasterSemaphore();
     const auto sample = master.BeginWaitSample(tick);
     // A queued tick may not be submitted yet. Only the split's back submits: other threads ask it

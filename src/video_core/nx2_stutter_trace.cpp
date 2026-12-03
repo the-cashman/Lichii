@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <filesystem>
 #include <mutex>
 #include <string>
@@ -20,7 +21,9 @@
 #include <fstream>
 #endif
 
+#include "common/dkb_frame_trace.h"
 #include "common/logging.h"
+#include "video_core/gpu_split.h"
 #include "video_core/nx2_profile.h"
 #include "video_core/nx2_stutter_trace.h"
 
@@ -123,6 +126,135 @@ struct FrameState {
 };
 
 FrameState g_frame;
+
+/// EDEN_NX2_STUTTER_FRAMES: the per-frame file and what its last line had seen.
+struct FramesFile {
+    std::FILE* file{};
+    std::array<std::array<u64, WaitKeys>, ThreadCount + 1> wait_ticks{};
+    std::array<std::array<u64, WaitKeys>, ThreadCount + 1> wait_counts{};
+    std::array<u64, 2> download_bytes{};
+    std::array<u64, 2> download_copies{};
+    std::array<u64, static_cast<size_t>(DrainSite::Count)> drains{};
+    std::array<u64, static_cast<size_t>(DrainSite::Count)> drain_ns{};
+    u64 guest_presents{};
+    u64 guest_fence_ns{};
+    u64 last_flush_ns{};
+};
+
+FramesFile g_frames;
+
+constexpr std::array<std::string_view, ThreadCount + 1> wait_thread_names{"front", "back",
+                                                                           "worker", "other"};
+
+template <typename Array>
+auto TakeDelta(const Array& totals, Array& last) {
+    Array delta{};
+    for (size_t i = 0; i < totals.size(); ++i) {
+        delta[i] = totals[i] - (std::min)(totals[i], last[i]);
+        last[i] = totals[i];
+    }
+    return delta;
+}
+
+/// One line of the frames file: everything the threads did since the previous present.
+void WriteFrameLine(FramesFile& out, u64 frame, double interval_ms, const Attribution& attribution,
+                    const ZoneTicks& zones, const ZoneTicks& zone_counts, double ms_per_tick,
+                    const std::string& sites, const JitDelta& jit) {
+    std::string line = fmt::format(
+        "F {} t={} ms={:.3f} busy=", frame,
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count(),
+        interval_ms);
+    for (size_t thread = 0; thread < ThreadCount; ++thread) {
+        line += fmt::format("{}{}:{:.2f}", thread == 0 ? "" : ",", thread_names[thread],
+                            attribution.busy_ms[thread].value_or(-1.0));
+    }
+    line += " Z ";
+    for (size_t thread = 0; thread < ThreadCount; ++thread) {
+        line += fmt::format("{}{}:", thread == 0 ? "" : "|", thread_names[thread]);
+        bool first = true;
+        for (size_t zone = 0; zone < ZoneCount; ++zone) {
+            const double ms = static_cast<double>(zones[thread][zone]) * ms_per_tick;
+            if (ms < 0.02 && zone_counts[thread][zone] == 0) {
+                continue;
+            }
+            line += fmt::format("{}{}={:.2f}/{}", first ? "" : ",", Nx2Profile::zone_names[zone],
+                                ms, zone_counts[thread][zone]);
+            first = false;
+        }
+    }
+    // The front's waits for its back by site (ns: steady clock).
+    std::array<u64, static_cast<size_t>(DrainSite::Count)> drains;
+    std::array<u64, static_cast<size_t>(DrainSite::Count)> drain_ns;
+    for (size_t site = 0; site < drains.size(); ++site) {
+        drains[site] = g_acquire_stats.site_drains[site].load(std::memory_order_relaxed);
+        drain_ns[site] = g_acquire_stats.site_drain_ns[site].load(std::memory_order_relaxed);
+    }
+    const auto drain_delta = TakeDelta(drains, out.drains);
+    const auto drain_ns_delta = TakeDelta(drain_ns, out.drain_ns);
+    line += " D ";
+    bool first = true;
+    for (size_t site = 0; site < drains.size(); ++site) {
+        if (drain_delta[site] == 0) {
+            continue;
+        }
+        line += fmt::format("{}{}={:.2f}/{}", first ? "" : ",", drain_site_names[site],
+                            static_cast<double>(drain_ns_delta[site]) / 1e6, drain_delta[site]);
+        first = false;
+    }
+    line += " W ";
+    first = true;
+    for (size_t thread = 0; thread <= ThreadCount; ++thread) {
+        std::array<u64, WaitKeys> ticks;
+        std::array<u64, WaitKeys> counts;
+        for (size_t key = 0; key < WaitKeys; ++key) {
+            ticks[key] = g_totals.wait_ticks[thread][key].load(std::memory_order_relaxed);
+            counts[key] = g_totals.wait_counts[thread][key].load(std::memory_order_relaxed);
+        }
+        const auto tick_delta = TakeDelta(ticks, out.wait_ticks[thread]);
+        const auto count_delta = TakeDelta(counts, out.wait_counts[thread]);
+        const u64 longest = g_totals.wait_max[thread].exchange(0, std::memory_order_relaxed);
+        for (size_t key = 0; key < WaitKeys; ++key) {
+            if (count_delta[key] == 0 && tick_delta[key] == 0) {
+                continue;
+            }
+            const std::string_view name =
+                key < WaitReasonCount ? wait_reason_names[key]
+                : key - WaitReasonCount < ZoneCount
+                    ? std::string_view{Nx2Profile::zone_names[key - WaitReasonCount]}
+                    : std::string_view{"?"};
+            line += fmt::format("{}{}:{}{}={:.2f}/{}", first ? "" : ",",
+                                wait_thread_names[thread], key < WaitReasonCount ? "" : "z.",
+                                name, static_cast<double>(tick_delta[key]) * ms_per_tick,
+                                count_delta[key]);
+            first = false;
+        }
+        if (longest != 0) {
+            line += fmt::format("{}{}:max={:.2f}", first ? "" : ",", wait_thread_names[thread],
+                                static_cast<double>(longest) * ms_per_tick);
+            first = false;
+        }
+    }
+    std::array<u64, 2> bytes;
+    std::array<u64, 2> copies;
+    for (size_t kind = 0; kind < 2; ++kind) {
+        bytes[kind] = g_totals.download_bytes[kind].load(std::memory_order_relaxed);
+        copies[kind] = g_totals.download_copies[kind].load(std::memory_order_relaxed);
+    }
+    const auto bytes_delta = TakeDelta(bytes, out.download_bytes);
+    const auto copies_delta = TakeDelta(copies, out.download_copies);
+    const u64 presents = Common::DkbFrameTrace::g_guest_presents.load(std::memory_order_relaxed);
+    const u64 fence_ns = Common::DkbFrameTrace::g_guest_fence_ns.load(std::memory_order_relaxed);
+    line += fmt::format(" DL sync={}/{} async={}/{} G presents={} fence_ms={:.2f} S {} J {:.2f}\n",
+                        bytes_delta[0], copies_delta[0], bytes_delta[1], copies_delta[1],
+                        presents - std::exchange(out.guest_presents, presents),
+                        static_cast<double>(fence_ns - std::exchange(out.guest_fence_ns, fence_ns)) /
+                            1e6,
+                        sites.empty() ? "none" : sites,
+                        static_cast<double>(jit.compile_ns) / 1e6);
+    std::fwrite(line.data(), 1, line.size(), out.file);
+}
 
 JitDelta SnapshotJit() {
     return {
@@ -476,6 +608,16 @@ void OnPresent() {
         long_sites.swap(g_long_sites);
     }
 
+    if (g_frames.file != nullptr) {
+        WriteFrameLine(g_frames, state.frames, interval_ms, frame,
+                       Difference(state.zone_ticks, last_zones),
+                       Difference(state.zone_counts, last_zone_counts), ms_per_tick, sites,
+                       frame_jit);
+        if (now - g_frames.last_flush_ns >= 2'000'000'000ULL) {
+            g_frames.last_flush_ns = now;
+            std::fflush(g_frames.file);
+        }
+    }
     if (interval_ms > StutterMs) {
         std::string fields;
         for (size_t index = 0; index < IdleIndex; ++index) {
@@ -542,6 +684,22 @@ void AddSite(Site site, u64 start, u64 end) {
     }
 }
 
+void AddGpuWait(size_t parent_zone, u64 ticks) {
+    if (g_frames.file == nullptr) {
+        return;
+    }
+    const size_t thread = (std::min)(t_thread, ThreadCount);
+    const size_t key = t_wait_reason != WaitReason::None
+                           ? static_cast<size_t>(t_wait_reason)
+                           : WaitReasonCount + (std::min)(parent_zone, ZoneSlots - 1);
+    g_totals.wait_ticks[thread][key].fetch_add(ticks, std::memory_order_relaxed);
+    g_totals.wait_counts[thread][key].fetch_add(1, std::memory_order_relaxed);
+    auto& longest = g_totals.wait_max[thread];
+    u64 seen = longest.load(std::memory_order_relaxed);
+    while (ticks > seen && !longest.compare_exchange_weak(seen, ticks, std::memory_order_relaxed)) {
+    }
+}
+
 void BootMarker(std::string_view event, std::string_view details) {
     if (!ReadEnv()) {
         return;
@@ -562,6 +720,19 @@ void StartSession() {
     g_frame = {};
     if (const char* const value = std::getenv("EDEN_NX2_STUTTER_DETAIL_MS")) {
         g_frame.detail_ms = std::strtod(value, nullptr);
+    }
+    if (const char* const path = std::getenv("EDEN_NX2_STUTTER_FRAMES");
+        path != nullptr && path[0] != '\0' && Enabled()) {
+        if (g_frames.file != nullptr) {
+            std::fclose(g_frames.file);
+        }
+        g_frames = {};
+        g_frames.file = std::fopen(path, "w");
+        if (g_frames.file == nullptr) {
+            LOG_ERROR(HW_GPU, "EDEN_NX2_STUTTER_FRAMES: can't open {}", path);
+        } else {
+            LOG_INFO(HW_GPU, "EDEN_NX2_STUTTER_FRAMES {}: one line per presented frame", path);
+        }
     }
     {
         std::scoped_lock lock{g_long_sites_mutex};

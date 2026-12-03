@@ -40,6 +40,8 @@ void InnerFence::Wait() {
     if (is_stubbed) {
         return;
     }
+    const VideoCommon::StutterTrace::WaitReasonScope wait_reason{
+        VideoCommon::StutterTrace::WaitReason::FenceManager};
     // A deferred fence flush (Scheduler::DeferFlush) may not be submitted yet. Only the
     // split's back may submit; other threads (the fencing thread) ask it to and wait. If the back
     // has stopped, nothing else uses the scheduler and Wait below submits it.

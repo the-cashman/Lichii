@@ -28,6 +28,7 @@
 #include "common/polyfill_thread.h"
 #include "common/settings.h"
 #include "video_core/gpu_split.h"
+#include "video_core/nx2_stutter_trace.h"
 #include "video_core/renderer_vulkan/fragment_barrier_state.h"
 #include "video_core/renderer_vulkan/frame_pacer.h"
 #include "video_core/renderer_vulkan/vk_master_semaphore.h"
@@ -332,6 +333,8 @@ public:
         const auto trace_start = trace ? std::chrono::steady_clock::now()
                                        : std::chrono::steady_clock::time_point{};
         if (tick > 0) {
+            const VideoCommon::StutterTrace::WaitReasonScope wait_reason{
+                VideoCommon::StutterTrace::WaitReason::Present};
             const auto sample = master_semaphore->BeginWaitSample(tick);
             const bool can_wait = may_flush || WaitForSubmission(tick);
             if (can_wait) {

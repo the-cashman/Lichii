@@ -3012,6 +3012,8 @@ void RasterizerVulkan::NoteGpuWrittenCommandListSynced(DAddr page) {
 }
 
 void RasterizerVulkan::FlushGpuWrittenCommandListPages(std::span<const DAddr> pages) {
+    const VideoCommon::StutterTrace::WaitReasonScope wait_reason{
+        VideoCommon::StutterTrace::WaitReason::ListPages};
     gpu.InvalidateGPUCache();
     std::scoped_lock lock{buffer_cache.mutex};
     buffer_cache.Nx2FlushListPages(pages);
@@ -3029,6 +3031,8 @@ void RasterizerVulkan::FlushRegion(DAddr addr, u64 size, VideoCommon::CacheType 
         gpu.InvalidateGPUCache();
     }
     if (True(which & VideoCommon::CacheType::TextureCache)) {
+        const VideoCommon::StutterTrace::WaitReasonScope wait_reason{
+            VideoCommon::StutterTrace::WaitReason::TextureCache};
         std::scoped_lock lock{texture_cache.mutex};
         texture_cache.DownloadMemory(addr, size);
     }
@@ -3037,6 +3041,8 @@ void RasterizerVulkan::FlushRegion(DAddr addr, u64 size, VideoCommon::CacheType 
         buffer_cache.DownloadMemory(addr, size);
     }
     if ((True(which & VideoCommon::CacheType::QueryCache))) {
+        const VideoCommon::StutterTrace::WaitReasonScope wait_reason{
+            VideoCommon::StutterTrace::WaitReason::FlushRegion};
         query_cache.FlushRegion(addr, size);
     }
 }
