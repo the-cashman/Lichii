@@ -1,8 +1,10 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <algorithm>
 #include <array>
 #include <cstring>
+#include <initializer_list>
 #include <optional>
 #include <vector>
 
@@ -434,7 +436,7 @@ TEST_CASE("Fortune's Weave result list step: patched only where the original wor
     CHECK_FALSE(PatchResultStep(image.bytes, 0xFFF8, TextOffset, 0x20000));
 }
 
-TEST_CASE("Fortune's Weave mode: above 60 only with the result list patch, never above the FPS "
+TEST_CASE("Fortune's Weave mode: above 60 only with the loader's patches, never above the FPS "
           "limit",
           "[core][fps_target]") {
     using Loader::FpsTarget::DynamicDefault;
@@ -460,4 +462,164 @@ TEST_CASE("Fortune's Weave mode: above 60 only with the result list patch, never
     CHECK(Limit(ParseForced("120:90"), true, 100) == Forced{100, 90, false});
     CHECK(Limit(ParseForced("120:110"), true, 100) == Forced{100, 50, false});
     CHECK(Limit(ParseForced("120"), true, 45) == Forced{45, 30, false});
+}
+
+namespace {
+constexpr u64 TalkImageSize = 0x1A46000;
+constexpr u64 TalkTextEnd = 0x1A452F0;
+constexpr u64 TalkCaveEnd = 0x1A46000;
+
+// The words of build DB93B0125F485060 at the talk text sites.
+std::vector<u8> TalkImage() {
+    std::vector<u8> image(TalkImageSize, 0);
+    const auto put = [&image](u64 offset, std::initializer_list<u32> words) {
+        for (const u32 word : words) {
+            std::memcpy(image.data() + offset, &word, sizeof(word));
+            offset += sizeof(word);
+        }
+    };
+    put(0x11546B4, {0x52800061});                         // mov w1, #3
+    put(0x11546C0, {0x52808001});                         // mov w1, #0x400
+    put(0x1154700, {0x91036260, 0x9400230B});             // add x0, x19, #0xd8; bl 0x115d330
+    put(0x1154754, {0x52800061, 0x91036120, 0x940022F5}); // mov w1, #3; add x0, x9, #0xd8; bl
+    put(0x115D330, {0xD503237F, 0xD100C3FF});             // pacibsp; sub sp, sp, #0x30
+    return image;
+}
+
+u32 WordAt(const std::vector<u8>& image, u64 offset) {
+    u32 value{};
+    std::memcpy(&value, image.data() + offset, sizeof(value));
+    return value;
+}
+} // namespace
+
+TEST_CASE("Talk text patch sends both reveal calls through the stub", "[core][fps_target]") {
+    auto image = TalkImage();
+    const auto patch = Loader::FpsTarget::PatchTalkText(image, TalkTextEnd, TalkCaveEnd);
+    REQUIRE(patch.has_value());
+    REQUIRE(patch->stub == 0x1A452F0);
+    REQUIRE(patch->word == 0x1A4530C);
+    // bl main+0x1a452f0 from both sites.
+    REQUIRE(WordAt(image, 0x1154704) == 0x9423C2FBU);
+    REQUIRE(WordAt(image, 0x115475C) == 0x9423C2E5U);
+    // Checked against llvm-mc --disassemble: cmp w1, #3; b.ne tail; ldr w1, word;
+    // cbnz w1, tail; mov w0, #0; ret; tail: b 0x115d330; word: 3
+    const std::array<u32, 8> expected{
+        0x71000C3FU, 0x540000A1U, 0x180000A1U, 0x35000061U,
+        0x52800000U, 0xD65F03C0U, 0x17DC600AU, 3U,
+    };
+    for (size_t i = 0; i < expected.size(); ++i) {
+        INFO("stub word " << i);
+        REQUIRE(WordAt(image, patch->stub + i * sizeof(u32)) == expected[i]);
+    }
+    // The speed and skip instructions stay.
+    REQUIRE(WordAt(image, 0x11546B4) == 0x52800061U);
+    REQUIRE(WordAt(image, 0x11546C0) == 0x52808001U);
+}
+
+TEST_CASE("Talk text patch leaves another build alone", "[core][fps_target]") {
+    for (const u64 changed : {u64{0x11546B4}, u64{0x11546C0}, u64{0x1154704}, u64{0x1154754},
+                              u64{0x115475C}, u64{0x115D330}}) {
+        auto image = TalkImage();
+        image[changed] ^= 1;
+        const auto before = image;
+        INFO("changed word at " << changed);
+        const char* why = nullptr;
+        REQUIRE_FALSE(
+            Loader::FpsTarget::PatchTalkText(image, TalkTextEnd, TalkCaveEnd, &why).has_value());
+        REQUIRE(why != nullptr);
+        REQUIRE(image == before);
+    }
+}
+
+TEST_CASE("Talk text patch needs zero padding after .text", "[core][fps_target]") {
+    {
+        auto image = TalkImage();
+        // one word short
+        REQUIRE_FALSE(
+            Loader::FpsTarget::PatchTalkText(image, TalkTextEnd, TalkTextEnd + 7 * 4).has_value());
+    }
+    {
+        auto image = TalkImage();
+        image[TalkTextEnd + 8] = 1;
+        const auto before = image;
+        REQUIRE_FALSE(
+            Loader::FpsTarget::PatchTalkText(image, TalkTextEnd, TalkCaveEnd).has_value());
+        REQUIRE(image == before);
+    }
+    {
+        auto image = TalkImage();
+        // the sites must lie in .text
+        REQUIRE_FALSE(Loader::FpsTarget::PatchTalkText(image, 0x115D330, TalkCaveEnd).has_value());
+    }
+}
+
+TEST_CASE("Talk text carry reveals 180 characters a second at any target", "[core][fps_target]") {
+    for (const u32 target : {30U, 45U, 60U, 90U, 100U, 107U, 120U, 144U, 200U, 240U}) {
+        Loader::FpsTarget::TalkTextCarry carry;
+        u32 total = 0;
+        u32 most = 0;
+        for (u32 frame = 0; frame < target * 2; ++frame) { // two seconds
+            const u32 chars = carry.Next(target);
+            total += chars;
+            most = (std::max)(most, chars);
+        }
+        INFO("target " << target);
+        REQUIRE(total >= 359);
+        REQUIRE(total <= 360);
+        REQUIRE(most == (180 + target - 1) / target);
+    }
+    Loader::FpsTarget::TalkTextCarry carry;
+    REQUIRE(carry.Next(60) == 3);
+    REQUIRE(carry.Next(120) == 1);
+    REQUIRE(carry.Next(120) == 2);
+    // Outside 1..240: the game's own 3, carry dropped.
+    REQUIRE(carry.Next(0) == 3);
+    REQUIRE(carry.Next(241) == 3);
+    REQUIRE(carry.carry == 0);
+    // A varying target keeps the total within a character of 180 a second.
+    u32 total = 0;
+    double seconds = 0;
+    for (u32 frame = 0; frame < 600; ++frame) {
+        const u32 target = 70 + (frame * 7) % 51; // 70..120
+        total += carry.Next(target);
+        seconds += 1.0 / target;
+    }
+    REQUIRE(total >= static_cast<u32>(180 * seconds) - 1);
+    REQUIRE(total <= static_cast<u32>(180 * seconds) + 1);
+}
+
+TEST_CASE("Talk text keeps the game's 3 characters a frame unless the mode goes above 60",
+          "[core][fps_target]") {
+    using Loader::FpsTarget::DynamicDefault;
+    using Loader::FpsTarget::Forced;
+    using Loader::FpsTarget::Limit;
+    using Loader::FpsTarget::ParseForced;
+    using Loader::FpsTarget::TalkTextCarry;
+    using Loader::FpsTarget::TalkTextFor;
+    // Off and the 60 FPS mode (top 0), and every mode the loader's patches or an FPS limit cap at
+    // 60: the game's own text speed, 90 characters a second at the 30 fallback.
+    for (const Forced mode :
+         {Forced{}, Limit(DynamicDefault, false, 0), Limit(ParseForced("120"), false, 0),
+          Limit(DynamicDefault, true, 60)}) {
+        INFO("top " << mode.top);
+        REQUIRE(mode.top <= 60);
+        TalkTextCarry carry;
+        for (const u32 target : {30U, 45U, 60U}) {
+            REQUIRE(TalkTextFor(carry, mode, target) == 3);
+        }
+    }
+    // Above 60, 180 a second at every target of the range, the fallback included.
+    TalkTextCarry carry;
+    const Forced dynamic = Limit(DynamicDefault, true, 0);
+    REQUIRE(TalkTextFor(carry, dynamic, 120) == 1);
+    REQUIRE(TalkTextFor(carry, dynamic, 120) == 2);
+    REQUIRE(TalkTextFor(carry, dynamic, 60) == 3);
+    REQUIRE(TalkTextFor(carry, dynamic, 30) == 6);
+    REQUIRE(TalkTextFor(carry, Limit(ParseForced("100:90"), true, 0), 90) == 2);
+    // Dropping to a mode at or below 60 drops the carry.
+    REQUIRE(TalkTextFor(carry, dynamic, 120) == 1);
+    REQUIRE(carry.carry != 0);
+    REQUIRE(TalkTextFor(carry, Limit(DynamicDefault, true, 60), 60) == 3);
+    REQUIRE(carry.carry == 0);
 }

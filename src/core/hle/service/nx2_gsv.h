@@ -1985,27 +1985,27 @@ inline u32 Nx2FpsLimit(bool online_locked) {
 
 /// Fire Emblem: Fortune's Weave as the loader left it in a process (fixed once it is loaded).
 struct Nx2FortuneWeave {
-    bool target{};              ///< its target frame rate was found: the modes can run
-    bool result_step_patched{}; ///< the result list step is fractional: targets above 60 are safe
+    bool target{};           ///< its target frame rate was found: the modes can run
+    bool above_60_patched{}; ///< result list step and talk text patched: targets above 60 are safe
 
     static Nx2FortuneWeave Of(const Kernel::KProcess* process) {
         if (process == nullptr || process->GetProgramId() != Settings::FortuneWeaveProgramId ||
             process->GetFrameTargetAddress() == 0) {
             return {};
         }
-        return {true, process->IsFrameTargetResultStepPatched()};
+        return {true, process->IsFrameTargetAbove60Patched()};
     }
 
     /// The mode in effect beyond the 60 FPS mode (top 0: none): fe_dynamic_fps or
-    /// EDEN_NX2_FE_TARGET, at most 60 without the result list patch and at most the FPS limit
+    /// EDEN_NX2_FE_TARGET, at most 60 without the loader's patches and at most the FPS limit
     /// (Loader::FpsTarget::Limit). Off while the online speed lock holds the game at 60 Hz.
     [[nodiscard]] Loader::FpsTarget::Forced Mode(bool online_locked) const {
         if (!target || online_locked) {
             return {};
         }
         return Loader::FpsTarget::Limit(
-            Loader::FpsTarget::Mode(Settings::values.fe_dynamic_fps.GetValue()),
-            result_step_patched, Nx2FpsLimit(online_locked));
+            Loader::FpsTarget::Mode(Settings::values.fe_dynamic_fps.GetValue()), above_60_patched,
+            Nx2FpsLimit(online_locked));
     }
 };
 
@@ -2528,10 +2528,39 @@ private:
         std::chrono::nanoseconds hold{};
         u64 target_sum{};
         u32 target_min{}, target_max{};
+        // The patched talk window's characters for the next frame (loader/fps_target.h)
+        Loader::FpsTarget::TalkTextCarry talk;
     } m_fe_target;
 
+    /// What the patched talk window's word (KProcess::GetTalkTextWordAddress) holds. Kept apart
+    /// from m_fe_target, which turning the mode off resets.
+    struct {
+        u64 address{};
+        u32 chars{Loader::FpsTarget::TalkText::PerFrame};
+    } m_fe_talk_word;
+
+    void WriteFortuneWeaveTalkText(const Kernel::KProcess& process, u32 chars) {
+        const u64 address = process.GetTalkTextWordAddress();
+        if (address == 0) {
+            return;
+        }
+        if (address != m_fe_talk_word.address) {
+            // A new process: the loader left the game's 3 there.
+            m_fe_talk_word = {.address = address};
+        }
+        if (chars == m_fe_talk_word.chars) {
+            return;
+        }
+        auto& memory = system.ApplicationMemory();
+        if (!memory.IsValidVirtualAddressRange(address, sizeof(u32))) {
+            return;
+        }
+        memory.Write32(address, chars);
+        m_fe_talk_word.chars = chars;
+    }
+
     /// Beyond the 60 FPS mode: fe_dynamic_fps, or EDEN_NX2_FE_TARGET for testing, as far as the
-    /// loader's patch, the FPS limit and the online speed lock allow (top 0: the 60 FPS mode).
+    /// loader's patches, the FPS limit and the online speed lock allow (top 0: the 60 FPS mode).
     static Loader::FpsTarget::Forced FortuneWeaveMode(const Kernel::KProcess& process) {
         return Nx2FortuneWeave::Of(&process).Mode(Settings::OnlineSpeedLocked());
     }
@@ -2558,6 +2587,10 @@ private:
                                        Nx2FrameInterval::Controller::Clock::time_point now) {
         const auto mode = FortuneWeaveMode(process);
         const bool enabled = Settings::values.fe_60fps.GetValue() || mode.top != 0;
+        if (!enabled) {
+            // The talk window back to the game's 3 characters a frame.
+            WriteFortuneWeaveTalkText(process, Loader::FpsTarget::TalkText::PerFrame);
+        }
         if (!enabled && m_fe_target.enabled) {
             // Off: stop pacing now, even while the game's object is unavailable. Putting the
             // game's value back waits for the object (restore_pending).
@@ -2636,9 +2669,8 @@ private:
                          "nx2:vi2 Fire Emblem: Fortune's Weave: {} fps asked for, at most {}: {}",
                          requested.top, top,
                          Settings::OnlineSpeedLocked() ? "the online speed lock"
-                         : requested.top > 60 && top <= 60 &&
-                                 !process.IsFrameTargetResultStepPatched()
-                             ? "the loader did not keep the result list step fractional"
+                         : requested.top > 60 && top <= 60 && !process.IsFrameTargetAbove60Patched()
+                             ? "the loader did not apply its result list and talk text patches"
                              : "the FPS limit");
             }
             const u32 vsync_hz =
@@ -2710,6 +2742,10 @@ private:
             m_fe_target.target_min = m_fe_target.target_max = 0;
             m_fe_target.presents = m_fe_target.at_thirty = m_fe_target.probes = 0;
         }
+        // The talk window's share of 180 characters a second for the frame this target is for
+        // while the mode goes above 60, else the game's 3.
+        WriteFortuneWeaveTalkText(process,
+                                  Loader::FpsTarget::TalkTextFor(m_fe_target.talk, mode, target));
         if (current != target) {
             memory.Write32(address, target);
             LOG_DEBUG(Service,
