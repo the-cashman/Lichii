@@ -2860,6 +2860,10 @@ void BufferCache<P>::BindHostGraphicsUniformBuffers(size_t stage) {
                 for (u32 i = 0; i < record.count; ++i) {
                     runtime.RebindStreamUniform(reuse.copies[record.slots[i].copy].ref,
                                                 record.slots[i].size);
+                    if (Nx2BufCache::g_chain_keep != 0) {
+                        chain_slots_now[stage][record.slots[i].index] = ChainSlot{
+                            ChainSlot::Stream, record.slots[i].copy, record.slots[i].serial};
+                    }
                 }
                 ++ubo_stage_stats[0];
                 return;
@@ -3188,20 +3192,26 @@ bool BufferCache<P>::ChainReplayCheck(const void* pipeline, bool is_indexed) {
                 for (size_t i = 0; !again && i < chain.writes.size(); ++i) {
                     again = chain.writes[i].first < end && now.device_addr < chain.writes[i].second;
                 }
-                if constexpr (VideoCommon::StreamUniformReusable<Runtime>) {
-                    using Reuse =
-                        VideoCommon::UniformStreamReuse<typename Runtime::StreamUniformRef>;
-                    Reuse& reuse =
-                        VideoCommon::UniformStreamReuseState<typename Runtime::StreamUniformRef>();
-                    const auto& slot = reuse.slots[stage][index];
-                    if (!again && slot.serial != 0 && stage < Reuse::NumStages &&
-                        index < Reuse::NumSlots) {
-                        const auto& copy = reuse.copies[slot.copy];
-                        if (copy.serial == slot.serial && copy.address == now.device_addr) {
+                // How the kept entry was bound: a streamed copy is kept only while guest memory
+                // still holds its bytes (a slot hit), a classic bind as it is, anything else
+                // (bank 17, an untracked stream allocation) binds again.
+                const ChainSlot& kept_slot = chain.slots[stage][index];
+                if (!again && kept_slot.kind != ChainSlot::Classic) {
+                    again = true;
+                    if constexpr (VideoCommon::StreamUniformReusable<Runtime>) {
+                        using Reuse =
+                            VideoCommon::UniformStreamReuse<typename Runtime::StreamUniformRef>;
+                        Reuse& reuse = VideoCommon::UniformStreamReuseState<
+                            typename Runtime::StreamUniformRef>();
+                        if (kept_slot.kind == ChainSlot::Stream && kept_slot.copy < Reuse::NumCopies) {
+                            const auto& copy = reuse.copies[kept_slot.copy];
                             const u32 size = static_cast<u32>(end - now.device_addr);
-                            const u8* const guest = device_memory.GetSpan(now.device_addr, size);
-                            again = copy.tick != tick || copy.size != size || guest == nullptr ||
-                                    std::memcmp(reuse.Bytes(slot.copy), guest, size) != 0;
+                            const u8* const guest = copy.serial == kept_slot.serial &&
+                                                            copy.tick == tick && copy.size == size
+                                                        ? device_memory.GetSpan(now.device_addr, size)
+                                                        : nullptr;
+                            again = guest == nullptr ||
+                                    std::memcmp(reuse.Bytes(kept_slot.copy), guest, size) != 0;
                             chain_stats[ChainStat::SlotsCompared] += 1;
                             chain_stats[ChainStat::SlotsChanged] += again ? 1 : 0;
                         }
@@ -3273,6 +3283,7 @@ void BufferCache<P>::ChainReplayStage(size_t stage) {
                     chain.entries[first + entry] =
                         runtime.DescriptorData()[runtime.DescriptorCount() - 1];
                     chain.uniforms[stage][index] = channel_state->uniform_buffers[stage][index];
+                    chain.slots[stage][index] = chain_slots_now[stage][index];
                     ++chain_stats[ChainStat::SlotsRebound];
                 } else {
                     ++run;
@@ -3381,6 +3392,7 @@ void BufferCache<P>::ChainRecord(const void* pipeline, bool is_indexed,
             chain.rest_count[stage] = storage;
             chain.entries.insert(chain.entries.end(), data + first, data + end);
             chain.uniforms[stage] = channel_state->uniform_buffers[stage];
+            chain.slots[stage] = chain_slots_now[stage];
         }
         for (const ChainHandle& handle : handles) {
             const auto& cbuf =
@@ -3526,6 +3538,9 @@ void BufferCache<P>::ChainReport() {
 template <class P>
 void BufferCache<P>::BindHostGraphicsUniformBuffer(size_t stage, u32 index, u32 binding_index, bool needs_bind) {
     ++channel_state->uniform_cache_shots[0];
+    if (Nx2BufCache::g_chain_keep != 0) {
+        chain_slots_now[stage][index] = ChainSlot{}; // EDEN_NX2_CHAIN_KEEP: how this slot binds
+    }
     // Banks 24-31 (the root tables; NVN2 keeps push constants in table 0) are read from bank 17,
     // which such games do not bind: stream the tables' current words, one after another, as that
     // buffer.
@@ -3661,6 +3676,13 @@ void BufferCache<P>::BindHostGraphicsUniformBuffer(size_t stage, u32 index, u32 
                 streamed = VideoCommon::BindSmallUniformReusing(runtime, device_memory, stage,
                                                                 index, binding_index, device_addr,
                                                                 size, &reuse_result);
+                if (streamed && Nx2BufCache::g_chain_keep != 0) {
+                    const auto& reuse_slot =
+                        VideoCommon::UniformStreamReuseState<typename Runtime::StreamUniformRef>()
+                            .slots[stage][index];
+                    chain_slots_now[stage][index] =
+                        ChainSlot{ChainSlot::Stream, reuse_slot.copy, reuse_slot.serial};
+                }
                 NoteUniformReuse(reuse_result, size);
                 last_uniform_reuse = static_cast<u8>(reuse_result);
             }
@@ -3681,6 +3703,9 @@ void BufferCache<P>::BindHostGraphicsUniformBuffer(size_t stage, u32 index, u32 
         Nx2BufCache::Note(Nx2BufCache::Stat::UboClassicSmall);
     }
     // Classic cached path
+    if (Nx2BufCache::g_chain_keep != 0) {
+        chain_slots_now[stage][index] = ChainSlot{ChainSlot::Classic, 0, 0};
+    }
     if (SynchronizeBuffer(buffer, device_addr, size)) {
         ++channel_state->uniform_cache_hits[0];
     } else {
