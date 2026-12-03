@@ -121,6 +121,19 @@ rate: `nx2_frame_rate_limit=120` in the game's settings (the vsync event starts 
   (`max(1, (int)step)`, main+0x17885f8, the camp/training result lists) would count twice as fast at
   120. The loader patches it, only with `EDEN_NX2_FE_TARGET` above 60, to keep the step fractional
   (`fcvtzs w8, s0` -> `fmov s8, s0`, the clamp and `ucvtf` -> `nop`; the same value at 30 and 60).
+- The talk window (`game::talk::Seq`'s text step, main+0x1154310) never reads the target: it
+  reveals its text 3 characters per frame (`mov w1, #3` at main+0x11546b4 and main+0x1154754, then
+  `bl` main+0x115d330, which moves the reveal marker in the string by that many characters; 0x400
+  while a button skips ahead). That is 90 characters a second in the game's own 30 FPS mode, 180 in
+  the 60 FPS mode and 360 at 120 (measured below). The loader patches it, only with
+  `EDEN_NX2_FE_TARGET` above 60 (`PatchTalkText` in `loader/fps_target.h`, checked against the
+  expected instructions, left as is with a log line otherwise): both calls go through a stub in the
+  zero padding after `.text` that, for `w1 = 3`, passes the word after the stub instead; nx2:vi2 sets
+  that word every present to the frame's share of 180 characters a second at the target it writes
+  (`TalkTextCarry`: 1, 2, 1, 2 ... at 120; a share of 0 skips the call). The 60 FPS mode's text
+  speed at any target. (The word lives in `.text`'s padding because `.bss` ends on a page boundary:
+  no guest-writable byte is left in the image for a carry.) The box's open/close animation and the
+  portrait are not frame-counted (box open 5-6 game frames at 30, 60 and 120).
 - `app::time::Manager` (main+0x180eea0) counts `elapsed` when a frame took at least
   `step + 0.1` 60 Hz frames, else the step. A frame shorter than its step still counts a whole step,
   so uneven frames run that part of the game ahead of real time.
@@ -168,3 +181,24 @@ mode is ahead of its 30 FPS mode the same way and more (0.2-0.4 s at the start o
 2.5 s after 20 s): the game's sequencing advances in whole frames, so higher rates finish sooner.
 An unheld floating rate ran 3.5-5 % ahead (`app::time::Manager` over uneven frames); that's why the
 dynamic mode paces.
+
+**Talk text** (every frame captured, `EDEN_NX2_FRAME_CAPTURE_EVERY=1` with `EDEN_NX2_FRAME_CAPTURE_GATE`,
+around the two player-phase dialogues of the fight route; docked 1x; times in 60 Hz frames of game
+time, the sum of `60 / target` over the presents; text rate = bright text pixels per game frame
+between 10 and 90 % of the line; phase 1 / phase 2 dialogue):
+
+| Run | Text reveal | Text rate | Box open |
+|---|---|---|---|
+| game's 30 FPS mode | 61.2 / 39.4 | 44.7 / 67.9 | 6.4 / 5.2 |
+| 60 FPS mode | 30.6 / 19.7 | 89.5 / 135.8 | 6.2 / 5.1 |
+| fixed 120, before the talk text patch | 14.8 / 10.5 | 180.6 / 272.5 (2.0x) | 4.9 / 4.3 |
+| fixed 120, patched | 30.8 / 20.3 | 88.3 / 134.3 (0.99x) | |
+| dynamic, before (captures load it: targets 52-116) | - / 15.6 | - / 164.1 (1.21x) | - / 4.8 |
+| dynamic, patched (targets 61-119) | - / 20.7 | - / 137.0 (1.01x) | - / 5.0 |
+
+The box's open and close, and the wait before the window closes on its own (110-124 game frames at
+60 and 120), follow game time; the steps between box, portrait and text are frame-granular (the
+text starts 10.6-12.8 game frames after the box starts opening at 120, 14.5-18.7 at 60 and
+19.6-26.9 at 30; whole box 140 game frames at 120, 163-166 at 60, unpatched text included). With the patch, a dynamic
+run without captures (docked 1x, 105.3 fps) kept the game speed of the earlier dynamic runs (pooled
+slope 0.988 / 0.980 against the two 60 FPS runs).

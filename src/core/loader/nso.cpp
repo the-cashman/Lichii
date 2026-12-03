@@ -447,6 +447,7 @@ std::optional<VAddr> AppLoader_NSO::LoadModule(Kernel::KProcess& process, Core::
     // the offsets were verified on, they are preferred over the scan's result.
     u64 frame_target_offset = 0;
     u32 frame_target_field = 0;
+    u64 talk_text_word_offset = 0;
     if (name == "main" && process.GetProgramId() == Settings::FortuneWeaveProgramId) {
         const auto& text = nso_header.segments[0];
         const auto& data = nso_header.segments[2];
@@ -493,6 +494,31 @@ std::optional<VAddr> AppLoader_NSO::LoadModule(Kernel::KProcess& process, Core::
                     LOG_WARNING(Loader, "Fire Emblem: Fortune's Weave: result list step not "
                                         "found at main+{:#x}, left as is",
                                 ResultStepSite);
+                }
+            }
+
+            // The talk window reveals 3 characters a frame whatever the target (fps_target.h's
+            // PatchTalkText): above 60 FPS nx2:vi2 sets its share of 180 a second per frame.
+            if (FpsTarget::ForcedTarget() > 60) {
+                const std::span<u8> writable{codeset.memory.data() + module_start,
+                                             codeset.memory.size() - module_start};
+                const u64 text_end = text.location + text.size;
+                const u64 cave_end = nso_header.segments[1].location;
+                const char* why = "";
+                if (const auto talk =
+                        FpsTarget::PatchTalkText(writable, text_end, cave_end, &why)) {
+                    talk_text_word_offset = talk->word;
+                    LOG_INFO(Loader,
+                             "Fire Emblem: Fortune's Weave: talk text reveal follows the target "
+                             "(main+{:#x}, main+{:#x}: stub main+{:#x}, characters word "
+                             "main+{:#x})",
+                             FpsTarget::TalkText::FirstCall + 4,
+                             FpsTarget::TalkText::SecondCall + 8, talk->stub, talk->word);
+                } else {
+                    LOG_WARNING(Loader,
+                                "Fire Emblem: Fortune's Weave: talk text reveal at main+{:#x} left "
+                                "as is: {} (.text end main+{:#x}, next segment main+{:#x})",
+                                FpsTarget::TalkText::NormalSpeed, why, text_end, cave_end);
                 }
             }
         }
@@ -611,6 +637,9 @@ std::optional<VAddr> AppLoader_NSO::LoadModule(Kernel::KProcess& process, Core::
     if (frame_target_offset != 0) {
         process.SetFrameTarget(load_base + module_start + frame_target_offset,
                                frame_target_field);
+    }
+    if (talk_text_word_offset != 0) {
+        process.SetTalkTextWordAddress(load_base + module_start + talk_text_word_offset);
     }
     return load_base + image_size;
 }

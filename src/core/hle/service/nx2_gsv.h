@@ -2703,6 +2703,9 @@ private:
         std::chrono::nanoseconds hold{};
         u64 target_sum{};
         u32 target_min{}, target_max{};
+        // The patched talk window's characters for the next frame (loader/fps_target.h)
+        Loader::FpsTarget::TalkTextCarry talk;
+        u32 talk_written{Loader::FpsTarget::TalkText::PerFrame}; ///< what the word holds
     } m_fe_target;
 
     /// EDEN_NX2_FE_TARGET, off (top 0) while the online speed lock holds the game at 60 Hz.
@@ -2775,7 +2778,12 @@ private:
             m_fe_target.game_value = current;
         }
 
+        const u64 talk_word = process.GetTalkTextWordAddress();
         if (!enabled) {
+            if (talk_word != 0 &&
+                m_fe_target.talk_written != Loader::FpsTarget::TalkText::PerFrame) {
+                memory.Write32(talk_word, Loader::FpsTarget::TalkText::PerFrame);
+            }
             if (std::exchange(m_fe_target.enabled, false)) {
                 const u32 restore = m_fe_target.game_value.value_or(0);
                 // Gameplay's 30 is what a disabled mode must put back; a menu already wants the
@@ -2857,6 +2865,14 @@ private:
                      "{} tries at {}",
                      top, m_fe_target.at_thirty, low, m_fe_target.probes, top);
             m_fe_target.presents = m_fe_target.at_thirty = m_fe_target.probes = 0;
+        }
+        if (talk_word != 0) {
+            // The talk window's share of 180 characters a second for the frame this target is for.
+            const u32 chars = m_fe_target.talk.Next(target);
+            if (chars != m_fe_target.talk_written) {
+                memory.Write32(talk_word, chars);
+                m_fe_target.talk_written = chars;
+            }
         }
         if (current != target) {
             memory.Write32(address, target);
