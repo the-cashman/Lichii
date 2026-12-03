@@ -815,10 +815,11 @@ u8 AppLoader_NX::ReadPlatform(const FileSys::VirtualFile& nx_file, u64 program_i
     return found ? found->platform : 0;
 }
 
-void AppLoader_NX::RegisterContent(FileSys::ManualContentProvider& provider) const {
+bool AppLoader_NX::RegisterContent(FileSys::ManualContentProvider& provider) const {
     if (impl->status != ResultStatus::Success) {
-        return;
+        return false;
     }
+    bool contributed = !impl->native_extras.empty();
     for (const auto& extra : impl->native_extras) {
         provider.AddEntriesFromContainer(extra, false, impl->program_id);
     }
@@ -838,7 +839,9 @@ void AppLoader_NX::RegisterContent(FileSys::ManualContentProvider& provider) con
         }
         provider.AddEntry(FileSys::TitleType::AOC, FileSys::ContentRecordType::Data, *title_id,
                           FileSys::BuildAddOnContentNca(*title_id, FileSys::CreateRomFS(romfs)));
+        contributed = true;
     }
+    return contributed;
 }
 
 // The frontend owns this provider; the game list fills it the same way. Adding an entry again

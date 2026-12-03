@@ -71,6 +71,25 @@ std::mutex api_mutex;
 std::string api_base{ApiBase};
 std::deque<std::chrono::steady_clock::time_point> recent_requests;
 std::atomic_bool sign_in_running{false};
+enum class GameOnlineMode { NoGame, Offline, Online };
+std::atomic<GameOnlineMode> game_online_mode{GameOnlineMode::NoGame};
+std::mutex game_connections_mutex;
+u64 game_generation{};
+std::size_t game_connection_count{};
+using GameClock = GameConnection::Clock;
+std::atomic<GameClock::duration::rep> game_lock_deadline{GameClock::duration::min().count()};
+auto game_latest_activity = GameClock::time_point::min();
+
+void PublishGameLock(GameClock::time_point now) {
+    const bool was_locked = GameSpeedLocked(now);
+    game_latest_activity = (std::max)(game_latest_activity, now);
+    const auto deadline = game_connection_count == 0 ? game_latest_activity + GameConnection::Grace
+                                                     : GameClock::time_point::max();
+    game_lock_deadline.store(deadline.time_since_epoch().count(), std::memory_order_relaxed);
+    if (!was_locked) {
+        LOG_INFO(Common, "Speed locked to 100% for online play");
+    }
+}
 // Taken after account_mutex when both are held.
 std::mutex social_mutex;
 std::unordered_map<Common::UUID, SocialCache> social_caches;
@@ -822,7 +841,95 @@ bool TakeRequestSlot() {
 }
 
 bool OnlinePlayActive() {
-    return Settings::values.nextendo_enabled.GetValue();
+    const auto mode = game_online_mode.load(std::memory_order_relaxed);
+    return mode == GameOnlineMode::NoGame ? Settings::values.nextendo_enabled.GetValue()
+                                          : mode == GameOnlineMode::Online;
+}
+
+bool GameOnlineEnabled() {
+    return game_online_mode.load(std::memory_order_relaxed) == GameOnlineMode::Online;
+}
+
+GameOnlinePlay::GameOnlinePlay() {
+    const auto mode = Settings::values.nextendo_enabled.GetValue() ? GameOnlineMode::Online
+                                                                   : GameOnlineMode::Offline;
+    std::scoped_lock lock{game_connections_mutex};
+    ++game_generation;
+    game_online_mode.store(mode, std::memory_order_relaxed);
+}
+
+GameOnlinePlay::~GameOnlinePlay() {
+    std::scoped_lock lock{game_connections_mutex};
+    game_online_mode.store(GameOnlineMode::NoGame, std::memory_order_relaxed);
+    game_connection_count = 0;
+    game_latest_activity = GameClock::time_point::min();
+    game_lock_deadline.store(GameClock::duration::min().count(), std::memory_order_relaxed);
+}
+
+GameConnection::GameConnection() {
+    std::scoped_lock lock{game_connections_mutex};
+    generation = game_generation;
+}
+
+GameConnection::~GameConnection() {
+    Disconnect();
+}
+
+GameConnection::GameConnection(GameConnection&& other) noexcept {
+    std::scoped_lock lock{game_connections_mutex};
+    generation = std::exchange(other.generation, 0);
+    connected = std::exchange(other.connected, false);
+    peer = std::exchange(other.peer, false);
+    probe_pending = std::exchange(other.probe_pending, false);
+}
+
+void GameConnection::Connect(Clock::time_point now) {
+    std::scoped_lock lock{game_connections_mutex};
+    if (!GameOnlineEnabled() || generation != game_generation || connected) {
+        return;
+    }
+    connected = true;
+    ++game_connection_count;
+    PublishGameLock(now);
+}
+
+void GameConnection::Disconnect(Clock::time_point now) {
+    std::scoped_lock lock{game_connections_mutex};
+    if (std::exchange(connected, false) && generation == game_generation &&
+        GameOnlineEnabled()) {
+        --game_connection_count;
+        PublishGameLock(now);
+    }
+}
+
+void GameConnection::Datagram(bool provider, bool outgoing, Clock::time_point now) {
+    std::scoped_lock lock{game_connections_mutex};
+    if (!GameOnlineEnabled() || generation != game_generation) {
+        return;
+    }
+    const bool locked = GameSpeedLocked(now);
+    if (!provider && !peer && !(outgoing && locked)) {
+        return;
+    }
+    if (!outgoing) {
+        probe_pending = false;
+        PublishGameLock(now);
+    } else if (!locked && !probe_pending) {
+        probe_pending = true;
+        PublishGameLock(now);
+    }
+    peer = true;
+}
+
+bool GameSpeedLocked() {
+    const auto deadline = game_lock_deadline.load(std::memory_order_relaxed);
+    return deadline != GameClock::duration::min().count() &&
+           (deadline == GameClock::duration::max().count() ||
+            GameClock::now().time_since_epoch().count() < deadline);
+}
+
+bool GameSpeedLocked(GameClock::time_point now) {
+    return now.time_since_epoch().count() < game_lock_deadline.load(std::memory_order_relaxed);
 }
 
 void SetApiBaseForTests(std::string base) {

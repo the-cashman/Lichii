@@ -30,8 +30,6 @@ constexpr u32 MaxMessageSize = 500;
 /// Maximum number of concurrent connections allowed to this room.
 static constexpr u32 MaxConcurrentConnections = 254;
 
-constexpr std::size_t NumChannels = 1; // Number of channels used for the connection
-
 /// A special IP address that tells the room we're joining to assign us a IP address
 /// automatically.
 constexpr IPv4Address NoPreferredIP = {0xFF, 0xFF, 0xFF, 0xFF};

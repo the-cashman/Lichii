@@ -24,6 +24,7 @@
 #include "lichii/game/game_grid.h"
 #include "lichii/game/game_list.h"
 #include "lichii/game/search_field.h"
+#include "lichii/spotlight/dither.h"
 #include "lichii/spotlight/hero.h"
 #include "lichii/spotlight/hero_art.h"
 #include "lichii/spotlight/launcher.h"
@@ -35,31 +36,6 @@
 #include "qt_common/config/uisettings.h"
 
 namespace Spotlight {
-namespace {
-
-QImage DitherBackdrop(const QImage& image) {
-    // Spread 16-bit channel rounding across a small tile instead of making bands.
-    constexpr int bayer[4][4] = {
-        {0, 8, 2, 10},
-        {12, 4, 14, 6},
-        {3, 11, 1, 9},
-        {15, 7, 13, 5},
-    };
-    QImage result(image.size(), QImage::Format_RGB32);
-    for (int y = 0; y < result.height(); ++y) {
-        const auto* source = reinterpret_cast<const QRgba64*>(image.constScanLine(y));
-        auto* target = reinterpret_cast<QRgb*>(result.scanLine(y));
-        for (int x = 0; x < result.width(); ++x) {
-            const int bias = bayer[y % 4][x % 4] * 16 + 8;
-            const QRgba64 pixel = source[x];
-            target[x] = qRgb((pixel.red() + bias) / 257, (pixel.green() + bias) / 257,
-                             (pixel.blue() + bias) / 257);
-        }
-    }
-    return result;
-}
-
-} // namespace
 
 // Everything a backdrop shows, captured on the GUI thread so it can be painted on another.
 struct Launcher::BackdropScene {
@@ -114,7 +90,7 @@ Launcher::Launcher(QMainWindow* window, GameList* games_, GameListPlaceholder* p
     more->AddSharedMenu(actions.tools, Icon(u"wrench", Color::MenuInk, 16));
     more->AddSharedMenu(actions.multiplayer, Icon(u"users", Color::MenuInk, 16));
     more->AddSharedMenu(actions.help, Icon(u"question", Color::MenuInk, 16));
-    if constexpr (ClientFrame) {
+    if constexpr (HiddenMenuBar) {
         more->addSeparator();
         pin_menu->setCheckable(true);
         pin_menu->setChecked(UISettings::values.show_menu_bar.GetValue());
@@ -128,7 +104,7 @@ Launcher::Launcher(QMainWindow* window, GameList* games_, GameListPlaceholder* p
             temporary_menu = false;
             UpdateChrome();
         });
-        if constexpr (!NativeMainWindowFrame) {
+        if (ClientFrame()) {
             edges = new FrameEdges(owner);
         }
         qApp->installEventFilter(this);
@@ -183,7 +159,7 @@ Launcher::Launcher(QMainWindow* window, GameList* games_, GameListPlaceholder* p
 }
 
 Launcher::~Launcher() {
-    if constexpr (ClientFrame) {
+    if constexpr (HiddenMenuBar) {
         qApp->removeEventFilter(this);
     }
 }
@@ -214,11 +190,11 @@ void Launcher::SetInlineFullscreen(bool fullscreen) {
 }
 
 void Launcher::UpdateChrome() {
-    if constexpr (ClientFrame) {
+    if constexpr (HiddenMenuBar) {
         running_title->setVisible(inline_emulation && !inline_fullscreen);
         owner->menuBar()->setVisible(!inline_fullscreen &&
                                      (pin_menu->isChecked() || temporary_menu));
-        if constexpr (!NativeMainWindowFrame) {
+        if (edges) {
             edges->setGeometry(owner->rect());
             edges->setVisible(!inline_fullscreen && !owner->isFullScreen() &&
                               !owner->isMaximized());
@@ -446,7 +422,7 @@ QImage Launcher::RenderBackdrop(const BackdropScene& scene) {
         ArtworkImage::PaintIcon(painter, scene.icon_target, scene.icon, Radius::Tile);
     }
     painter.end();
-    return DitherBackdrop(composite);
+    return Dither(composite);
 }
 
 void Launcher::changeEvent(QEvent* event) {

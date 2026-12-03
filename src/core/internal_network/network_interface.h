@@ -28,8 +28,25 @@ struct NetworkInterface {
 };
 
 std::vector<NetworkInterface> GetAvailableNetworkInterfaces(bool include_secondary_ipv4 = false);
+
+/// The interface that holds the system's default route, or the first one when none does.
+std::optional<NetworkInterface> GetDefaultNetworkInterface(
+    const std::vector<NetworkInterface>& interfaces);
+
+struct NetworkInterfaceChoice {
+    std::optional<NetworkInterface> chosen;
+    /// The saved interface when it is gone or has no IPv4 address, so Automatic is used instead.
+    std::string missing;
+};
+
+/// The saved interface, or with none saved (Automatic) or a missing one, the default one.
+NetworkInterfaceChoice ResolveNetworkInterface(const std::vector<NetworkInterface>& interfaces,
+                                               const std::string& saved);
+
 std::optional<NetworkInterface> GetSelectedNetworkInterface();
-void SelectFirstNetworkInterface();
+
+/// Logs the interface online play uses and its IPv4 address.
+void LogSelectedNetworkInterface();
 
 struct HostAdapter {
     in_addr ip_address;

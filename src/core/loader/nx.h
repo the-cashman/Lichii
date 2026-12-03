@@ -68,7 +68,7 @@ public:
 
     /// Adds the base, update and add-on NCAs of a native archive to a content provider, so the
     /// patch manager finds them as it does for a base NSP with separate update files.
-    void RegisterContent(FileSys::ManualContentProvider& provider) const;
+    bool RegisterContent(FileSys::ManualContentProvider& provider) const;
 
 private:
     void RegisterFrontendContent(Core::System& system) const;

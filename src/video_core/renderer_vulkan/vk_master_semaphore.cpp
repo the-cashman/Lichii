@@ -3,6 +3,7 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <charconv>
 #include <cstdlib>
 #include <string_view>
@@ -25,6 +26,19 @@ constexpr u64 FENCE_RESERVE_SIZE = 8;
 constexpr u64 WAIT_SLICE_NS = 250'000'000;
 
 namespace {
+
+struct WaitTotals {
+    u64 waits{};
+    s64 submit_ns{};
+    s64 completion_ns{};
+    u64 unattributed{};
+    s64 unattributed_ns{};
+    u64 timeouts{};
+    s64 timeout_ns{};
+};
+
+std::mutex wait_totals_mutex;
+std::array<WaitTotals, static_cast<size_t>(MasterSemaphore::WaitSource::Count)> wait_totals{};
 
 s64 SteadyNs() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -199,6 +213,76 @@ void MasterSemaphore::Wait(u64 tick) {
     Refresh();
 }
 
+MasterSemaphore::WaitSample MasterSemaphore::BeginWaitSample(u64 tick) const {
+    if (!VideoCommon::Nx2Profile::Enabled() || IsFree(tick)) {
+        return {};
+    }
+    const bool accepted = accepted_tick.load(std::memory_order_acquire) >= tick;
+    return {SteadyNs(), accepted};
+}
+
+void MasterSemaphore::EndWaitSample(WaitSample sample, u64 tick, WaitSource source,
+                                    bool timed_out) const {
+    if (sample.begin_ns == 0) {
+        return;
+    }
+    const s64 end_ns = SteadyNs();
+    const s64 elapsed_ns = end_ns - sample.begin_ns;
+    s64 accepted_at = sample.begin_ns;
+    if (!timed_out && !sample.already_accepted) {
+        const auto& stamp = recent_acceptances[tick % recent_acceptances.size()];
+        if (stamp.tick.load() == tick) {
+            accepted_at = stamp.ns.load();
+            if (stamp.tick.load() != tick) {
+                accepted_at = 0;
+            }
+        } else {
+            accepted_at = 0;
+        }
+    }
+
+    std::scoped_lock lock{wait_totals_mutex};
+    auto& totals = wait_totals[static_cast<size_t>(source)];
+    ++totals.waits;
+    if (timed_out) {
+        ++totals.timeouts;
+        totals.timeout_ns += elapsed_ns;
+    } else if (accepted_at == 0 || accepted_at > end_ns) {
+        ++totals.unattributed;
+        totals.unattributed_ns += elapsed_ns;
+    } else {
+        const s64 submit_ns = (std::max)(accepted_at, sample.begin_ns) - sample.begin_ns;
+        totals.submit_ns += submit_ns;
+        totals.completion_ns += elapsed_ns - submit_ns;
+    }
+}
+
+void MasterSemaphore::ReportWaitSamples(double seconds) {
+    decltype(wait_totals) window;
+    {
+        std::scoped_lock lock{wait_totals_mutex};
+        window = wait_totals;
+        wait_totals = {};
+    }
+    static constexpr std::array names{"guest readback", "GPU-side readback", "swapchain reuse"};
+    const auto ms_per_second = [seconds](s64 ns) { return static_cast<double>(ns) / 1e6 / seconds; };
+    for (size_t i = 0; i < window.size(); ++i) {
+        const auto& totals = window[i];
+        if (totals.waits == 0) {
+            continue;
+        }
+        LOG_INFO(Render_Vulkan,
+                 "Vulkan tick waits ({}): {:.1f}/s, pre-accept {:.2f} ms/s, post-accept "
+                 "{:.2f} ms/s, unattributed {:.1f}/s ({:.2f} ms/s), submission timeouts "
+                 "{:.1f}/s ({:.2f} ms/s)",
+                 names[i], static_cast<double>(totals.waits) / seconds,
+                 ms_per_second(totals.submit_ns), ms_per_second(totals.completion_ns),
+                 static_cast<double>(totals.unattributed) / seconds,
+                 ms_per_second(totals.unattributed_ns), static_cast<double>(totals.timeouts) / seconds,
+                 ms_per_second(totals.timeout_ns));
+    }
+}
+
 VkResult MasterSemaphore::SubmitQueue(vk::CommandBuffer& cmdbuf, vk::CommandBuffer& upload_cmdbuf,
                                       VkSemaphore signal_semaphore, VkSemaphore wait_semaphore,
                                       u64 host_tick) {
@@ -210,6 +294,12 @@ VkResult MasterSemaphore::SubmitQueue(vk::CommandBuffer& cmdbuf, vk::CommandBuff
                                      host_tick);
     if (result == VK_SUCCESS) {
         const s64 now = SteadyNs();
+        if (VideoCommon::Nx2Profile::Enabled()) {
+            auto& stamp = recent_acceptances[host_tick % recent_acceptances.size()];
+            stamp.tick.store(0);
+            stamp.ns.store(now);
+            stamp.tick.store(host_tick);
+        }
         accepted_ns.store(now, std::memory_order_relaxed);
         accepted_tick.store(host_tick, std::memory_order_release);
         if (signal_semaphore) {

@@ -14,9 +14,9 @@
 #include <thread>
 #include "common/polyfill_thread.h"
 #include "common/logging.h"
-#include "enet/enet.h"
 #include "network/packet.h"
 #include "network/room.h"
+#include "network/room_enet.h"
 #include "network/verify_user.h"
 
 namespace Network {
@@ -278,8 +278,10 @@ void Room::RoomImpl::StartLoop() {
                 case ENET_EVENT_TYPE_DISCONNECT:
                     HandleClientDisconnection(event.peer);
                     break;
-                case ENET_EVENT_TYPE_NONE:
                 case ENET_EVENT_TYPE_CONNECT:
+                    LOG_INFO(Network, "Room server negotiated ENet MTU: {} bytes", event.peer->mtu);
+                    break;
+                case ENET_EVENT_TYPE_NONE:
                     break;
                 }
             }
@@ -1061,7 +1063,7 @@ bool Room::Create(const std::string& name, const std::string& description,
 
     // In order to send the room is full message to the connecting client, we need to leave one
     // slot open so enet won't reject the incoming connection without telling us
-    room_impl->server = enet_host_create(&address, max_connections + 1, NumChannels, 0, 0);
+    room_impl->server = CreateRoomHost(&address, max_connections + 1);
     if (!room_impl->server) {
         return false;
     }

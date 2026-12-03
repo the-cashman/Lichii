@@ -24,6 +24,7 @@
 #include "common/fs/fs_util.h"
 #include "common/fs/path_util.h"
 #include "common/logging.h"
+#include "common/nextendo.h"
 #include "common/settings.h"
 #include "common/time_zone.h"
 
@@ -497,7 +498,18 @@ void SetConfiguringGlobal(bool is_global) {
     configuring_global = is_global;
 }
 
+bool OnlineSpeedLocked() {
+    return Common::Nextendo::GameSpeedLocked();
+}
+
+bool SpeedLimitEnabled() {
+    return OnlineSpeedLocked() || values.use_speed_limit.GetValue();
+}
+
 u16 SpeedLimit() {
+    if (OnlineSpeedLocked()) {
+        return 100;
+    }
     switch (SpeedMode(values.current_speed_mode)) {
     case SpeedMode::Standard:
         return values.speed_limit.GetValue();
@@ -512,7 +524,16 @@ u16 SpeedLimit() {
     return 100;
 }
 
+void SetSpeedLimitEnabled(bool enabled) {
+    if (!OnlineSpeedLocked()) {
+        values.use_speed_limit.SetValue(enabled);
+    }
+}
+
 void SetSpeedMode(const SpeedMode& mode) {
+    if (OnlineSpeedLocked()) {
+        return;
+    }
     values.current_speed_mode.SetValue(mode);
 
     switch (mode) {
@@ -527,7 +548,7 @@ void SetSpeedMode(const SpeedMode& mode) {
 }
 
 void ToggleStandardMode() {
-    values.use_speed_limit.SetValue(!values.use_speed_limit.GetValue());
+    SetSpeedLimitEnabled(!SpeedLimitEnabled());
     SetSpeedMode(SpeedMode::Standard);
 }
 
@@ -543,6 +564,18 @@ void ToggleSlowMode() {
         SetSpeedMode(SpeedMode::Slow);
     else
         SetSpeedMode(SpeedMode::Standard);
+}
+
+CpuClock GuestCpuClock() {
+    return Common::Nextendo::GameOnlineEnabled() ? CpuClock::Normal : values.cpu_clock.GetValue();
+}
+
+bool SyncCoreSpeedEnabled() {
+    return !Common::Nextendo::GameOnlineEnabled() && values.sync_core_speed.GetValue();
+}
+
+FramePacingMode HostFramePacingMode() {
+    return OnlineSpeedLocked() ? FramePacingMode::Target_Auto : values.frame_pacing_mode.GetValue();
 }
 
 bool IsOpenGL() {

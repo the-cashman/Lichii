@@ -5,12 +5,15 @@
 
 #include <functional>
 
+#include <QCoreApplication>
 #include <QMenu>
 
 /// The frame generation chip's menu, where FlyHigh's own entry ends in a settings icon that opens its
 /// settings. The entry stays an ordinary action drawn by the menu; the icon is drawn over its right
 /// end the way the menu draws an item, and hovered and clicked apart from the rest of the entry.
 class FlyHighTypeMenu : public QMenu {
+    Q_DECLARE_TR_FUNCTIONS(FlyHighTypeMenu)
+
 public:
     /// `action` is FlyHigh's entry, already added; `on_configure` runs once the menu has closed.
     void SetGear(QAction* action, std::function<void()> on_configure);

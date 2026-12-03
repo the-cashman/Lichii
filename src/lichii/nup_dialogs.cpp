@@ -7,6 +7,7 @@
 #include <QButtonGroup>
 #include <QCheckBox>
 #include <QCloseEvent>
+#include <QCoreApplication>
 #include <QDragEnterEvent>
 #include <QDropEvent>
 #include <QFileDialog>
@@ -670,6 +671,8 @@ private:
 };
 
 class CropDialog final : public ArchiveCardDialog {
+    Q_DECLARE_TR_FUNCTIONS(CropDialog)
+
 public:
     CropDialog(const QImage& image, QWidget* parent)
         : ArchiveCardDialog(tr("Crop icon"), 520, parent) {

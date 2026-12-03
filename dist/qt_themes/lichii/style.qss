@@ -560,12 +560,13 @@ QAbstractSpinBox::down-button {
     background: transparent;
 }
 
-QAbstractSpinBox::up-button {
+/* Arrows only: a positioned button leaves a NoButtons spin box's line edit 1 px wide. */
+QAbstractSpinBox[buttonSymbols="UpDownArrows"]::up-button {
     subcontrol-position: top right;
     margin: 4px 6px 0 0;
 }
 
-QAbstractSpinBox::down-button {
+QAbstractSpinBox[buttonSymbols="UpDownArrows"]::down-button {
     subcontrol-position: bottom right;
     margin: 0 6px 4px 0;
 }

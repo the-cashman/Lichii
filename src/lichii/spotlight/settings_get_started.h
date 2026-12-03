@@ -9,6 +9,8 @@
 #include <QList>
 #include <QStringList>
 
+#include "lichii/spotlight/dither.h"
+
 class QLabel;
 class QVBoxLayout;
 
@@ -78,6 +80,7 @@ private:
     Setup setup;
     QList<Step*> steps;
     Progress* progress;
+    DitheredBackdrop backdrop{this};
     QLabel* counter;
     QLabel* title;
     QLabel* description;

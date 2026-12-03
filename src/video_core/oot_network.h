@@ -72,6 +72,28 @@ struct BypassState {
     std::atomic<u64> after_network{};
 };
 
+/// Whether a temporal upscale ran on this frame or the one before it, last_frame 0 meaning it never
+/// ran. The network is not bypassed while the upscaler really produces frames: a device or a scene
+/// where it declines keeps the bypass and the frames that saves.
+[[nodiscard]] constexpr bool UpscaleRanRecently(bool enabled, bool available, bool failed,
+                                                u64 last_frame, u64 frame) noexcept {
+    return enabled && available && !failed && last_frame != 0 && last_frame + 1 >= frame;
+}
+
+/// Whether a frame no temporal upscale ran on may still take the bypass. Only while the upscaler is
+/// parked: the guest's network dispatch is the only way back to it, so skipping that too would end
+/// its attempts for good.
+[[nodiscard]] constexpr bool BypassWhileParked(u64 retry_frame, u64 frame) noexcept {
+    return retry_frame != 0 && frame < retry_frame;
+}
+
+/// Whether a frame may take the bypass. Without temporal upscaling the bypass is the whole feature
+/// (No sharpening), so it always applies; with it, the upscaler is only reached through the dispatch
+/// the bypass skips, so the bypass waits for a park and the network runs otherwise.
+[[nodiscard]] constexpr bool BypassOotNetworkNow(bool temporal, u64 retry_frame, u64 frame) noexcept {
+    return !temporal || BypassWhileParked(retry_frame, frame);
+}
+
 /// Whether a B10G11R11 draw can hold the image the output pass shows: it has the size of the
 /// output pass's input and is not its output. The latest such draw before the output pass is the
 /// tonemap, whichever shader draws it, because it comes after the scene draws into the input.

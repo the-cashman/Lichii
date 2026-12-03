@@ -1294,11 +1294,18 @@ bool IsDockedMode();
 float Volume();
 
 // speed limit ops
+constexpr u32 OnlineFrameRate = 60;
+bool OnlineSpeedLocked();
+bool SpeedLimitEnabled();
 u16 SpeedLimit();
+void SetSpeedLimitEnabled(bool enabled);
 void SetSpeedMode(const SpeedMode &mode);
 void ToggleStandardMode();
 void ToggleTurboMode();
 void ToggleSlowMode();
+CpuClock GuestCpuClock();
+bool SyncCoreSpeedEnabled();
+FramePacingMode HostFramePacingMode();
 
 std::string GetTimeZoneString(TimeZone time_zone);
 

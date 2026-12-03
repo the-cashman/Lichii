@@ -1281,7 +1281,8 @@ void ManualContentProvider::AddEntryWithVersion(TitleType title_type, ContentRec
 }
 
 bool ManualContentProvider::AddEntriesFromContainer(VirtualFile file, bool only_content,
-                                                    std::optional<u64> base_program_id) {
+                                                    std::optional<u64> base_program_id,
+                                                    const ScanObserver* observer) {
     if (NupContainer::IsNupFile(file)) {
         // A NUP holds loose trees: its add-ons are served as decrypted add-on NCAs, newest
         // version per title (as in Eglantine-Community/Eglantine#724). Its updates are left to
@@ -1314,8 +1315,12 @@ bool ManualContentProvider::AddEntriesFromContainer(VirtualFile file, bool only_
                 LOG_WARNING(Loader, "NUP add-on {:016X} has no RomFS", title_id);
                 continue;
             }
-            AddEntry(TitleType::AOC, ContentRecordType::Data, title_id,
-                     BuildAddOnContentNca(title_id, romfs));
+            auto content = BuildAddOnContentNca(title_id, romfs);
+            AddEntry(TitleType::AOC, ContentRecordType::Data, title_id, content);
+            if (observer && observer->entry) {
+                observer->entry(TitleType::AOC, ContentRecordType::Data, title_id, 0, {},
+                                content);
+            }
             added = true;
         }
         return added;
@@ -1326,15 +1331,28 @@ bool ManualContentProvider::AddEntriesFromContainer(VirtualFile file, bool only_
         return false;
     }
 
+    if (observer && observer->ticket && !nsp->IsExtractedType()) {
+        for (const auto& entry : nsp->GetFiles()) {
+            if (entry && entry->GetExtension() == "tik") {
+                observer->ticket(entry);
+            }
+        }
+    }
+
     return ForEachContainerEntry(
         nsp, only_content, base_program_id,
-        [this](TitleType title_type, ContentRecordType content_type, u64 title_id,
-               const VirtualFile& entry_file, u32 version, const std::string& version_string) {
+        [this, observer](TitleType title_type, ContentRecordType content_type, u64 title_id,
+                         const VirtualFile& entry_file, u32 version,
+                         const std::string& version_string) {
             if (title_type == TitleType::Update) {
                 AddEntryWithVersion(title_type, content_type, title_id, version, version_string,
                                     entry_file);
             } else {
                 AddEntry(title_type, content_type, title_id, entry_file);
+            }
+            if (observer && observer->entry) {
+                observer->entry(title_type, content_type, title_id, version, version_string,
+                                entry_file);
             }
         });
 }

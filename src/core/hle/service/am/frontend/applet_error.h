@@ -5,7 +5,7 @@
 
 #pragma once
 
-#include "core/hle/result.h"
+#include "core/frontend/applets/error.h"
 #include "core/hle/service/am/frontend/applets.h"
 
 namespace Core {
@@ -43,7 +43,7 @@ private:
     union ErrorArguments;
 
     const Core::Frontend::ErrorApplet& frontend;
-    Result error_code = ResultSuccess;
+    Core::Frontend::ErrorCode error_code = Core::Frontend::ErrorCode::FromResult(ResultSuccess);
     ErrorAppletMode mode = ErrorAppletMode::ShowError;
     std::unique_ptr<ErrorArguments> args;
 

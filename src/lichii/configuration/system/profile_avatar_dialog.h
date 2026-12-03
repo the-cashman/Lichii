@@ -4,6 +4,7 @@
 #pragma once
 
 #include <vector>
+#include <QCoreApplication>
 #include <QDialog>
 #include "lichii/spotlight/dialog.h"
 
@@ -11,6 +12,8 @@ class QListWidget;
 class QToolButton;
 
 class ProfileAvatarDialog : public Spotlight::Dialog {
+    Q_DECLARE_TR_FUNCTIONS(ProfileAvatarDialog)
+
 public:
     explicit ProfileAvatarDialog(QWidget* parent);
     ~ProfileAvatarDialog();

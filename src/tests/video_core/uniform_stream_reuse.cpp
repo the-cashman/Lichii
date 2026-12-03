@@ -167,3 +167,29 @@ TEST_CASE("Uniform stream reuse: a slot whose bytes change every bind skips the 
     bind();
     Check(runtime.allocations.size() == before + 1, "a streak survived a reused bind");
 }
+
+TEST_CASE("Uniform stream reuse: direct uploads preserve keeps and exit the cooldown",
+          "[video_core]") {
+    using Reuse = VideoCommon::UniformStreamReuse<Runtime::StreamUniformRef>;
+    Memory memory;
+    Runtime runtime;
+    VideoCommon::ResetUniformStreamReuse<Runtime>();
+    constexpr u64 address = 128;
+    constexpr u32 size = 256;
+    const auto bind = [&] {
+        Check(VideoCommon::BindSmallUniformReusing(runtime, memory, 2, 3, 3, address, size, false),
+              "valid small uniform rejected");
+        CheckBound(runtime, memory, address, size);
+        Check(VideoCommon::RebindKeptUniform(runtime, 2, 3, address, size),
+              "direct upload did not leave a keep");
+        CheckBound(runtime, memory, address, size);
+    };
+    constexpr size_t uploads = Reuse::MissStreak + Reuse::DirectBinds;
+    for (size_t i = 0; i < uploads; ++i) {
+        memory.bytes[address + size - 1] = static_cast<u8>(i + 1);
+        bind();
+    }
+    Check(runtime.allocations.size() == uploads, "changed bytes reused a previous allocation");
+    bind();
+    Check(runtime.allocations.size() == uploads, "last direct upload did not leave a snapshot");
+}

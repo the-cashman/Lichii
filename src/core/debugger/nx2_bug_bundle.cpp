@@ -24,6 +24,7 @@
 #include "common/settings.h"
 #include "core/core.h"
 #include "core/debugger/nx2_bug_bundle.h"
+#include "core/debugger/nx2_bug_bundle_order.h"
 #include "core/debugger/nx2_debug_tools.h"
 #include "core/debugger/nx2_zip.h"
 #include "core/file_sys/control_metadata.h"
@@ -383,7 +384,8 @@ BugBundle::Result BugBundle::Write(std::string_view description) {
                            {"bytes", bytes},
                            {"reason", "size limit"}});
     };
-    /// Adds the files in order while they fit; the rest are listed as dropped.
+    /// Adds every file that fits in the room left, in the given order; the rest are listed as
+    /// dropped. A file too big for the room does not keep the smaller ones behind it out.
     const auto add_group = [&](std::string_view what,
                                const std::vector<std::pair<std::string, std::filesystem::path>>& files,
                                bool compress) {
@@ -391,7 +393,7 @@ BugBundle::Result BugBundle::Write(std::string_view description) {
         u64 left_bytes = 0;
         for (const auto& [name, path] : files) {
             const std::vector<u8> data = ReadFile(path);
-            if (left != 0 || !add(name, data, compress)) {
+            if (!add(name, data, compress)) {
                 ++left;
                 left_bytes += data.size();
             }
@@ -413,6 +415,7 @@ BugBundle::Result BugBundle::Write(std::string_view description) {
     json frame = {{"captured", false}, {"error", frame_error}};
     std::map<std::string, std::vector<std::pair<std::string, std::filesystem::path>>, std::less<>>
         images;
+    std::vector<u32> sampled_pass;
     if (frame_error.empty() && std::filesystem::exists(frame_dir / "manifest.jsonl")) {
         frame = {{"captured", true}, {"error", ""}, {"preview_max", 512}, {"preview", "jpeg"}};
         std::ifstream manifest{frame_dir / "manifest.jsonl"};
@@ -433,8 +436,23 @@ BugBundle::Result BugBundle::Write(std::string_view description) {
                 }
             } else if (entry.contains("preview") && entry["preview"].is_string()) {
                 const std::string preview = entry["preview"].get<std::string>();
+                if (kind == "sampled") {
+                    sampled_pass.push_back(entry.value("pass", BUNDLE_NO_PASS));
+                }
                 images[kind].emplace_back("frame/" + preview, frame_dir / preview);
             }
+        }
+        // Nearest the present first, one image from every pass before any pass gets a second, so a
+        // bundle cut short keeps a sample of each pass instead of only the earliest ones.
+        auto& sampled = images["sampled"];
+        if (sampled.size() == sampled_pass.size() && sampled.size() > 1) {
+            const std::vector<u32> order = PresentFirstOrder(sampled_pass);
+            std::vector<std::pair<std::string, std::filesystem::path>> ordered;
+            ordered.reserve(sampled.size());
+            for (const u32 slot : order) {
+                ordered.push_back(std::move(sampled[slot]));
+            }
+            sampled = std::move(ordered);
         }
         add("frame/manifest.jsonl", ReadFile(frame_dir / "manifest.jsonl"), true);
         if (std::filesystem::exists(frame_dir / "shaders" / "shaders.jsonl")) {

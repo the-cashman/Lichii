@@ -21,6 +21,8 @@ public:
     static constexpr int HeaderOverlap = 36;
 
     void UpdateIconSize();
+    /// Keeps a row under small tiles for the library folder badge. Call UpdateIconSize after.
+    void SetFolderRow(bool shown);
 
     QModelIndex indexAt(const QPoint& point) const override;
 

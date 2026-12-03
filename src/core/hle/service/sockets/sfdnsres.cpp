@@ -110,12 +110,13 @@ static bool IsBlockedHost(const std::string& host) {
         [&host](const std::string& domain) { return host.find(domain) != std::string::npos; });
 }
 
-static void RememberRedirectedHost(const std::vector<Network::AddrInfo>& addresses,
-                                   const std::string& host) {
+static void RememberNextendoAddresses(const std::vector<Network::AddrInfo>& addresses,
+                                      const std::string& host, u64 program_id, bool redirected) {
     for (const auto& addrinfo : addresses) {
-        if (addrinfo.addr.family == Network::Domain::INET) {
+        if (redirected && addrinfo.addr.family == Network::Domain::INET) {
             Nextendo::RememberHost(Network::IPv4AddressToString(addrinfo.addr.ip), host);
         }
+        Nextendo::RememberProviderAddress(addrinfo.addr, host, program_id, redirected);
     }
 }
 
@@ -232,9 +233,7 @@ static std::pair<u32, GetAddrInfoError> GetHostByNameRequestImpl(HLERequestConte
 
     auto res_v = Network::GetAddressInfo(redirect.value_or(host), /*service*/ std::nullopt);
     if (auto* res = std::get_if<std::vector<Network::AddrInfo>>(&res_v)) {
-        if (redirect) {
-            RememberRedirectedHost(*res, host);
-        }
+        RememberNextendoAddresses(*res, host, program_id, redirect.has_value());
         const std::vector<u8> data = SerializeAddrInfoAsHostEnt(*res, host);
         const u32 data_size = u32(data.size());
         ctx.WriteBuffer(data, 0);
@@ -438,9 +437,7 @@ static std::pair<u32, GetAddrInfoError> GetAddrInfoRequestImpl(HLERequestContext
 
     auto res_v = Network::GetAddressInfo(redirect.value_or(host), service, family);
     if (auto* res = std::get_if<std::vector<Network::AddrInfo>>(&res_v)) {
-        if (redirect) {
-            RememberRedirectedHost(*res, host);
-        }
+        RememberNextendoAddresses(*res, host, program_id, redirect.has_value());
         const std::vector<u8> data = SerializeAddrInfo(*res, host);
         const u32 data_size = u32(data.size());
         ctx.WriteBuffer(data, 0);

@@ -21,10 +21,16 @@
 #include <QPushButton>
 #include <QScreen>
 #include <QStyle>
+#include <QTimer>
 #include <QWindow>
 
 #include "lichii/spotlight/theme.h"
 #include "lichii/spotlight/widgets.h"
+
+#ifdef _WIN32
+#include <QOperatingSystemVersion>
+#include <qt_windows.h>
+#endif
 
 namespace Spotlight {
 
@@ -735,25 +741,138 @@ private:
     void Update() {
         if (window->windowState() & (Qt::WindowMaximized | Qt::WindowFullScreen)) {
             window->clearMask();
+            window->setProperty(WindowCornerRadiusProperty, 0);
             return;
         }
         QPainterPath path;
         path.addRoundedRect(QRectF(window->rect()), Radius::Tile, Radius::Tile);
         window->setMask(QRegion(path.toFillPolygon().toPolygon()));
+        window->setProperty(WindowCornerRadiusProperty, Radius::Tile);
     }
 
     QWidget* window;
 };
 
+#ifdef _WIN32
+// Clips a window to the rounded corners Windows 11 draws, on Windows 10, which leaves windows
+// square. A per-pixel translucent window would smooth the edge, but the main window hosts the
+// game's Vulkan surface and would repaint through UpdateLayeredWindow, so this sets a window
+// region, in window coordinates, which also holds for the main window's native frame. A region has
+// hard edges; FrameEdges' antialiased outline runs along it.
+class NativeWindowCorners final : public QObject {
+public:
+    explicit NativeWindowCorners(QWidget* window_) : QObject(window_), window(window_) {
+        window->installEventFilter(this);
+        Update();
+    }
+
+protected:
+    bool eventFilter(QObject*, QEvent* event) override {
+        switch (event->type()) {
+        case QEvent::Move:
+        case QEvent::Resize:
+        case QEvent::WindowStateChange:
+        case QEvent::WinIdChange:
+        case QEvent::Show:
+            Update();
+            break;
+#if QT_VERSION >= QT_VERSION_CHECK(6, 6, 0)
+        case QEvent::DevicePixelRatioChange:
+#endif
+        case QEvent::ScreenChangeInternal:
+            // A scale change resizes the native window without a logical Resize. Look once the
+            // system has moved it to the size the new DPI suggests.
+            QTimer::singleShot(0, this, [this] { Update(); });
+            break;
+        default:
+            break;
+        }
+        return false;
+    }
+
+private:
+    // Windows 11's corner radius.
+    static constexpr int CornerRadius = 8;
+
+    // Snapped windows, like maximized ones, stay square.
+    static bool Arranged(HWND hwnd) {
+        using IsWindowArranged = BOOL(WINAPI*)(HWND);
+        static const auto is_arranged = reinterpret_cast<IsWindowArranged>(
+            GetProcAddress(GetModuleHandleW(L"user32.dll"), "IsWindowArranged"));
+        return is_arranged != nullptr && is_arranged(hwnd);
+    }
+
+    void Update() {
+        const auto hwnd = reinterpret_cast<HWND>(window->internalWinId());
+        RECT bounds{};
+        if (hwnd == nullptr || IsIconic(hwnd) || !GetWindowRect(hwnd, &bounds)) {
+            return;
+        }
+        const bool square = IsZoomed(hwnd) || window->isFullScreen() ||
+                            window->property(BorderlessFullscreenProperty).toBool() ||
+                            Arranged(hwnd);
+        const UINT dpi = GetDpiForWindow(hwnd);
+        if (dpi == 0) {
+            return;
+        }
+        const int diameter = square ? 0 : MulDiv(2 * CornerRadius, dpi, 96);
+        const QSize size(bounds.right - bounds.left, bounds.bottom - bounds.top);
+        if (hwnd == shaped_window && size == shaped_size && diameter == shaped_diameter) {
+            return;
+        }
+        const HRGN region = square ? nullptr
+                                   : CreateRoundRectRgn(0, 0, size.width() + 1, size.height() + 1,
+                                                        diameter, diameter);
+        if (!square && region == nullptr) {
+            return;
+        }
+        // The system owns the region once it is set.
+        if (!SetWindowRgn(hwnd, region, TRUE)) {
+            if (region != nullptr) {
+                DeleteObject(region);
+            }
+            return;
+        }
+        shaped_window = hwnd;
+        shaped_size = size;
+        shaped_diameter = diameter;
+        window->setProperty(WindowCornerRadiusProperty, square ? 0 : CornerRadius);
+    }
+
+    QWidget* window;
+    HWND shaped_window = nullptr;
+    QSize shaped_size;
+    int shaped_diameter = -1;
+};
+#endif
+
 } // namespace
 
+bool SystemRoundsWindows() {
+#ifdef _WIN32
+    static const bool rounds =
+        QOperatingSystemVersion::current() >=
+        QOperatingSystemVersion(QOperatingSystemVersion::Windows, 10, 0, 22000);
+    return rounds;
+#else
+    return false;
+#endif
+}
+
 void RoundWindowCorners(QWidget* window) {
+    if (window->findChild<QObject*>(QStringLiteral("windowCorners"), Qt::FindDirectChildrenOnly)) {
+        return;
+    }
 #ifdef _WIN32
     // Windows 11 rounds the window itself (DWMWA_WINDOW_CORNER_PREFERENCE).
-    static_cast<void>(window);
+    if (SystemRoundsWindows()) {
+        return;
+    }
+    auto* corners = new NativeWindowCorners(window);
 #else
-    new WindowCorners(window);
+    auto* corners = new WindowCorners(window);
 #endif
+    corners->setObjectName(QStringLiteral("windowCorners"));
 }
 
 Dialog::Dialog(QWidget* parent, Qt::WindowFlags flags) : QDialog(parent, flags) {

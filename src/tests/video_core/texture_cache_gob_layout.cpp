@@ -118,11 +118,52 @@ struct TestImage : VideoCommon::ImageBase {
         REQUIRE(dest.size() >= gpu_bytes.size());
         std::ranges::copy(gpu_bytes, dest.begin());
     }
-    void UploadMemory(const TestAsyncBuffer&, std::span<const VideoCommon::BufferImageCopy>) {
+    void UploadMemory(const TestAsyncBuffer& map,
+                      std::span<const VideoCommon::BufferImageCopy> copies) {
         if (runtime == nullptr || !runtime->allow_cpu_uploads) {
             FAIL("Unexpected CPU decode upload");
         }
+        if (True(flags & VideoCommon::ImageFlagBits::SparseTiles)) {
+            constexpr u32 bytes_per_texel = 4;
+            gpu_bytes.resize(info.size.width * info.size.height * bytes_per_texel);
+            for (const auto& copy : copies) {
+                for (u32 y = 0; y < copy.image_extent.height; ++y) {
+                    const auto src =
+                        copy.buffer_offset + y * copy.buffer_row_length * bytes_per_texel;
+                    const auto dst =
+                        ((copy.image_offset.y + y) * info.size.width + copy.image_offset.x) *
+                        bytes_per_texel;
+                    std::ranges::copy(
+                        map.mapped_span.subspan(src, copy.image_extent.width * bytes_per_texel),
+                        gpu_bytes.begin() + dst);
+                }
+            }
+        }
         runtime->uploaded.push_back(gpu_addr);
+    }
+    bool BindTiles(std::span<const VideoCommon::LevelRect>) {
+        ++tile_bind_attempts;
+        return !std::exchange(refuse_next_tile_bind, false);
+    }
+    bool BackTilesWhole() {
+        if (!BindTiles({})) {
+            return false;
+        }
+        shares_zero_tile = false;
+        std::ranges::fill(gpu_bytes, 0);
+        return true;
+    }
+    bool SparseTilesShareZeroBlock() const {
+        return shares_zero_tile;
+    }
+    u32 SparseTileWidth() const {
+        return 16;
+    }
+    u32 SparseTileHeight() const {
+        return 8;
+    }
+    s32 SparseTailLevel() const {
+        return info.resources.levels;
     }
     bool ScaleUp(bool = false) {
         return false;
@@ -134,6 +175,9 @@ struct TestImage : VideoCommon::ImageBase {
     u64 allocation_tick{};
     std::vector<u8> gpu_bytes;
     std::shared_ptr<int> lifetime;
+    u32 tile_bind_attempts{};
+    bool refuse_next_tile_bind{};
+    bool shares_zero_tile{};
 };
 
 struct TestImageView : VideoCommon::ImageViewBase {
@@ -268,6 +312,14 @@ struct TextureCacheTestAccess {
         return cache.slot_images[id];
     }
     template <class C>
+    static void PrepareRead(C& cache, ImageId id) {
+        cache.PrepareImage(id, false, false);
+    }
+    template <class C>
+    static void PrepareWrite(C& cache, ImageId id) {
+        cache.PrepareImage(id, true, false);
+    }
+    template <class C>
     static void ScheduleDecode(C& cache, ImageId id, size_t bytes) {
         cache.slot_images[id].flags |= ImageFlagBits::IsDecoding;
         cache.slot_images[id].flags &= ~ImageFlagBits::CpuModified;
@@ -397,6 +449,121 @@ struct Fixture {
 };
 
 } // namespace
+
+TEST_CASE("A refused sparse tile bind leaves the upload pending for read-only preparation",
+          "[video_core][texture_cache][sparse_tile_retry]") {
+    using VideoCommon::ImageFlagBits;
+    constexpr GPUVAddr gpu_addr = 0x100000;
+    constexpr DAddr cpu_addr = 0x10000;
+    constexpr size_t gob_bytes = 512;
+    Fixture f;
+    auto& cache = *f.cache;
+    auto info = MakeInfo();
+    info.size = {32, 8, 1};
+    f.runtime.allow_cpu_uploads = true;
+    const auto id = Access::Insert(cache, info, gpu_addr, cpu_addr);
+    auto& image = Access::Image(cache, id);
+    image.flags |= ImageFlagBits::SparseTiles | ImageFlagBits::Unbacked;
+    cache.MarkStorageWrite(Access::View(cache, id));
+    REQUIRE(image.storage_written_levels == 1);
+    bool write_second_tile = false;
+    bool discover_all = false;
+    SECTION("The next prepare retries without a guest write") {}
+    SECTION("A disjoint guest write does not replace the pending range") {
+        write_second_tile = true;
+    }
+    SECTION("Full discovery reruns instead of saving the first discovery's ranges") {
+        discover_all = true;
+        write_second_tile = true;
+    }
+    if (discover_all) {
+        Tegra::Nx2SparseRegionCreated(gpu_addr, image.guest_size_bytes, gob_bytes);
+    } else {
+        image.flags &= ~ImageFlagBits::CpuModified;
+    }
+    SCOPE_EXIT {
+        if (discover_all) {
+            Tegra::Nx2SparseRegionDestroyed(gpu_addr);
+        }
+    };
+    const auto write = [&](size_t tile, u8 value) {
+        const size_t offset = tile * gob_bytes;
+        f.bytes[offset] = value;
+        if (discover_all) {
+            Tegra::Nx2SparseBlockWritten(gpu_addr, tile);
+        }
+        cache.WriteMemory(cpu_addr + offset, 1);
+    };
+    write(0, 0x11);
+    image.refuse_next_tile_bind = true;
+    Access::PrepareRead(cache, id);
+    REQUIRE(image.tile_bind_attempts == 1);
+    CHECK(f.runtime.uploaded.empty());
+    CHECK(True(image.flags & ImageFlagBits::CpuModified));
+    CHECK(image.load_tick == 0);
+    CHECK(image.storage_written_levels == 1);
+    if (discover_all) {
+        CHECK(image.dirty_ranges.empty());
+    } else {
+        CHECK(image.dirty_ranges == std::vector<std::pair<u64, u64>>{{0, 1}});
+    }
+
+    if (write_second_tile) {
+        write(1, 0x22);
+    }
+    Access::PrepareRead(cache, id);
+    CHECK(image.tile_bind_attempts == 2);
+    CHECK_FALSE(True(image.flags & ImageFlagBits::CpuModified));
+    CHECK(image.dirty_ranges.empty());
+    CHECK(image.load_tick == 1);
+    CHECK(image.storage_written_levels == 0);
+    REQUIRE(f.runtime.uploaded == std::vector<GPUVAddr>{gpu_addr});
+    CHECK(image.gpu_bytes.at(0) == 0x11);
+    CHECK(image.gpu_bytes.at(16 * 4) == (write_second_tile ? 0x22 : 0));
+}
+
+TEST_CASE("A successful sparse reload while preparing a GPU write consumes the pending upload",
+          "[video_core][texture_cache][sparse_tile_retry]") {
+    using VideoCommon::ImageFlagBits;
+    constexpr GPUVAddr gpu_addr = 0x100000;
+    constexpr DAddr cpu_addr = 0x10000;
+    constexpr size_t gob_bytes = 512;
+    Fixture f;
+    auto& cache = *f.cache;
+    auto info = MakeInfo();
+    info.size = {32, 8, 1};
+    f.runtime.allow_cpu_uploads = true;
+    const auto id = Access::Insert(cache, info, gpu_addr, cpu_addr);
+    auto& image = Access::Image(cache, id);
+    image.flags |= ImageFlagBits::SparseTiles | ImageFlagBits::Unbacked;
+    image.flags &= ~ImageFlagBits::CpuModified;
+    image.shares_zero_tile = true;
+    cache.MarkStorageWrite(Access::View(cache, id));
+    REQUIRE(image.storage_written_levels == 1);
+    Tegra::Nx2SparseRegionCreated(gpu_addr, image.guest_size_bytes, gob_bytes);
+    SCOPE_EXIT { Tegra::Nx2SparseRegionDestroyed(gpu_addr); };
+    Tegra::Nx2SparseBlockWritten(gpu_addr, 0);
+    f.bytes[0] = 0x11;
+    cache.WriteMemory(cpu_addr, 1);
+
+    image.refuse_next_tile_bind = true;
+    Access::PrepareWrite(cache, id);
+    REQUIRE_FALSE(image.shares_zero_tile);
+    REQUIRE(image.tile_bind_attempts == 3);
+    REQUIRE(f.runtime.uploaded == std::vector<GPUVAddr>{gpu_addr});
+    REQUIRE(image.gpu_bytes.at(0) == 0x11);
+    CHECK_FALSE(True(image.flags & ImageFlagBits::CpuModified));
+    CHECK(True(image.flags & ImageFlagBits::GpuModified));
+    CHECK(image.dirty_ranges.empty());
+    CHECK(image.load_tick == 1);
+    CHECK(image.storage_written_levels == 0);
+
+    image.gpu_bytes.at(0) = 0x33;
+    Access::PrepareRead(cache, id);
+    CHECK(image.tile_bind_attempts == 3);
+    CHECK(f.runtime.uploaded == std::vector<GPUVAddr>{gpu_addr});
+    CHECK(image.gpu_bytes.at(0) == 0x33);
+}
 
 TEST_CASE("Async texture allocation failure retires without uploading",
           "[video_core][texture_cache][async_decode_oom]") {

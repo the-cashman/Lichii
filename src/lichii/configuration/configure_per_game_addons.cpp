@@ -77,8 +77,6 @@ ConfigurePerGameAddons::ConfigurePerGameAddons(Core::System& system_, QWidget* p
 
     connect(item_model, &QStandardItemModel::itemChanged, this,
             &ConfigurePerGameAddons::OnItemChanged);
-    connect(item_model, &QStandardItemModel::itemChanged,
-            [] { UISettings::values.is_game_list_reload_pending.exchange(true); });
 
     connect(ui->folder, &QAbstractButton::clicked, this, &ConfigurePerGameAddons::InstallModFolder);
     connect(ui->zip, &QAbstractButton::clicked, this, &ConfigurePerGameAddons::InstallModZip);
@@ -128,10 +126,16 @@ void ConfigurePerGameAddons::ApplyConfiguration() {
     disabled_addons = FileSys::StoredDisabledAddons(title_id, std::move(disabled_addons));
 
     std::sort(disabled_addons.begin(), disabled_addons.end());
-    if (disabled_addons.empty()) {
-        Settings::values.disabled_addons.erase(title_id);
-    } else {
-        Settings::values.disabled_addons[title_id] = disabled_addons;
+    auto& stored = Settings::values.disabled_addons;
+    const auto previous = stored.find(title_id);
+    if (previous == stored.end() ? !disabled_addons.empty()
+                                 : previous->second != disabled_addons) {
+        if (disabled_addons.empty()) {
+            stored.erase(previous);
+        } else {
+            stored[title_id] = std::move(disabled_addons);
+        }
+        UISettings::values.is_game_list_reload_pending = true;
     }
     const QSignalBlocker block(item_model);
     for (const auto& row : list_items) {

@@ -169,7 +169,7 @@
         <bool>false</bool>
        </property>
        <property name="kind" stdset="0">
-        <string>ghost</string>
+        <string notr="true">ghost</string>
        </property>
       </widget>
      </item>

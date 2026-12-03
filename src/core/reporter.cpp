@@ -19,6 +19,7 @@
 #include "common/settings.h"
 #include "core/arm/arm_interface.h"
 #include "core/core.h"
+#include "core/frontend/applets/error.h"
 #include "core/hle/ipc.h"
 #include "core/hle/kernel/k_page_table.h"
 #include "core/hle/kernel/k_process.h"
@@ -68,16 +69,18 @@ json GetLichiiVersionData() {
     };
 }
 
-json GetReportCommonData(u64 title_id, Result result, const std::string& timestamp,
+json GetReportCommonData(u64 title_id, std::optional<Result> result, const std::string& timestamp,
                          std::optional<u128> user_id = {}) {
     auto out = json{
         {"title_id", fmt::format("{:016X}", title_id)},
-        {"result_raw", fmt::format("{:08X}", result.raw)},
-        {"result_module", fmt::format("{:08X}", static_cast<u32>(result.GetModule()))},
-        {"result_description", fmt::format("{:08X}", result.GetDescription())},
         {"timestamp", timestamp},
     };
 
+    if (result) {
+        out["result_raw"] = fmt::format("{:08X}", result->raw);
+        out["result_module"] = fmt::format("{:08X}", static_cast<u32>(result->GetModule()));
+        out["result_description"] = fmt::format("{:08X}", result->GetDescription());
+    }
     if (user_id.has_value()) {
         out["user_id"] = fmt::format("{:016X}{:016X}", (*user_id)[1], (*user_id)[0]);
     }
@@ -314,7 +317,7 @@ void Reporter::SavePlayReport(PlayReportType type, u64 title_id,
     SaveToFile(out, GetPath("play_report", title_id, timestamp));
 }
 
-void Reporter::SaveErrorReport(u64 title_id, Result result,
+void Reporter::SaveErrorReport(u64 title_id, const Frontend::ErrorCode& error,
                                const std::optional<std::string>& custom_text_main,
                                const std::optional<std::string>& custom_text_detail) const {
     if (!IsReportingEnabled()) {
@@ -325,7 +328,8 @@ void Reporter::SaveErrorReport(u64 title_id, Result result,
     json out;
 
     out["lichii_version"] = GetLichiiVersionData();
-    out["report_common"] = GetReportCommonData(title_id, result, timestamp);
+    out["report_common"] = GetReportCommonData(title_id, error.result, timestamp);
+    out["error_code"] = {{"category", error.category}, {"number", error.number}};
 
     out["error_custom_text"] = {
         {"main", custom_text_main.value_or("")},

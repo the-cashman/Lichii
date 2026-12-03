@@ -1838,7 +1838,9 @@ std::pair<s32, Errno> BSD_USA::SocketImpl(Domain domain, Type type, Protocol pro
         }
         socket = std::make_shared<Network::ProxySocket>();
     } else {
-        socket = std::make_shared<Network::Socket>();
+        auto host_socket = std::make_shared<Network::Socket>();
+        host_socket->EnableNextendoTracking();
+        socket = std::move(host_socket);
     }
     const Network::Errno init_errno =
         socket->Initialize(Translate(domain), Translate(type), Translate(protocol));

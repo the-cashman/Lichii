@@ -20,36 +20,48 @@ inline constexpr auto LightTheme = "lichii_light";
 
 bool IsLight();
 void SetLight(bool light);
+
+/// How far the background surfaces move away from the look's black or white: below 0 deeper,
+/// 0 the design's own, up to 100 a dark grey (Dark) or a soft grey (Light).
+inline constexpr int MinBackgroundTone = -25;
+inline constexpr int MaxBackgroundTone = 100;
+int BackgroundTone();
+void SetBackgroundTone(int tone);
+
 QString CssColor(const QColor& color);
 QString ResolveStyleSheet(QString sheet);
 
 namespace Color {
 using Source = QColor (*)();
 inline QColor Pick(QRgb dark, QRgb light) { return QColor::fromRgb(IsLight() ? light : dark); }
+/// A background surface, moved by the background tone so the surfaces keep their steps.
+QColor Surface(QRgb dark, QRgb light);
 inline QColor WithAlpha(QColor color, int alpha) {
     color.setAlpha(alpha);
     return color;
 }
-inline QColor Window() { return Pick(0x0b0c10, 0xf6f4f8); }
-inline QColor WindowBottom() { return Pick(0x0d0e14, 0xf6f4f8); }
-inline QColor Scrim() { return Pick(0x090a10, 0xf6f4f8); }
-inline QColor Panel() { return Pick(0x12131a, 0xfdfbfe); }
-inline QColor PanelDeep() { return Pick(0x0f1016, 0xefecf3); }
-inline QColor DialogSolid() { return Pick(0x15161e, 0xfdfbfe); }
-inline QColor Dialog() { return WithAlpha(Pick(0x141620, 0xfdfbfe), IsLight() ? 0xff : 0xf2); }
-inline QColor MenuSurface() { return Pick(0x181a24, 0xfdfbfe); }
+inline QColor Window() { return Surface(0x0b0c10, 0xf6f4f8); }
+inline QColor WindowBottom() { return Surface(0x0d0e14, 0xf6f4f8); }
+inline QColor Scrim() { return Surface(0x090a10, 0xf6f4f8); }
+inline QColor Panel() { return Surface(0x12131a, 0xfdfbfe); }
+inline QColor PanelDeep() { return Surface(0x0f1016, 0xefecf3); }
+inline QColor DialogSolid() { return Surface(0x15161e, 0xfdfbfe); }
+inline QColor Dialog() { return WithAlpha(Surface(0x141620, 0xfdfbfe), IsLight() ? 0xff : 0xf2); }
+inline QColor MenuSurface() { return Surface(0x181a24, 0xfdfbfe); }
 inline QColor MenuPanel() { return WithAlpha(MenuSurface(), 0xfa); }
 inline QColor Popover() { return Dialog(); }
-inline QColor Menu() { return WithAlpha(Pick(0x0e0f14, 0xfdfbfe), 0xf0); }
+inline QColor Menu() { return WithAlpha(Surface(0x0e0f14, 0xfdfbfe), 0xf0); }
 inline QColor Text() { return Pick(0xffffff, 0x211d29); }
 inline QColor Ink(int dark_alpha, int light_alpha = -1) {
     return WithAlpha(Text(), IsLight() && light_alpha >= 0 ? light_alpha : dark_alpha);
 }
+/// Text ink, made stronger as the background tone lifts the surfaces so it stays readable.
+QColor TextInk(int dark_alpha, int light_alpha);
 inline QColor MenuInk() { return Pick(0xf2f3f7, 0x211d29); }
-inline QColor TextSoft() { return Ink(0xb8, 0xd4); }
-inline QColor TextSecondary() { return Ink(0x9e, 0xbf); }
-inline QColor TextMuted() { return Ink(0x8c, 0xa3); }
-inline QColor TextFaint() { return Ink(0x73, 0x91); }
+inline QColor TextSoft() { return TextInk(0xb8, 0xd4); }
+inline QColor TextSecondary() { return TextInk(0x9e, 0xbf); }
+inline QColor TextMuted() { return TextInk(0x8c, 0xa3); }
+inline QColor TextFaint() { return TextInk(0x73, 0x91); }
 inline QColor TextDisabled() { return Ink(0x5c, 0x70); }
 inline QColor InverseInk() { return Pick(0x191a22, 0xffffff); }
 inline QColor InverseHover() { return Pick(0xf2f3f7, 0x3c3547); }
@@ -73,10 +85,10 @@ inline QColor Success() { return Pick(0x7ee2a8, 0x176c46); }
 inline QColor Warning() { return Pick(0xffd37a, 0x795307); }
 inline QColor Info() { return Pick(0x8fb5ff, 0x2858a7); }
 inline QColor Purple() { return Pick(0xc9b3ff, 0x673da3); }
-inline QColor SettingsTop() { return Pick(0x0f1420, 0xf3eef8); }
-inline QColor SettingsBottom() { return Pick(0x171619, 0xf9f6fa); }
-inline QColor SettingsSidebar() { return Pick(0x202125, 0xefebf2); }
-inline QColor SettingsSidebarBottom() { return Pick(0x1e1b1f, 0xe9e4ef); }
+inline QColor SettingsTop() { return Surface(0x0f1420, 0xf3eef8); }
+inline QColor SettingsBottom() { return Surface(0x171619, 0xf9f6fa); }
+inline QColor SettingsSidebar() { return Surface(0x202125, 0xefebf2); }
+inline QColor SettingsSidebarBottom() { return Surface(0x1e1b1f, 0xe9e4ef); }
 inline QColor Destructive() { return Pick(0xff8fae, 0x9a2543); }
 inline QColor DestructiveText() { return Pick(0xffc2d2, 0x85213c); }
 inline QColor WarningText() { return Pick(0xffe7b3, 0x644708); }
@@ -91,6 +103,10 @@ inline QColor Hud() { return WithAlpha(Pick(0x08090d, 0xfdfbfe), IsLight() ? 0xe
 inline QColor HudSolid() { return WithAlpha(Pick(0x08090d, 0xfdfbfe), IsLight() ? 0xf5 : 0xdb); }
 inline QColor DialogScrim() { return QColor(0x07, 0x08, 0x0b, IsLight() ? 0x66 : 0xb8); }
 inline QColor Shadow() { return QColor(0, 0, 0, IsLight() ? 0x40 : 0x73); }
+/// The edge of a frameless window, as faint as the Windows 11 border.
+inline QColor WindowOutline() {
+    return IsLight() ? QColor(0, 0, 0, 0x29) : QColor(0xff, 0xff, 0xff, 0x2e);
+}
 QColor FriendAvatar(quint64 seed);
 } // namespace Color
 

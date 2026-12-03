@@ -31,7 +31,12 @@ enum class MouseButton;
 // EDEN_NX2_HIDE_WINDOW=1 (anything but 0) creates the render window hidden and without focus, for unattended
 // test runs that must not cover or interrupt the desktop.
 inline SDL_WindowFlags Nx2HiddenWindowFlags() {
+    // =2: visible but never takes focus or keyboard input (test runs while someone uses the PC;
+    // drive it with EDEN_NX2_KEY_SCRIPT).
     const char* hide = std::getenv("EDEN_NX2_HIDE_WINDOW");
+    if (hide != nullptr && hide[0] == '2') {
+        return SDL_WINDOW_NOT_FOCUSABLE;
+    }
     return hide != nullptr && hide[0] != '0' ? SDL_WINDOW_HIDDEN | SDL_WINDOW_NOT_FOCUSABLE
                                                          : SDL_WindowFlags{0};
 }

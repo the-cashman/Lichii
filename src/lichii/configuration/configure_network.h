@@ -6,6 +6,7 @@
 #include <memory>
 #include <optional>
 #include <stop_token>
+#include <string>
 #include <vector>
 #include <QWidget>
 #include "common/nextendo.h"
@@ -32,6 +33,8 @@ public:
     // The profile the Nextendo status, sign-in and sign-out apply to.
     Common::UUID NextendoProfile() const;
     QString NextendoStatus() const;
+    // The network adapter row's description, which says when a saved adapter is unavailable.
+    QString NetworkInterfaceNote() const;
     NextendoTone NextendoStatusTone() const {
         return nextendo_tone;
     }
@@ -56,6 +59,8 @@ private:
     void showEvent(QShowEvent*) override;
     void RetranslateUI();
     void SetConfiguration();
+    // Lists Automatic and every adapter with an IPv4 address, each with its address.
+    void ShowNetworkInterfaces(const std::string& saved);
     // Fills the picker with the users there are now, keeping the shown one while it exists.
     void ShowNextendoProfiles();
     void SwitchNextendoProfile();
@@ -78,6 +83,8 @@ private:
     bool nextendo_signing_in{};
     NextendoTone nextendo_tone{NextendoTone::Info};
     bool network_interface_chosen{};
+    // The saved adapter while it is unavailable and Automatic stands in for it.
+    QString network_interface_missing;
     std::optional<Common::Nextendo::OnlineStatus> nextendo_online;
     struct NextendoProfileEntry {
         Common::UUID uuid;

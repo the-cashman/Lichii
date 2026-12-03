@@ -50,6 +50,7 @@ add_library(core STATIC
     debugger/gdbstub_arch.h
     debugger/nx2_bug_bundle.cpp
     debugger/nx2_bug_bundle.h
+    debugger/nx2_bug_bundle_order.h
     debugger/nx2_debug_server.cpp
     debugger/nx2_debug_server.h
     debugger/nx2_debug_tools.cpp
@@ -1205,6 +1206,7 @@ add_library(core STATIC
     launch_timestamp_cache.h
     loader/deconstructed_rom_directory.cpp
     loader/deconstructed_rom_directory.h
+    loader/loose_metadata.h
     loader/kip.cpp
     loader/kip.h
     loader/loader.cpp

@@ -1977,7 +1977,10 @@ inline void Nx2RelayoutDecoderImage(Core::System& system, u64 address,
 // guess); everything else is auto-stubbed through the nx2: prefix.
 /// Rate of the nx2:vi2 vsync event the game starts frames on: Settings frame_rate_limit, or
 /// EDEN_NX2_VSYNC_HZ=<rate> for experiments.
-inline u32 Nx2VsyncRateHz() {
+inline u32 Nx2VsyncRateHz(bool online_locked) {
+    if (online_locked) {
+        return Settings::OnlineFrameRate;
+    }
     static const long long forced = [] {
         const char* text = std::getenv("EDEN_NX2_VSYNC_HZ");
         return text ? (std::max)(std::strtoll(text, nullptr, 10), 1LL) : 0LL;
@@ -2255,7 +2258,7 @@ private:
                          "sleep_actual_wall_ms={:.3f} pace_wall_ms={:.3f} deadline_reset={}",
                          m_presents, w[12], w[12] >> 16, w[12] & 0xffff,
                          m_frame_trace.interval, m_frame_trace.refresh, m_frame_trace.forced,
-                         Settings::values.use_speed_limit.GetValue(), Settings::SpeedLimit(),
+                         Settings::SpeedLimitEnabled(), Settings::SpeedLimit(),
                          m_frame_trace.switches, m_frame_trace.switch_from,
                          m_frame_trace.switch_to,
                          m_frame_trace.last_present == std::chrono::steady_clock::time_point{}
@@ -2375,7 +2378,7 @@ private:
         const s64 ready_ns =
             std::chrono::duration_cast<std::chrono::nanoseconds>(ready.time_since_epoch()).count();
         const s64 latency = ready_ns - entry_tick_ns;
-        const s64 interval = 1'000'000'000LL / Nx2VsyncRateHz();
+        const s64 interval = 1'000'000'000LL / Nx2VsyncRateHz(Settings::OnlineSpeedLocked());
         // Only frames that started on the tick after the previous frame's: the others' tick is
         // not the one they started on.
         if (step != 1 || entry_tick_ns == 0 || latency < 0 || latency >= interval) {
@@ -2564,6 +2567,7 @@ private:
     // present faster than that. Every slot is reported free here: hold each present until the
     // next vblank instead (title 4 ran at up to 160 fps, its timing and audio with it).
     Nx2PresentPacer m_present_pacer;
+    bool m_present_online_locked{};
     bool m_unpaced_cap_logged{};
     u32 m_swap_word{};
 
@@ -2650,7 +2654,7 @@ private:
             return;
         }
         m_frame_interval_locked = false;
-        const u32 speed = Settings::values.use_speed_limit.GetValue() ? Settings::SpeedLimit() : 100;
+        const u32 speed = Settings::SpeedLimitEnabled() ? Settings::SpeedLimit() : 100;
         const Nx2FrameInterval::Controller::Duration nominal{1000.0 / 60.0 * 100.0 /
                                                              (speed == 0 ? 100 : speed)};
         const u32 previous = m_frame_interval.Interval();
@@ -2700,14 +2704,20 @@ private:
         u32 target_min{}, target_max{};
     } m_fe_target;
 
+    /// EDEN_NX2_FE_TARGET, off (top 0) while the online speed lock holds the game at 60 Hz.
+    static Loader::FpsTarget::Forced FortuneWeaveForced() {
+        return Settings::OnlineSpeedLocked() ? Loader::FpsTarget::Forced{}
+                                             : Loader::FpsTarget::ForcedTargets();
+    }
+
     /// The frame rate the mode runs at: EDEN_NX2_FE_TARGET (e.g. 120), else the 60 FPS mode's 60.
     static u32 FortuneWeaveTopTarget() {
-        const u32 forced = Loader::FpsTarget::ForcedTarget();
+        const u32 forced = FortuneWeaveForced().top;
         return forced != 0 ? forced : 60;
     }
     /// What fe_60fps_fallback drops to: EDEN_NX2_FE_TARGET's second rate (120:90), else half.
     static u32 FortuneWeaveFallbackTarget() {
-        const auto& forced = Loader::FpsTarget::ForcedTargets();
+        const auto forced = FortuneWeaveForced();
         return forced.top != 0 ? forced.fallback : 30;
     }
 
@@ -2732,7 +2742,7 @@ private:
     void UpdateFortuneWeaveFrameTarget(const Kernel::KProcess& process,
                                        Nx2FrameInterval::Controller::Clock::time_point now) {
         const bool enabled =
-            Settings::values.fe_60fps.GetValue() || Loader::FpsTarget::ForcedTarget() != 0;
+            Settings::values.fe_60fps.GetValue() || FortuneWeaveForced().top != 0;
         if (!enabled && !m_fe_target.enabled) {
             return;
         }
@@ -2784,16 +2794,16 @@ private:
         const u32 low = FortuneWeaveFallbackTarget();
         if (!std::exchange(m_fe_target.enabled, true)) {
             LOG_INFO(Service, "nx2:vi2 Fire Emblem: Fortune's Weave {} FPS mode on", top);
-            if (top > Nx2VsyncRateHz()) {
+            if (top > Nx2VsyncRateHz(Settings::OnlineSpeedLocked())) {
                 LOG_WARNING(Service,
                             "nx2:vi2 Fire Emblem: Fortune's Weave {} FPS needs a vsync rate of at "
                             "least {} Hz (nx2_frame_rate_limit), it is {} Hz: the game runs slow",
-                            top, top, Nx2VsyncRateHz());
+                            top, top, Nx2VsyncRateHz(Settings::OnlineSpeedLocked()));
             }
         }
 
         u32 target = top;
-        const auto& forced = Loader::FpsTarget::ForcedTargets();
+        const auto forced = FortuneWeaveForced();
         if (forced.dynamic) {
             if (!m_fe_target.dynamic) {
                 m_fe_target.dynamic.emplace(forced.fallback, forced.top);
@@ -3051,30 +3061,37 @@ private:
         if (mkw_dynamic) {
             swap_interval = 1;
         }
-        if (forced_interval != 0) {
+        const bool online_locked = Settings::OnlineSpeedLocked();
+        if (m_present_online_locked != online_locked) {
+            m_present_online_locked = online_locked;
+            m_present_pacer = {};
+        }
+        if (forced_interval != 0 && !online_locked) {
             swap_interval = forced_interval;
         }
         const u32 refresh_rate = (timing & 0xffff) >= 30 && (timing & 0xffff) <= 240 ? timing & 0xffff : 60;
         if (trace) {
             m_frame_trace.interval = swap_interval;
             m_frame_trace.refresh = refresh_rate;
-            m_frame_trace.forced = forced_interval;
+            m_frame_trace.forced = online_locked ? 0 : forced_interval;
         }
         static const u32 forced_fps_limit = [] {
             const char* value = std::getenv("EDEN_NX2_FPS_LIMIT");
             return value ? static_cast<u32>(std::strtoul(value, nullptr, 10)) : 0U;
         }();
-        const u32 fps_limit =
+        const u32 configured_fps_limit =
             forced_fps_limit != 0 ? forced_fps_limit : Settings::values.fps_limit.GetValue();
+        const u32 fps_limit = online_locked ? Settings::OnlineFrameRate : configured_fps_limit;
         // The display starts this session's frames (HostVsync) only for a game whose frame rate
         // is unlocked, no faster than the FPS limit. A locked game counts vsync events to time
         // itself, so it keeps the timer's fixed rate.
-        VideoCore::HostVsync::SetPacing(
-            m_vsync.get(), process != nullptr && process->IsFrameRateUnlocked(), fps_limit);
+        const bool frame_rate_unlocked =
+            !online_locked && process != nullptr && process->IsFrameRateUnlocked();
+        VideoCore::HostVsync::SetPacing(m_vsync.get(), frame_rate_unlocked, fps_limit);
         // With a frame rate limit other than 60 Hz the vsync event already paces the game; holding
         // its swap interval here as well kept it at 60 fps (interval 2 of a 120 Hz event). Only an
         // explicit FPS limit still applies then.
-        const bool timer_paced = Nx2VsyncRateHz() != 60;
+        const bool timer_paced = Nx2VsyncRateHz(online_locked) != 60;
         // Fortune's Weave above 60 FPS (EDEN_NX2_FE_TARGET): the vsync event runs at the top
         // rate, and the game's own interval (display 60 / target) can't ask for fewer frames than
         // vsyncs. Below the vsync rate (the fallback rate, or a top rate under the vsync's) its
@@ -3082,29 +3099,33 @@ private:
         // at every vsync.
         // With EDEN_NX2_FE_TARGET=dynamic the controller holds each present itself (to the
         // previous release plus its hold, nx2_fe_dynamic.h): PaceToVblank uses that deadline.
+        // While the online speed lock holds the game at 60 Hz (#2835, #2845), the vsync stays at
+        // 60 and the modes above 60 are off (FortuneWeaveForced).
         std::chrono::nanoseconds fe_interval{0};
-        const bool fe_forced = timer_paced && m_fe_target.enabled &&
-                               Loader::FpsTarget::ForcedTarget() != 0 && process != nullptr &&
+        const auto fe_forced_mode = FortuneWeaveForced();
+        const bool fe_forced = timer_paced && m_fe_target.enabled && fe_forced_mode.top != 0 &&
+                               process != nullptr &&
                                process->GetProgramId() == Settings::FortuneWeaveProgramId;
-        if (fe_forced && !Loader::FpsTarget::ForcedTargets().dynamic && m_fe_target.last != 0 &&
-            m_fe_target.last < Nx2VsyncRateHz()) {
+        if (fe_forced && !fe_forced_mode.dynamic && m_fe_target.last != 0 &&
+            m_fe_target.last < Nx2VsyncRateHz(online_locked)) {
             fe_interval = std::chrono::nanoseconds{1'000'000'000LL / m_fe_target.last};
         }
 
-        const bool speed_limited = !timer_paced && Settings::values.use_speed_limit.GetValue() &&
-                                   Settings::SpeedLimit() != 0;
+        const bool limit_enabled = !timer_paced && Settings::SpeedLimitEnabled();
+        const u32 speed = limit_enabled ? Settings::SpeedLimit() : 0;
+        const bool speed_limited = speed != 0;
         // EDEN_NX2_PACE: the rate the presenter releases frames at caps the game too, so it
         // doesn't make frames faster than they are shown (they would queue up as latency).
         const s64 pace_ns = Tegra::Nx2Pace::GuestIntervalNs();
-        const u32 unpaced_cap = UnpacedFpsCap(process != nullptr && process->IsFrameRateUnlocked(),
-                                              speed_limited || timer_paced, fps_limit);
+        const u32 unpaced_cap =
+            UnpacedFpsCap(frame_rate_unlocked, speed_limited || timer_paced, fps_limit);
         if (unpaced_cap != 0 && !std::exchange(m_unpaced_cap_logged, true)) {
             LOG_INFO(Service,
                      "nx2:vi2 the frame rate is unlocked with neither the speed limit nor an FPS "
                      "limit: presents are held to {} fps, the most its frame step patch is made for",
                      unpaced_cap);
         }
-        const bool fe_dynamic_hold = fe_forced && Loader::FpsTarget::ForcedTargets().dynamic &&
+        const bool fe_dynamic_hold = fe_forced && fe_forced_mode.dynamic &&
                                      m_fe_target.release.has_value();
         if (fe_dynamic_hold) {
             Tegra::g_nx2_guest_frame_interval_ns.store(
@@ -3125,7 +3146,7 @@ private:
             timer_paced ? fe_interval
                         : std::chrono::nanoseconds{100'000'000'000LL * swap_interval /
                                                    refresh_rate /
-                                                   (speed_limited ? Settings::SpeedLimit() : 100)};
+                                                   (speed_limited ? speed : 100)};
         const auto interval = (std::max)(unpaced_cap != 0
                                              ? std::chrono::nanoseconds{1'000'000'000LL / unpaced_cap}
                                              : PacedInterval(vblank_interval, fps_limit),
@@ -3802,18 +3823,23 @@ private:
     void StartVsyncTimer() {
         if (!m_vsync_timer) {
             // The game starts frames on this event, so its rate is the frame rate limit.
-            const u32 vsync_hz = Nx2VsyncRateHz();
+            const u32 vsync_hz = Nx2VsyncRateHz(Settings::OnlineSpeedLocked());
             const std::chrono::nanoseconds VblankInterval{1'000'000'000LL / vsync_hz};
             LOG_INFO(Service, "nx2:vi2 vsync rate: {} Hz", vsync_hz);
             m_vsync_timer = Core::Timing::CreateEvent(
                 "nx2:vi2 vsync",
-                [vsync_state = m_vsync, &kernel = system.Kernel(), VblankInterval](
+                [vsync_state = m_vsync, &kernel = system.Kernel(), previous_interval = VblankInterval](
                     s64 scheduled,
-                    std::chrono::nanoseconds late) -> std::optional<std::chrono::nanoseconds> {
+                    std::chrono::nanoseconds late) mutable -> std::optional<std::chrono::nanoseconds> {
+                    const std::chrono::nanoseconds interval{
+                        1'000'000'000LL / Nx2VsyncRateHz(Settings::OnlineSpeedLocked())};
+                    if (interval != std::exchange(previous_interval, interval)) {
+                        return interval + late;
+                    }
                     // While the display starts frames (HostVsync), this timer only steps in when
                     // it stops doing so. HostVsync decides and signals under its own lock, which
                     // it takes before this session's, as StartFrame does.
-                    VideoCore::HostVsync::TimerTick(vsync_state.get(), VblankInterval, [&] {
+                    VideoCore::HostVsync::TimerTick(vsync_state.get(), interval, [&] {
                         std::scoped_lock lk{vsync_state->mutex};
                         for (auto* vsync : vsync_state->events) {
                             vsync->Signal(kernel);
@@ -3832,7 +3858,7 @@ private:
                         const s64 observed = scheduled + late.count();
                         ++vsync_state->trace_callbacks;
                         vsync_state->trace_late_callbacks +=
-                            VblankInterval.count() > 0 && late >= VblankInterval;
+                            late >= interval;
                         vsync_state->trace_max_late =
                             (std::max)(vsync_state->trace_max_late, late.count());
                         if (vsync_state->trace_last_callback) {
@@ -3848,7 +3874,7 @@ private:
                                      "observed_global_ns={} guest_ticks={}",
                                      vsync_state->trace_present.load(std::memory_order_relaxed),
                                      vsync_state->trace_callbacks, vsync_state->events.size(),
-                                     VblankInterval.count(), vsync_state->trace_late_callbacks,
+                                     interval.count(), vsync_state->trace_late_callbacks,
                                      vsync_state->trace_max_late,
                                      vsync_state->trace_min_gap.value_or(-1), observed,
                                      kernel.System().CoreTiming().GetClockTicks());
@@ -3858,7 +3884,7 @@ private:
                             vsync_state->trace_min_gap.reset();
                         }
                     }
-                    return std::nullopt;
+                    return interval;
                 });
             system.CoreTiming().ScheduleLoopingEvent(VblankInterval, VblankInterval, m_vsync_timer);
             if (VideoCore::HostVsync::Enabled()) {

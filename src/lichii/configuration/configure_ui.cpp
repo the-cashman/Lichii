@@ -63,11 +63,54 @@ QString GetTranslatedRowTextName(size_t index) {
     return QCoreApplication::translate("ConfigureUI", row_text_names[index]);
 }
 
-/// A translation's name in the language list, e.g. "German (Germany)" for "de".
-QString LanguageName(const QString& locale) {
+/// A language by its own name, as language lists show them ("Español", "Deutsch").
+QString NativeLanguageName(const QLocale& language) {
+    QString name = language.nativeLanguageName();
+    if (name.isEmpty()) {
+        return QLocale::languageToString(language.language());
+    }
+    // Qt names the locale's variant ("español de España" for es): keep the language.
+    // " de <territory>" is how Spanish names a variant; of the 27 languages in dist/languages,
+    // Spanish is the only one whose native name has a variant this way. A language added later
+    // that names its variant otherwise keeps it.
+    const QString variant = QStringLiteral(" de ") + language.nativeTerritoryName();
+    if (name.endsWith(variant)) {
+        name.chop(variant.size());
+    }
+    name[0] = name[0].toUpper();
+    return name;
+}
+
+/// A translation's name in the language list, e.g. "Deutsch" for "de". The territory its locale
+/// names is added only where another of `listed` would read the same (vi_VN beside vi): pt_BR and
+/// pt_PT, zh_CN and zh_TW have their own names already.
+QString LanguageName(const QString& locale, const QStringList& listed) {
     const QLocale language(locale);
-    return QStringLiteral("%1 (%2)").arg(QLocale::languageToString(language.language()),
-                                         QLocale::territoryToString(language.territory()));
+    if (language.language() == QLocale::C) {
+        return locale;
+    }
+    const QString name = NativeLanguageName(language);
+    if (locale.contains(u'_')) {
+        for (const QString& other : listed) {
+            if (other != locale && NativeLanguageName(QLocale(other)) == name) {
+                return QStringLiteral("%1 (%2)").arg(name, language.nativeTerritoryName());
+            }
+        }
+    }
+    return name;
+}
+
+/// The locales of the translations built in, from their files' names (de, pt_BR...).
+QStringList BuiltInLanguages() {
+    QStringList locales;
+    QDirIterator it(QStringLiteral(":/languages"), QDirIterator::NoIteratorFlags);
+    while (it.hasNext()) {
+        QString locale = it.next();
+        locale.truncate(locale.lastIndexOf(QLatin1Char{'.'}));
+        locale.remove(0, locale.lastIndexOf(QLatin1Char{'/'}) + 1);
+        locales.append(locale);
+    }
+    return locales;
 }
 } // Anonymous namespace
 
@@ -148,19 +191,6 @@ ConfigureUi::ConfigureUi(Core::System& system_, QWidget* parent)
 
     SetConfiguration();
 
-    // Force game list reload if any of the relevant settings are changed.
-    connect(ui->show_add_ons, &QCheckBox::STATE_CHANGED, this, &ConfigureUi::RequestGameListUpdate);
-    connect(ui->show_size, &QCheckBox::STATE_CHANGED, this, &ConfigureUi::RequestGameListUpdate);
-    connect(ui->show_types, &QCheckBox::STATE_CHANGED, this, &ConfigureUi::RequestGameListUpdate);
-    connect(ui->show_play_time, &QCheckBox::STATE_CHANGED, this,
-            &ConfigureUi::RequestGameListUpdate);
-    connect(ui->folder_icon_size_combobox, QOverload<int>::of(&QComboBox::currentIndexChanged),
-            this, &ConfigureUi::RequestGameListUpdate);
-    connect(ui->row_1_text_combobox, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
-            &ConfigureUi::RequestGameListUpdate);
-    connect(ui->row_2_text_combobox, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
-            &ConfigureUi::RequestGameListUpdate);
-
     // Update text ComboBoxes after user interaction.
     connect(ui->row_1_text_combobox, QOverload<int>::of(&QComboBox::activated),
             [this] { ConfigureUi::UpdateSecondRowComboBox(); });
@@ -209,12 +239,7 @@ void ConfigureUi::ApplyConfiguration() {
     const u32 height = ScreenshotDimensionToInt(ui->screenshot_height->currentText());
     UISettings::values.screenshot_height.SetValue(height);
 
-    RequestGameListUpdate();
     system.ApplySettings();
-}
-
-void ConfigureUi::RequestGameListUpdate() {
-    UISettings::values.is_game_list_reload_pending.exchange(true);
 }
 
 void ConfigureUi::SetConfiguration() {
@@ -228,7 +253,7 @@ void ConfigureUi::SetConfiguration() {
         // chosen. It is marked missing only if the main window's load fails too: that load falls
         // back to the base language (de.qm for de_AT), and shows English without one.
         QTranslator probe;
-        QString name = LanguageName(language);
+        QString name = LanguageName(language, BuiltInLanguages());
         if (!probe.load(language, QStringLiteral(":/languages/"))) {
             name = tr("%1 - not in this build").arg(name);
         }
@@ -283,13 +308,11 @@ void ConfigureUi::RetranslateUI() {
 
 void ConfigureUi::InitializeLanguageComboBox() {
     ui->language_combobox->addItem(tr("<System>"), QString{});
-    ui->language_combobox->addItem(tr("English"), QStringLiteral("en"));
-    QDirIterator it(QStringLiteral(":/languages"), QDirIterator::NoIteratorFlags);
-    while (it.hasNext()) {
-        QString locale = it.next();
-        locale.truncate(locale.lastIndexOf(QLatin1Char{'.'}));
-        locale.remove(0, locale.lastIndexOf(QLatin1Char{'/'}) + 1);
-        ui->language_combobox->addItem(LanguageName(locale), locale);
+    const QStringList locales = BuiltInLanguages();
+    // By its own name, as the others are (Qt's native name for "en" is "American English").
+    ui->language_combobox->addItem(QStringLiteral("English"), QStringLiteral("en"));
+    for (const QString& locale : locales) {
+        ui->language_combobox->addItem(LanguageName(locale, locales), locale);
     }
 
     // Unlike other configuration changes, interface language changes need to be reflected on the

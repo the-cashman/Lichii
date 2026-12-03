@@ -228,11 +228,6 @@ void Lobby::OnExpandRoom(const QModelIndex& index) {
 
 void Lobby::OnJoinRoom(const QModelIndex& source) {
     if (!Network::GetSelectedNetworkInterface()) {
-        LOG_INFO(WebService, "Automatically selected network interface for room network.");
-        Network::SelectFirstNetworkInterface();
-    }
-
-    if (!Network::GetSelectedNetworkInterface()) {
         NetworkMessage::ErrorManager::ShowError(
             NetworkMessage::ErrorManager::NO_INTERFACE_SELECTED);
         return;

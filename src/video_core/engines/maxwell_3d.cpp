@@ -799,7 +799,7 @@ void Maxwell3D::CallConstBufferWords(Core::System& system, const u32* methods,
     }
     // As CallMethodFast for each word: the first may issue a deferred draw, before any upload.
     for (u32 i = 0; i < count; ++i) {
-        ProcessDirtyRegisters(methods[i], ProcessShadowRam(methods[i], arguments[i]));
+        ProcessDirtyRegisters<true>(methods[i], ProcessShadowRam(methods[i], arguments[i]));
     }
     const GPUVAddr destination = address + offset;
     // #1441: through the bound buffer's translation, its ranges invalidated apart

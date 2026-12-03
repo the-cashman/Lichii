@@ -99,8 +99,8 @@ struct Memory::Impl {
                 (flags & Flag::AddressSpaceMask) == Flag::AddressSpace64Bit &&
                 !system.IsPoweredOn() && system.IsHypervisorAllowedForLoad() &&
                 system.IsMulticore() && !system.DebuggerEnabled() &&
-                Settings::values.cpu_clock.GetValue() == Settings::CpuClock::Normal &&
-                !Settings::values.sync_core_speed.GetValue()) {
+                Settings::GuestCpuClock() == Settings::CpuClock::Normal &&
+                !Settings::SyncCoreSpeedEnabled()) {
                 hv_vm = HvVm::Create(system);
             }
             if (!hv_vm) {

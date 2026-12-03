@@ -43,6 +43,10 @@ void GameGrid::UpdateIconSize() {
     viewport()->update();
 }
 
+void GameGrid::SetFolderRow(bool shown) {
+    m_gameCard->SetFolderRow(shown);
+}
+
 QModelIndex GameGrid::indexAt(const QPoint& point) const {
     const QModelIndex index =
         QListView::indexAt(point - QPoint(GameCard::HitShift, GameCard::HitShift));
@@ -81,7 +85,7 @@ bool GameGrid::viewportEvent(QEvent* event) {
         const auto* help = static_cast<QHelpEvent*>(event);
         const QModelIndex index = indexAt(help->pos());
         const QString tip = index.isValid()
-                                ? m_gameCard->OnlineToolTip(help->pos(), visualRect(index), index)
+                                ? m_gameCard->ToolTip(help->pos(), visualRect(index), index)
                                 : QString{};
         if (tip.isEmpty()) {
             QToolTip::hideText();

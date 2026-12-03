@@ -128,7 +128,6 @@ void ConfigureGeneral::ApplyConfiguration() {
 
     if (new_dirs != Settings::values.external_content_dirs) {
         Settings::values.external_content_dirs = std::move(new_dirs);
-        emit ExternalContentDirsChanged();
     }
 }
 

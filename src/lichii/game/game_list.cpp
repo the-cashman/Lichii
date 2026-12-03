@@ -200,8 +200,9 @@ GameList::GameList(FileSys::VirtualFilesystem vfs_, FileSys::ManualContentProvid
                 QCoreApplication::postEvent(m_currentView, event);
             });
 
+    connect(item_model, &GameListModel::RowsReady, this, &GameList::OnRowsReady);
     connect(item_model, &GameListModel::PopulatingCompleted, this,
-            &GameList::OnPopulatingCompleted);
+            &GameList::PopulatingCompleted);
 
     connect(item_model, &GameListModel::ShowList, this, &GameList::ShowList);
     connect(item_model, &GameListModel::SaveConfig, this, &GameList::SaveConfig);
@@ -381,6 +382,9 @@ void GameList::PlaySingleResult() {
 }
 
 void GameList::ShowSelectedGameMenu(const QPoint& position) {
+    if (IsVerifyingVisibleRows()) {
+        return;
+    }
     const auto game = SelectedGame();
     if (!game.isValid()) {
         return;
@@ -393,7 +397,11 @@ void GameList::ShowSelectedGameMenu(const QPoint& position) {
 }
 
 bool GameList::IsPopulating() const {
-    return m_populating;
+    return m_populating || item_model->IsVerifying();
+}
+
+bool GameList::IsVerifyingVisibleRows() const {
+    return !m_populating && item_model->IsVerifying();
 }
 
 void GameList::OnPopulate() {
@@ -573,43 +581,10 @@ void GameList::UpdateLibrary() {
     emit LibraryChanged(SelectedGame(), result_count);
 }
 
-void GameList::OnPopulatingCompleted(const QStringList& watch_list) {
-    // Watcher updates
-    auto* watcher = item_model->GetWatcher();
-    auto current_watch_list = watcher->directories();
-
-    constexpr qsizetype LIMIT_WATCH_DIRECTORIES = 5000;
-    constexpr int SLICE_SIZE = 25;
-
-    QStringList to_remove, to_add;
-
-    const auto slice = [&](const QStringList& list, std::function<void(const QStringList&)> callback) {
-        const int len = (std::min)(list.size(), LIMIT_WATCH_DIRECTORIES);
-        for (int i = 0; i < len; i += SLICE_SIZE) {
-            auto chunk = list.mid(i, SLICE_SIZE);
-            if (!chunk.isEmpty()) {
-                callback(chunk);
-            }
-        }
-    };
-
-    // remove any paths not in the new watch list
-    for (const auto& path : std::as_const(current_watch_list)) {
-        if (!watch_list.contains(path)) {
-            to_remove.emplaceBack(path);
-        }
-    }
-
-    slice(to_remove, [watcher](const QStringList& chunk) { watcher->removePaths(chunk); });
-
-    // add any paths not in the old watch list
-    for (const auto& path : std::as_const(watch_list)) {
-        if (!current_watch_list.contains(path)) {
-            to_add.emplaceBack(path);
-        }
-    }
-
-    slice(to_add, [watcher](const QStringList& chunk) { watcher->addPaths(chunk); });
+void GameList::OnRowsReady() {
+    grid_view->SetFolderRow(item_model->HasLibraryFolderNames());
+    carousel_view->SetFolderRow(item_model->HasLibraryFolderNames());
+    UpdateIconSizes();
 
     m_populating = false;
     m_currentView->setEnabled(true);
@@ -625,7 +600,6 @@ void GameList::OnPopulatingCompleted(const QStringList& watch_list) {
     }
     artwork_saved.clear();
 
-    emit PopulatingCompleted();
     QueueArtworkLookups();
 }
 
@@ -869,12 +843,29 @@ void GameList::OnCustomArtworkChanged(u64 program_id) {
         [program_id](const ArtworkLookup& queued) { return queued.program_id == program_id; });
 }
 
-void GameList::RefreshGameDirectory() {
-    item_model->RefreshGameDirectory();
+void GameList::RefreshPresentation() {
+    tree_view->UpdateColumnVisibility();
+    UpdateIconSizes();
+    ApplyFilter();
+    m_currentView->viewport()->update();
+    QueueArtworkLookups();
 }
 
-void GameList::RefreshExternalContent() {
-    item_model->RefreshExternalContent();
+void GameList::RefreshContent(bool reload_keys) {
+    item_model->RefreshContent(reload_keys);
+}
+
+void GameList::InvalidateCache() {
+    item_model->InvalidateCache();
+}
+
+void GameList::RefreshPath(const QString& path) {
+    item_model->QueuePathChange(path);
+}
+
+void GameList::UpdatePlayTime(u64 program_id) {
+    item_model->UpdatePlayTime(program_id);
+    UpdateLibrary();
 }
 
 void GameList::UpdateIconSizes() {

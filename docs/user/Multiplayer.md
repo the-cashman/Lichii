@@ -16,6 +16,12 @@ supported games connect to Nextendo and send it a Nextendo game token. Compatibi
 requirements depend on that service. This does not grant access to Nintendo's services or imply
 Nintendo's authorization or endorsement.
 
+When Lichii detects a connection to Nextendo game services, it sets game speed to 100% and
+Switch 2 guest VSync to 60 Hz. This includes online menus and lobbies. The lock stays on while
+those connections or replies from their peers are active and for 10 seconds after the last activity.
+Your speed and FPS settings return after that. Host refresh rate and frame generation are not
+limited. Guest clock overrides require starting the game with Nextendo disabled.
+
 Guest socket readiness operations (`select` and `poll`) are emulated, but this alone does not
 provide Nintendo's online services or guarantee compatibility with a particular game or server.
 

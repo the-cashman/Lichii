@@ -15,6 +15,7 @@
 #include <utility>
 
 #include "common/common_types.h"
+#include "common/nextendo.h"
 #include "core/internal_network/network.h"
 
 // TODO: C++20 Replace std::vector usages with std::span
@@ -152,6 +153,8 @@ public:
 
     Socket(Socket&& rhs) noexcept;
 
+    void EnableNextendoTracking();
+
     Errno Initialize(Domain domain, Type type, Protocol protocol) override;
 
     Errno Close() override;
@@ -231,6 +234,10 @@ public:
     std::optional<PollEvents> EmulatedPoll(PollEvents events) override;
 
 private:
+    void TrackDatagram(const SockAddrIn* address, bool outgoing);
+    void TrackStreamEnd(Errno error, bool eof = false);
+    std::optional<Common::Nextendo::GameConnection> nextendo_connection;
+
     /// Runs operation, a host receive or send given the host flags to add to its own: those that
     /// keep it from waiting if flags holds FLAG_MSG_DONTWAIT, none otherwise.
     template <typename Operation>
