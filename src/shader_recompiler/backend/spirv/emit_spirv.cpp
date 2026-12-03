@@ -295,10 +295,13 @@ void DefineEntryPoint(const IR::Program& program, EmitContext& ctx, Id main) {
         execution_model = spv::ExecutionModel::GLCompute;
         ctx.AddExecutionMode(main, spv::ExecutionMode::LocalSize, workgroup_size[0],
                              workgroup_size[1], workgroup_size[2]);
-        // The staged software HMMA waits on subgroup barriers that need every lane of the warp,
-        // and a call may follow a closed If; only maximal reconvergence guarantees the lanes
-        // rejoin there.
-        if (Sirit::ValidId(ctx.software_hmma_stage) && ctx.profile.support_maximal_reconvergence) {
+        // The staged software HMMA and the 8x8 tile HMMA wait on subgroup barriers that need every
+        // lane of the warp, and a call may follow a closed If; only maximal reconvergence
+        // guarantees the lanes rejoin there.
+        const bool tile_hmma =
+            ctx.tensor_scratch_word.has_value() && ctx.profile.support_cooperative_hmma_8x8x8;
+        if ((Sirit::ValidId(ctx.software_hmma_stage) || tile_hmma) &&
+            ctx.profile.support_maximal_reconvergence) {
             ctx.AddExtension("SPV_KHR_maximal_reconvergence");
             ctx.AddExecutionMode(main, spv::ExecutionMode::MaximallyReconvergesKHR);
         }

@@ -350,7 +350,7 @@ void ConfigurePostProcessing::BuildUniformRow(int index, const VideoCore::FxUnif
         auto* detail =
             SettingsPage::AddRow(slots_layout, title, category, {}, {}, control, tooltip);
         SettingsPage::NestRow(detail);
-        body.append(detail->parentWidget());
+        body.append(SettingsPage::RowOf(detail));
     };
 
     if (uniform.ui_type == VideoCore::FxUiType::CheckBox) {
@@ -518,7 +518,7 @@ void ConfigurePostProcessing::BuildSlot(int index, const VideoCore::FxChainEntry
     auto* technique = SettingsPage::AddRow(slots_layout, tr("Technique"), {}, {}, {},
                                            SettingsPage::BindCombo(combo));
     SettingsPage::NestRow(technique);
-    body.append(technique->parentWidget());
+    body.append(SettingsPage::RowOf(technique));
 
     const auto add_banner = [&](const QString& message, StatusBanner::Tone tone) {
         auto* holder = new QWidget;
@@ -549,7 +549,7 @@ void ConfigurePostProcessing::BuildSlot(int index, const VideoCore::FxChainEntry
         });
         auto* values = SettingsPage::AddRow(slots_layout, tr("Effect values"), {}, {}, {}, reset);
         SettingsPage::NestRow(values);
-        body.append(values->parentWidget());
+        body.append(SettingsPage::RowOf(values));
     }
 
     for (auto* widget : body) {

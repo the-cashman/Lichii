@@ -51,8 +51,7 @@ const ConnectionError ErrorManager::PERMISSION_DENIED(
 const ConnectionError ErrorManager::NO_SUCH_USER(QT_TR_NOOP(
     "The user you are trying to kick/ban could not be found.\nThey may have left the room."));
 const ConnectionError ErrorManager::NO_INTERFACE_SELECTED(QT_TR_NOOP(
-    "No valid network interface is selected.\nPlease go to Configure -> System -> Network and "
-    "make a selection."));
+    "No network adapter with an IPv4 address was found.\nConnect to a network and try again."));
 
 static bool WarnMessage(const std::string& title, const std::string& text) {
     return QMessageBox::Ok ==

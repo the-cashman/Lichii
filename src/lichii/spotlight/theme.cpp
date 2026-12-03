@@ -18,7 +18,14 @@ namespace Spotlight {
 
 namespace {
 bool light_theme = false;
-}
+int background_tone = 0;
+
+// At the highest tone Dark lifts its surfaces by 32 levels (#0b0c10 to #2b2c30) and Light lowers
+// them by 24 (#f6f4f8 to #dedce0); text ink closes 35% of its gap to full strength there.
+constexpr int DarkLift = 32;
+constexpr int LightLift = 24;
+constexpr qreal TextInkBoost = 0.35;
+} // namespace
 
 bool IsLight() {
     return light_theme;
@@ -26,6 +33,30 @@ bool IsLight() {
 
 void SetLight(bool light) {
     light_theme = light;
+}
+
+int BackgroundTone() {
+    return background_tone;
+}
+
+void SetBackgroundTone(int tone) {
+    background_tone = std::clamp(tone, MinBackgroundTone, MaxBackgroundTone);
+}
+
+QColor Color::Surface(QRgb dark, QRgb light) {
+    QColor color = Pick(dark, light);
+    const int lift = qRound(background_tone * (IsLight() ? -LightLift : DarkLift) / 100.0);
+    if (lift == 0) {
+        return color;
+    }
+    const auto move = [lift](int channel) { return std::clamp(channel + lift, 0, 255); };
+    return QColor(move(color.red()), move(color.green()), move(color.blue()));
+}
+
+QColor Color::TextInk(int dark_alpha, int light_alpha) {
+    const int alpha = IsLight() ? light_alpha : dark_alpha;
+    const qreal boost = TextInkBoost * std::max(background_tone, 0) / MaxBackgroundTone;
+    return WithAlpha(Text(), alpha + qRound((255 - alpha) * boost));
 }
 
 QColor Color::FriendAvatar(quint64 seed) {
@@ -58,8 +89,8 @@ QString ResolveStyleSheet(QString sheet) {
         {"info", Info()}, {"success", Success()},
         {"primaryHover", Pick(0xff5c7a, 0x8a1945)}, {"primaryDown", Pick(0xff7d95, 0x74143a)},
         {"progressFill", Pick(0xff6b95, 0xf3b9cd)}, {"disabledThumb", Pick(0x6b6d73, 0x9d97a5)},
-        {"inputSection", Pick(0x232629, 0xece8ef)},
-        {"inputSectionRaised", Pick(0x31363b, 0xe2dde6)},
+        {"inputSection", Surface(0x232629, 0xece8ef)},
+        {"inputSectionRaised", Surface(0x31363b, 0xe2dde6)},
         {"inputStroke", Pick(0x76797c, 0x7b7381)},
         {"inputStrokeSubtle", Pick(0x54575b, 0x9a92a1)},
         {"recordingStroke", Pick(0x929192, 0x6e6577)},

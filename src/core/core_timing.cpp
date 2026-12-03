@@ -14,6 +14,7 @@
 #include "common/cpu_features.h"
 #include "common/cpu_features.h"
 #include "common/logging.h"
+#include "common/nextendo.h"
 #include "common/thread_cpu_clock.h"
 
 #ifdef _WIN32
@@ -51,8 +52,8 @@ static_assert(std::atomic<u64>::is_always_lock_free && sizeof(std::atomic<u64>) 
 static_assert(static_cast<u32>(Settings::CpuClock::Normal) == 0);
 
 static u32 ReadCntpctMode() {
-    return (static_cast<u32>(Settings::values.cpu_clock.GetValue()) << 1) |
-           (Settings::values.sync_core_speed.GetValue() ? CntpctSyncSpeed : 0);
+    return (static_cast<u32>(Settings::GuestCpuClock()) << 1) |
+           (Settings::SyncCoreSpeedEnabled() ? CntpctSyncSpeed : 0);
 }
 
 void CoreTiming::ConfigureInlineCntpct(bool supported) {
@@ -334,7 +335,7 @@ void CoreTiming::UnscheduleEvent(const std::shared_ptr<EventType>& event_type,
 }
 
 static u64 GetNextTickCount(u64 next_ticks) {
-    if (Settings::values.use_custom_cpu_ticks.GetValue()) {
+    if (Settings::values.use_custom_cpu_ticks.GetValue() && !Common::Nextendo::GameOnlineEnabled()) {
         return Settings::values.cpu_ticks.GetValue();
     }
     return next_ticks;
@@ -366,8 +367,8 @@ u64 CoreTiming::GetClockTicks() const {
     } else
 #endif
     {
-        clock = Settings::values.cpu_clock.GetValue();
-        sync_core_speed = Settings::values.sync_core_speed.GetValue();
+        clock = Settings::GuestCpuClock();
+        sync_core_speed = Settings::SyncCoreSpeedEnabled();
     }
     if (const u32 target = CpuClockTargetMhz(clock); target != CPU_CLOCK_BASE_MHZ) {
         fres = fres * target / CPU_CLOCK_BASE_MHZ;

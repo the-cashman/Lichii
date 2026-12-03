@@ -6,6 +6,7 @@
 #include <optional>
 
 #include <QComboBox>
+#include <QCoreApplication>
 #include <QDesktopServices>
 #include <QFrame>
 #include <QHBoxLayout>
@@ -264,6 +265,8 @@ inline bool ConfirmDownload(QWidget* parent, const QString& title, const QString
 }
 
 class RuntimeProgress final : public QDialog {
+    Q_DECLARE_TR_FUNCTIONS(GraphicsPanel::RuntimeProgress)
+
 public:
     explicit RuntimeProgress(QWidget* parent, const QString& title, const QString& message,
                              const QString& cancel_text = {})

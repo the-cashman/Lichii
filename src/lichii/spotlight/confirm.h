@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <QCoreApplication>
 #include <QDialog>
 
 class QAbstractButton;
@@ -13,6 +14,8 @@ namespace Spotlight {
 /// exec() returns Accepted for the action. Enter confirms, Escape cancels and the arrow keys move
 /// between the pills, so controller navigation can drive it with key events.
 class ConfirmDialog final : public QDialog {
+    Q_DECLARE_TR_FUNCTIONS(Spotlight::ConfirmDialog)
+
 public:
     ConfirmDialog(QWidget* parent, const QString& title, const QString& text, const QString& action,
                   const QString& action_icon);

@@ -404,7 +404,7 @@ void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebu
                      "cpu_composite_wall_ms={:.3f} capture_wall_ms={:.3f} "
                      "acquire_frame_wall_ms={:.3f} record_submit_wall_ms={:.3f} "
                      "present_call_wall_ms={:.3f} frame_end_wall_ms={:.3f}",
-                     trace_frame, static_cast<int>(Settings::values.frame_pacing_mode.GetValue()),
+                     trace_frame, static_cast<int>(Settings::HostFramePacingMode()),
                      static_cast<int>(Settings::values.vsync_mode.GetValue()),
                      trace_last_frame == std::chrono::steady_clock::time_point{}
                          ? -1.0 : ms(entered - trace_last_frame),

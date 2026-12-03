@@ -623,8 +623,8 @@ void ConfigurePerGame::BuildSettings() {
     using Spotlight::SettingsPage;
     namespace Color = Spotlight::Color;
     namespace Tints = Spotlight::SettingsColor;
-    setWindowFlag(Qt::FramelessWindowHint, Spotlight::ClientFrame);
-    if constexpr (Spotlight::ClientFrame) {
+    setWindowFlag(Qt::FramelessWindowHint, Spotlight::ClientFrame());
+    if (Spotlight::ClientFrame()) {
         Spotlight::RoundWindowCorners(this);
     }
     settings_page = new SettingsPage(this, true);

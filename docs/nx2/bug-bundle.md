@@ -13,7 +13,13 @@ The log gets a `Bug report written: <path>` line.
 
 The zip stays under a size limit: 19 MiB by default, under Discord's 20 MB upload limit for free
 accounts and GitHub's 25 MB attachment limit. Optional parts that don't fit are left out and listed
-in `bundle.json` under `dropped`. The zip holds game textures and shaders, so it goes privately to
+in `bundle.json` under `dropped`. A file too big for the room left does not keep the smaller files
+behind it out. Sampled textures are ordered so a capped bundle keeps the inputs that matter: they
+are grouped by the pass that sampled them, the groups are taken from the latest pass back, and one
+image from every pass is kept before any pass gets a second. A bundle that fits only part of the set
+then still carries a sample of each pass, and the passes it keeps in depth are the ones nearest the
+present. Textures a compute dispatch sampled have no pass number and come first. The zip holds game
+textures and shaders, so it goes privately to
 the maintainers, never into a public channel or issue. User names are replaced in the logs and
 settings even when the file log keeps them, and the Web Service and Multiplayer settings are left
 out.
@@ -50,7 +56,7 @@ Parts are added in this order while they fit; the first five are always there.
 | `frame/shaders/native/` | Native programs as `EDEN_NX2_SHADER_DUMP` names them: `<key>-gfx-<addr>.bin` with `.header.bin`, `<key>-cs-<addr>.bin`; a program without a native key is `<hash>-maxwell-<addr>.bin`. |
 | `frame/shaders/pipelines/` | Graphics pipeline cache keys (`<hash>.key.bin`) and compute QMDs (`<hash>.qmd.bin`). |
 | `frame/shaders/spirv/` | The SPIR-V each stage was built from: `<pipeline>-<stage>.spv`, `<shader>-cs.spv`. SPIR-V is there only for pipelines already built (`built` in `shaders.jsonl`). |
-| `frame/*.jpg` | The present source, pass colour targets, compute storage images, then sampled textures. |
+| `frame/*.jpg` | The present source, pass colour targets, compute storage images, then sampled textures ordered nearest the present first (see the size limit above). |
 | `logs/eden_log.txt.old` | The previous session's log (`<log>.old.txt` on disk), trimmed the same way. |
 
 ## bundle.json

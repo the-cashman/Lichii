@@ -14,6 +14,7 @@
 #include "common/settings.h"
 #include "core/frontend/framebuffer_layout.h"
 #include "core/loader/loader.h"
+#include "lichii/spotlight/dither.h"
 #include "lichii/spotlight/hero_art.h"
 #include "lichii/spotlight/theme.h"
 #include "lichii/spotlight/widgets.h"
@@ -103,6 +104,12 @@ LoadingScreen::LoadingScreen(QWidget* parent) : QWidget(parent), stage(LoadCallb
     repaint.setSingleShot(true);
     repaint.setInterval(33);
     connect(&repaint, &QTimer::timeout, this, qOverload<>(&QWidget::update));
+    backdrop_settle.setSingleShot(true);
+    backdrop_settle.setInterval(DitheredBackdrop::SettleDelay);
+    connect(&backdrop_settle, &QTimer::timeout, this, [this] {
+        UpdateBackdrop();
+        update();
+    });
 
     fade.setDuration(Motion::Fade);
     fade.setStartValue(1.0);
@@ -197,6 +204,7 @@ void LoadingScreen::Prepare(Loader::AppLoader& loader, QString game_title, QStri
 void LoadingScreen::Clear() {
     fade.stop();
     repaint.stop();
+    backdrop_settle.stop();
     icon = {};
     art = {};
     hero_art = {};
@@ -282,7 +290,11 @@ void LoadingScreen::LayoutButtons() {
 
 void LoadingScreen::resizeEvent(QResizeEvent* event) {
     QWidget::resizeEvent(event);
-    UpdateBackdrop();
+    if (backdrop.isNull()) {
+        UpdateBackdrop();
+    } else {
+        backdrop_settle.start();
+    }
     LayoutButtons();
 }
 
@@ -297,32 +309,33 @@ void LoadingScreen::UpdateBackdrop() {
                                       Qt::SmoothTransformation);
     art.setDevicePixelRatio(ratio);
 
-    backdrop = QPixmap(size() * ratio);
-    backdrop.setDevicePixelRatio(ratio);
-    backdrop.fill(Color::Scrim());
-    QPainter painter(&backdrop);
-    if (!hero_art.isNull()) {
-        HeroArt::Paint(painter, QRectF(rect()), hero_art);
-    } else if (tint.isValid()) {
-        painter.fillRect(rect(), tint);
-    }
-    auto shade = Color::Scrim();
-    QLinearGradient horizontal(0, 0, width(), 0);
-    shade.setAlpha(0xf5);
-    horizontal.setColorAt(0, shade);
-    shade.setAlpha(0xe0);
-    horizontal.setColorAt(0.4, shade);
-    shade.setAlpha(0x73);
-    horizontal.setColorAt(0.75, shade);
-    shade.setAlpha(0x8c);
-    horizontal.setColorAt(1, shade);
-    painter.fillRect(rect(), horizontal);
-    QLinearGradient vertical(0, 0, 0, height());
-    shade.setAlpha(0);
-    vertical.setColorAt(0.5, shade);
-    shade.setAlpha(0xf2);
-    vertical.setColorAt(1, shade);
-    painter.fillRect(rect(), vertical);
+    backdrop_settle.stop();
+    backdrop_scrim = Color::Scrim();
+    backdrop = QPixmap::fromImage(PaintDithered(size() * ratio, ratio, [this](QPainter& painter) {
+        painter.fillRect(rect(), Color::Scrim());
+        if (!hero_art.isNull()) {
+            HeroArt::Paint(painter, QRectF(rect()), hero_art);
+        } else if (tint.isValid()) {
+            painter.fillRect(rect(), tint);
+        }
+        auto shade = Color::Scrim();
+        QLinearGradient horizontal(0, 0, width(), 0);
+        shade.setAlpha(0xf5);
+        horizontal.setColorAt(0, shade);
+        shade.setAlpha(0xe0);
+        horizontal.setColorAt(0.4, shade);
+        shade.setAlpha(0x73);
+        horizontal.setColorAt(0.75, shade);
+        shade.setAlpha(0x8c);
+        horizontal.setColorAt(1, shade);
+        painter.fillRect(rect(), horizontal);
+        QLinearGradient vertical(0, 0, 0, height());
+        shade.setAlpha(0);
+        vertical.setColorAt(0.5, shade);
+        shade.setAlpha(0xf2);
+        vertical.setColorAt(1, shade);
+        painter.fillRect(rect(), vertical);
+    }));
 }
 
 void LoadingScreen::paintEvent(QPaintEvent*) {
@@ -331,8 +344,14 @@ void LoadingScreen::paintEvent(QPaintEvent*) {
     if (fade.state() == QAbstractAnimation::Running) {
         painter.setOpacity(fade.currentValue().toReal());
     }
+    if (!backdrop.isNull() &&
+        (backdrop.devicePixelRatio() != devicePixelRatioF() || backdrop_scrim != Color::Scrim())) {
+        UpdateBackdrop();
+    }
     if (backdrop.isNull()) {
         painter.fillRect(rect(), Color::Scrim());
+    } else if (backdrop_settle.isActive()) {
+        painter.drawPixmap(rect(), backdrop);
     } else {
         painter.drawPixmap(0, 0, backdrop);
     }

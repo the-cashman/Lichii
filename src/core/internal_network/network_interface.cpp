@@ -17,6 +17,8 @@
 #include <cstring>
 #include <ifaddrs.h>
 #include <net/if.h>
+#include <sys/socket.h>
+#include <unistd.h>
 #elif defined(__FreeBSD__)
 #include <sys/types.h>
 #include <sys/time.h>
@@ -42,9 +44,11 @@
 
 #include "common/common_types.h"
 #include "common/logging.h"
+#include "common/scope_exit.h"
 #include "common/settings.h"
 #include "common/string_util.h"
 #include "core/internal_network/emu_net_state.h"
+#include "core/internal_network/network.h"
 #include "core/internal_network/network_interface.h"
 
 namespace Network {
@@ -274,30 +278,119 @@ std::vector<Network::NetworkInterface> GetAvailableNetworkInterfaces(bool) {
 
 #endif // _WIN32
 
-std::optional<Network::NetworkInterface> GetSelectedNetworkInterface() {
-    auto const& sel_if = Settings::values.network_interface.GetValue();
-    if (auto const ifaces = Network::GetAvailableNetworkInterfaces(); ifaces.size() > 0) {
-        if (sel_if.empty())
-            return ifaces[0];
-        if (auto const res = std::ranges::find_if(ifaces, [&sel_if](const auto& iface) {
-            return iface.name == sel_if;
-        }); res != ifaces.end())
-            return *res;
-        // Only print the error once to avoid log spam
-        static bool print_error = true;
-        if (print_error) {
-            LOG_WARNING(Network, "Couldn't find interface \"{}\"", sel_if);
-            print_error = false;
-        }
+namespace {
+
+/// The local address the system sends from to a public address, which the default route decides.
+/// Connecting a UDP socket only looks the route up; it sends nothing.
+std::optional<in_addr> DefaultRouteAddress() {
+#ifdef _WIN32
+    WSADATA wsa_data{};
+    if (WSAStartup(MAKEWORD(2, 2), &wsa_data) != 0) {
         return std::nullopt;
     }
-    LOG_WARNING(Network, "No interfaces");
-    return std::nullopt;
+    SCOPE_EXIT {
+        WSACleanup();
+    };
+    const SOCKET fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (fd == INVALID_SOCKET) {
+        return std::nullopt;
+    }
+    SCOPE_EXIT {
+        closesocket(fd);
+    };
+    int length = sizeof(sockaddr_in);
+#else
+    const int fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (fd < 0) {
+        return std::nullopt;
+    }
+    SCOPE_EXIT {
+        close(fd);
+    };
+    socklen_t length = sizeof(sockaddr_in);
+#endif
+    sockaddr_in remote{};
+    remote.sin_family = AF_INET;
+    remote.sin_port = htons(53);
+    remote.sin_addr.s_addr = htonl(0x08080808);
+    if (connect(fd, reinterpret_cast<const sockaddr*>(&remote), sizeof(remote)) != 0) {
+        return std::nullopt;
+    }
+    sockaddr_in local{};
+    if (getsockname(fd, reinterpret_cast<sockaddr*>(&local), &length) != 0 ||
+        local.sin_addr.s_addr == 0) {
+        return std::nullopt;
+    }
+    return local.sin_addr;
 }
 
-void SelectFirstNetworkInterface() {
-    if (auto const ifaces = Network::GetAvailableNetworkInterfaces(); ifaces.size() > 0)
-        Settings::values.network_interface.SetValue(ifaces[0].name);
+} // namespace
+
+std::optional<NetworkInterface> GetDefaultNetworkInterface(
+    const std::vector<NetworkInterface>& interfaces) {
+    if (interfaces.empty()) {
+        return std::nullopt;
+    }
+    if (const auto address = DefaultRouteAddress()) {
+        const auto has_address = [&address](const auto& iface) {
+            return iface.ip_address.s_addr == address->s_addr;
+        };
+        if (const auto found = std::ranges::find_if(interfaces, has_address);
+            found != interfaces.end()) {
+            return *found;
+        }
+        // The route may leave from an adapter's secondary address, which the list leaves out.
+        const auto all = GetAvailableNetworkInterfaces(true);
+        if (const auto found = std::ranges::find_if(all, has_address); found != all.end()) {
+            return *found;
+        }
+    }
+    const auto with_gateway = std::ranges::find_if(
+        interfaces, [](const auto& iface) { return iface.gateway.s_addr != 0; });
+    return with_gateway != interfaces.end() ? *with_gateway : interfaces.front();
+}
+
+NetworkInterfaceChoice ResolveNetworkInterface(const std::vector<NetworkInterface>& interfaces,
+                                               const std::string& saved) {
+    if (!saved.empty()) {
+        const auto found = std::ranges::find_if(
+            interfaces, [&saved](const auto& iface) { return iface.name == saved; });
+        if (found != interfaces.end()) {
+            return {*found, {}};
+        }
+    }
+    return {GetDefaultNetworkInterface(interfaces), saved};
+}
+
+std::optional<NetworkInterface> GetSelectedNetworkInterface() {
+    const auto choice = ResolveNetworkInterface(GetAvailableNetworkInterfaces(),
+                                                Settings::values.network_interface.GetValue());
+    if (!choice.missing.empty()) {
+        // Only print the warning once to avoid log spam
+        static bool print_warning = true;
+        if (print_warning) {
+            LOG_WARNING(Network, "Network interface \"{}\" is unavailable, using {}",
+                        choice.missing, choice.chosen ? choice.chosen->name : "none");
+            print_warning = false;
+        }
+    } else if (!choice.chosen) {
+        LOG_WARNING(Network, "No interfaces");
+    }
+    return choice.chosen;
+}
+
+void LogSelectedNetworkInterface() {
+    const auto& saved = Settings::values.network_interface.GetValue();
+    const auto choice = ResolveNetworkInterface(GetAvailableNetworkInterfaces(), saved);
+    if (!choice.chosen) {
+        LOG_INFO(Network, "Network interface: none with an IPv4 address");
+        return;
+    }
+    const char* how = !choice.missing.empty() ? "automatic, the saved one is unavailable"
+                      : saved.empty()         ? "automatic"
+                                              : "selected";
+    LOG_INFO(Network, "Network interface: {} {} ({})", choice.chosen->name,
+             IPv4AddressToString(TranslateIPv4(choice.chosen->ip_address)), how);
 }
 
 } // namespace Network

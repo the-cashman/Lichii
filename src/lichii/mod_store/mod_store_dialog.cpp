@@ -675,6 +675,7 @@ public:
         header_layout->addWidget(store_menu);
         if (host->windowFlags().testFlag(Qt::FramelessWindowHint)) {
             header->AddWindowControls(header_layout);
+            edges = new Spotlight::FrameEdges(this);
         }
         root->addWidget(header);
 
@@ -772,6 +773,11 @@ public:
     }
 
 protected:
+    void resizeEvent(QResizeEvent* event) override {
+        QWidget::resizeEvent(event);
+        UpdateEdges();
+    }
+
     void paintEvent(QPaintEvent* event) override {
         QPainter painter(this);
         painter.fillRect(event->rect(), Color::PanelDeep());
@@ -816,6 +822,11 @@ protected:
                 setGeometry(parentWidget()->rect());
             } else if (watched == browse_scroll->viewport()) {
                 FitCards();
+            }
+            break;
+        case QEvent::WindowStateChange:
+            if (watched == parentWidget()) {
+                UpdateEdges();
             }
             break;
         case QEvent::Close:
@@ -897,6 +908,16 @@ protected:
     }
 
 private:
+    // The store covers its host's own edges, so it brings their resize handles and outline.
+    void UpdateEdges() {
+        if (edges == nullptr) {
+            return;
+        }
+        edges->setGeometry(rect());
+        edges->setVisible(!window()->isMaximized() && !window()->isFullScreen());
+        edges->raise();
+    }
+
     void NavigateBack() {
         if (pages->currentWidget() != detail_page) {
             reject();
@@ -2655,6 +2676,7 @@ private:
     PillButton* enable{};
     CircleButton* uninstall{};
     CircleButton* back{};
+    Spotlight::FrameEdges* edges{};
     QEventLoop loop;
     bool close_host{};
 };

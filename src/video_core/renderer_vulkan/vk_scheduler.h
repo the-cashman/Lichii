@@ -310,30 +310,42 @@ public:
         return master_semaphore->IsFree(tick);
     }
 
-    /// Waits for the given GPU tick, optionally pacing frames. Threads other than the one that
-    /// records (the async present thread) pass may_flush = false: flushing from there records
+    void Wait(u64 tick) {
+        if (tick == 0) {
+            return;
+        }
+        if (tick >= master_semaphore->CurrentTick()) {
+            Flush();
+        }
+        master_semaphore->Wait(tick);
+    }
+
+    /// Waits for the swapchain image's previous GPU use, optionally pacing frames. The async
+    /// present thread passes may_flush = false: flushing from there records
     /// into the current chunk while that thread does (corrupt command buffers, crashes). They
     /// wait for the recording thread to submit the tick instead, and give up after 20 ms (it may
     /// be waiting for them).
     /// target_fps paces presents in game frames; game_frame_presents is how many presents show the
     /// current one (see FramePacer).
-    void Wait(u64 tick, double target_fps = 0.0, bool may_flush = true,
-              u32 game_frame_presents = 1) {
+    void Wait(u64 tick, double target_fps, bool may_flush, u32 game_frame_presents = 1) {
         const bool trace = Common::DkbFrameTrace::Enabled() && target_fps > 0.0;
         const auto trace_start = trace ? std::chrono::steady_clock::now()
                                        : std::chrono::steady_clock::time_point{};
-        if (tick > 0 && (may_flush || WaitForSubmission(tick))) {
-            if (tick >= master_semaphore->CurrentTick()) {
-                Flush();
+        if (tick > 0) {
+            const auto sample = master_semaphore->BeginWaitSample(tick);
+            const bool can_wait = may_flush || WaitForSubmission(tick);
+            if (can_wait) {
+                Wait(tick);
             }
-            master_semaphore->Wait(tick);
+            master_semaphore->EndWaitSample(sample, tick, MasterSemaphore::WaitSource::Swapchain,
+                                            !can_wait);
         }
         const auto trace_waited = trace ? std::chrono::steady_clock::now()
                                         : std::chrono::steady_clock::time_point{};
         double trace_requested_ms{};
         double trace_sleep_ms{};
         double trace_slept_ms{};
-        if (Settings::values.use_speed_limit.GetValue() && target_fps > 0.0) {
+        if (Settings::SpeedLimitEnabled() && target_fps > 0.0) {
             auto now = std::chrono::steady_clock::now();
             if (const auto paced = frame_pacer.Next(now, target_fps, game_frame_presents)) {
                 const auto target_time = *paced;
@@ -370,7 +382,7 @@ public:
                          "cpu_wait_wall_ms={:.3f} pace_requested_ms={:.3f} "
                          "sleep_requested_ms={:.3f} sleep_actual_wall_ms={:.3f} "
                          "pace_actual_wall_ms={:.3f}",
-                         target_fps, Settings::values.use_speed_limit.GetValue(), may_flush,
+                         target_fps, Settings::SpeedLimitEnabled(), may_flush,
                          std::chrono::duration<double, std::milli>(trace_waited - trace_start).count(),
                          trace_requested_ms, trace_sleep_ms, trace_slept_ms,
                          std::chrono::duration<double, std::milli>(end - trace_waited).count());

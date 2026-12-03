@@ -15,6 +15,7 @@
 #include <fmt/format.h>
 
 #include "common/error.h"
+#include "core/hle/service/sockets/nextendo_redirect.h"
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -975,7 +976,7 @@ Socket::~Socket() {
     fd = INVALID_SOCKET;
 }
 
-Socket::Socket(Socket&& rhs) noexcept {
+Socket::Socket(Socket&& rhs) noexcept : nextendo_connection{std::move(rhs.nextendo_connection)} {
     fd = std::exchange(rhs.fd, INVALID_SOCKET);
     socket_type = rhs.socket_type;
     socket_domain = rhs.socket_domain;
@@ -984,6 +985,12 @@ Socket::Socket(Socket&& rhs) noexcept {
     reuse_addr = rhs.reuse_addr;
     reuse_port = rhs.reuse_port;
 #endif
+}
+
+void Socket::EnableNextendoTracking() {
+    if (Common::Nextendo::GameOnlineEnabled()) {
+        nextendo_connection.emplace();
+    }
 }
 
 template <typename T>
@@ -1110,6 +1117,12 @@ Errno Socket::Connect(SockAddrIn addr_in) {
     if (socket_type == Type::STREAM) {
         addr_in = LocalRedirect::ConnectTarget(addr_in);
     }
+    const bool provider = socket_type == Type::STREAM && nextendo_connection.has_value() &&
+                          !LocalRedirect::IsLoopback(addr_in) &&
+                          Service::Sockets::Nextendo::IsProviderEndpoint(addr_in);
+    if (provider) {
+        nextendo_connection->Connect();
+    }
     const HostSockAddr host_addr_in = TranslateFromSockAddrIn(addr_in);
     if (connect(fd, host_addr_in.Get(), host_addr_in.len) != SOCKET_ERROR) {
 #ifdef _WIN32
@@ -1122,7 +1135,40 @@ Errno Socket::Connect(SockAddrIn addr_in) {
         return Errno::SUCCESS;
     }
 
-    return ForDomain(socket_domain, GetAndLogLastError());
+    const auto error = GetAndLogLastError();
+    if (provider && error != Errno::INPROGRESS && error != Errno::AGAIN &&
+        error != Errno::ISCONN && error != Errno::OTHER) {
+        nextendo_connection->Disconnect();
+    }
+    return ForDomain(socket_domain, error);
+}
+
+void Socket::TrackDatagram(const SockAddrIn* address, bool outgoing) {
+    if (socket_type != Type::DGRAM || !nextendo_connection) {
+        return;
+    }
+    SockAddrIn peer{};
+    if (!address) {
+        sockaddr_storage native{};
+        socklen_t length = sizeof(native);
+        if (getpeername(fd, reinterpret_cast<sockaddr*>(&native), &length) == SOCKET_ERROR) {
+            return;
+        }
+        peer = TranslateToSockAddrIn(native);
+        address = &peer;
+    }
+    if (!LocalRedirect::IsLoopback(*address)) {
+        nextendo_connection->Datagram(Service::Sockets::Nextendo::IsProviderEndpoint(*address),
+                                      outgoing);
+    }
+}
+
+void Socket::TrackStreamEnd(Errno error, bool eof) {
+    if (socket_type == Type::STREAM && nextendo_connection &&
+        (eof || error == Errno::PIPE || error == Errno::NOTCONN || error == Errno::CONNRESET ||
+         error == Errno::CONNABORTED || error == Errno::TIMEDOUT)) {
+        nextendo_connection->Disconnect();
+    }
 }
 
 std::pair<SockAddrIn, Errno> Socket::GetPeerName() {
@@ -1179,6 +1225,9 @@ Errno Socket::Shutdown(ShutdownHow how) {
         return Errno::SUCCESS;
     }
     if (shutdown(fd, host_how) != SOCKET_ERROR) {
+        if (how == ShutdownHow::RDWR && nextendo_connection) {
+            nextendo_connection->Disconnect();
+        }
         return Errno::SUCCESS;
     }
 
@@ -1247,6 +1296,9 @@ bool Socket::WaitOutDontWait(u64 epoch) {
 #endif
 
 std::pair<s32, Errno> Socket::Recv(int flags, std::span<u8> message) {
+    if (socket_type == Type::DGRAM && nextendo_connection) {
+        return RecvFrom(flags, message, nullptr);
+    }
     ASSERT((flags & ~FLAG_MSG_DONTWAIT) == 0);
     ASSERT(message.size() < static_cast<size_t>((std::numeric_limits<int>::max)()));
 
@@ -1254,10 +1306,13 @@ std::pair<s32, Errno> Socket::Recv(int flags, std::span<u8> message) {
         const auto result = recv(fd, reinterpret_cast<char*>(message.data()),
                                  static_cast<int>(message.size()), host_flags);
         if (result != SOCKET_ERROR) {
+            TrackStreamEnd(Errno::SUCCESS, result == 0 && !message.empty());
             return {static_cast<s32>(result), Errno::SUCCESS};
         }
 
-        return {-1, ForDomain(socket_domain, GetAndLogLastError())};
+        const auto error = ForDomain(socket_domain, GetAndLogLastError());
+        TrackStreamEnd(error);
+        return {-1, error};
     });
 }
 
@@ -1268,20 +1323,28 @@ std::pair<s32, Errno> Socket::RecvFrom(int flags, std::span<u8> message, SockAdd
     return Transfer(flags, [&](int host_flags) -> std::pair<s32, Errno> {
         sockaddr_storage addr_in{};
         socklen_t addrlen = sizeof(addr_in);
-        socklen_t* const p_addrlen = addr ? &addrlen : nullptr;
-        sockaddr* const p_addr_in = addr ? reinterpret_cast<sockaddr*>(&addr_in) : nullptr;
+        const bool read_address = addr || (socket_type == Type::DGRAM && nextendo_connection);
+        socklen_t* const p_addrlen = read_address ? &addrlen : nullptr;
+        sockaddr* const p_addr_in = read_address ? reinterpret_cast<sockaddr*>(&addr_in) : nullptr;
 
         const auto result =
             recvfrom(fd, reinterpret_cast<char*>(message.data()),
                      static_cast<int>(message.size()), host_flags, p_addr_in, p_addrlen);
         if (result != SOCKET_ERROR) {
-            if (addr) {
-                *addr = TranslateToSockAddrIn(addr_in);
+            if (read_address && (addr_in.ss_family == AF_INET || addr_in.ss_family == AF_INET6)) {
+                const auto peer = TranslateToSockAddrIn(addr_in);
+                if (addr) {
+                    *addr = peer;
+                }
+                TrackDatagram(&peer, false);
             }
+            TrackStreamEnd(Errno::SUCCESS, result == 0 && !message.empty());
             return {static_cast<s32>(result), Errno::SUCCESS};
         }
 
-        return {-1, ForDomain(socket_domain, GetAndLogLastError())};
+        const auto error = ForDomain(socket_domain, GetAndLogLastError());
+        TrackStreamEnd(error);
+        return {-1, error};
     });
 }
 
@@ -1295,18 +1358,21 @@ std::pair<s32, Errno> Socket::RecvMsg(int flags, std::span<u8> message, SockAddr
     return Transfer(flags, [&](int host_flags) -> std::pair<s32, Errno> {
         const int native_flags = peek_flags | host_flags;
         sockaddr_storage addr_in{};
+        const bool read_address = addr || (socket_type == Type::DGRAM && nextendo_connection);
 #ifdef _WIN32
         // A datagram that does not fit fills message with its start and fails with WSAEMSGSIZE,
         // which recvmsg reports as a successful receive with MSG_TRUNC.
         socklen_t addrlen = sizeof(addr_in);
         const auto result =
             recvfrom(fd, reinterpret_cast<char*>(message.data()), static_cast<int>(message.size()),
-                     native_flags, addr ? reinterpret_cast<sockaddr*>(&addr_in) : nullptr,
-                     addr ? &addrlen : nullptr);
+                     native_flags, read_address ? reinterpret_cast<sockaddr*>(&addr_in) : nullptr,
+                     read_address ? &addrlen : nullptr);
         s32 received = static_cast<s32>(result);
         if (result == SOCKET_ERROR) {
             if (WSAGetLastError() != WSAEMSGSIZE) {
-                return {-1, ForDomain(socket_domain, GetAndLogLastError())};
+                const auto error = ForDomain(socket_domain, GetAndLogLastError());
+                TrackStreamEnd(error);
+                return {-1, error};
             }
             received = static_cast<s32>(message.size());
             msg_flags |= FLAG_MSG_TRUNC;
@@ -1316,22 +1382,29 @@ std::pair<s32, Errno> Socket::RecvMsg(int flags, std::span<u8> message, SockAddr
         iov.iov_base = message.data();
         iov.iov_len = message.size();
         msghdr header{};
-        header.msg_name = addr ? &addr_in : nullptr;
-        header.msg_namelen = addr ? static_cast<socklen_t>(sizeof(addr_in)) : 0;
+        header.msg_name = read_address ? &addr_in : nullptr;
+        header.msg_namelen = read_address ? static_cast<socklen_t>(sizeof(addr_in)) : 0;
         header.msg_iov = &iov;
         header.msg_iovlen = 1;
         const auto result = recvmsg(fd, &header, native_flags);
         if (result == SOCKET_ERROR) {
-            return {-1, ForDomain(socket_domain, GetAndLogLastError())};
+            const auto error = ForDomain(socket_domain, GetAndLogLastError());
+            TrackStreamEnd(error);
+            return {-1, error};
         }
         const s32 received = static_cast<s32>(result);
         if ((header.msg_flags & MSG_TRUNC) != 0) {
             msg_flags |= FLAG_MSG_TRUNC;
         }
 #endif
-        if (addr) {
-            *addr = TranslateToSockAddrIn(addr_in);
+        if (read_address && (addr_in.ss_family == AF_INET || addr_in.ss_family == AF_INET6)) {
+            const auto peer = TranslateToSockAddrIn(addr_in);
+            if (addr) {
+                *addr = peer;
+            }
+            TrackDatagram(&peer, false);
         }
+        TrackStreamEnd(Errno::SUCCESS, received == 0 && !message.empty());
         return {received, Errno::SUCCESS};
     });
 }
@@ -1339,6 +1412,7 @@ std::pair<s32, Errno> Socket::RecvMsg(int flags, std::span<u8> message, SockAddr
 std::pair<s32, Errno> Socket::Send(std::span<const u8> message, int flags) {
     ASSERT(message.size() < static_cast<size_t>((std::numeric_limits<int>::max)()));
     ASSERT((flags & ~FLAG_MSG_DONTWAIT) == 0);
+    TrackDatagram(nullptr, true);
 
     int native_flags = 0;
 #ifdef __unix__
@@ -1351,7 +1425,9 @@ std::pair<s32, Errno> Socket::Send(std::span<const u8> message, int flags) {
             return {static_cast<s32>(result), Errno::SUCCESS};
         }
 
-        return {-1, ForDomain(socket_domain, GetAndLogLastError(CallType::Send))};
+        const auto error = ForDomain(socket_domain, GetAndLogLastError(CallType::Send));
+        TrackStreamEnd(error);
+        return {-1, error};
     });
 }
 
@@ -1370,6 +1446,7 @@ std::pair<s32, Errno> Socket::SendTo(u32 flags, std::span<const u8> message,
         to = host_addr_in.Get();
     }
     const int to_len = static_cast<int>(host_addr_in.len);
+    TrackDatagram(addr, true);
 
     return Transfer(static_cast<int>(flags), [&](int host_flags) -> std::pair<s32, Errno> {
         const auto result = sendto(fd, reinterpret_cast<const char*>(message.data()),
@@ -1378,7 +1455,9 @@ std::pair<s32, Errno> Socket::SendTo(u32 flags, std::span<const u8> message,
             return {static_cast<s32>(result), Errno::SUCCESS};
         }
 
-        return {-1, ForDomain(socket_domain, GetAndLogLastError(CallType::Send))};
+        const auto error = ForDomain(socket_domain, GetAndLogLastError(CallType::Send));
+        TrackStreamEnd(error);
+        return {-1, error};
     });
 }
 
@@ -1388,13 +1467,21 @@ Errno Socket::Close() {
         LOG_WARNING(Network, "closesocket failed, socket may already be closed");
     }
     fd = INVALID_SOCKET;
+    if (nextendo_connection) {
+        nextendo_connection->Disconnect();
+    }
 
     return Errno::SUCCESS;
 }
 
 std::pair<Errno, Errno> Socket::GetPendingError() {
     auto [pending_err, getsockopt_err] = GetSockOpt<int>(fd, SOL_SOCKET, SO_ERROR);
-    return {TranslateNativeError(pending_err), getsockopt_err};
+    const auto error = TranslateNativeError(pending_err);
+    if (nextendo_connection && getsockopt_err == Errno::SUCCESS && error != Errno::SUCCESS &&
+        error != Errno::AGAIN && error != Errno::INPROGRESS) {
+        nextendo_connection->Disconnect();
+    }
+    return {error, getsockopt_err};
 }
 
 #ifdef _WIN32

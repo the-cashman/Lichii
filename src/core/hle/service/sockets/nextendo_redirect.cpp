@@ -9,6 +9,7 @@
 #include <charconv>
 #include <mutex>
 #include <ranges>
+#include <set>
 #include <sstream>
 #include <unordered_map>
 #include <vector>
@@ -177,6 +178,22 @@ std::optional<std::string> WildcardHostsEntry(const std::vector<HostsEntry>& ent
 
 std::mutex host_mutex;
 std::unordered_map<std::string, std::string> host_for_address;
+std::set<Network::IPv4Address> provider_ipv4;
+std::set<Network::IPv6Address> provider_ipv6;
+
+std::optional<Network::IPv4Address> EndpointIPv4(const Network::SockAddrIn& address) {
+    if (address.family == Network::Domain::INET) {
+        return address.ip;
+    }
+    constexpr std::array<u8, 12> mapped{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+    if (address.family == Network::Domain::INET6 &&
+        std::ranges::equal(mapped, std::span(address.ip6).first<12>())) {
+        Network::IPv4Address ip;
+        std::ranges::copy(std::span(address.ip6).last<4>(), ip.begin());
+        return ip;
+    }
+    return std::nullopt;
+}
 
 } // namespace
 
@@ -266,6 +283,44 @@ std::string HostForAddress(const std::string& address) {
     std::scoped_lock lock{host_mutex};
     const auto it = host_for_address.find(address);
     return it == host_for_address.end() ? std::string{} : it->second;
+}
+
+void RememberProviderAddress(const Network::SockAddrIn& address, std::string_view host,
+                             u64 program_id, bool redirected) {
+    if (!Common::Nextendo::GameOnlineEnabled()) {
+        return;
+    }
+    const auto name = Common::ToLower(std::string{host});
+    if (!IsDomainOrSubdomain(name, "nextendo.network") &&
+        !(redirected && Classify(name, program_id))) {
+        return;
+    }
+    std::scoped_lock lock{host_mutex};
+    if (const auto ip = EndpointIPv4(address)) {
+        provider_ipv4.insert(*ip);
+    } else if (address.family == Network::Domain::INET6) {
+        provider_ipv6.insert(address.ip6);
+    }
+}
+
+bool IsProviderEndpoint(const Network::SockAddrIn& address) {
+    if (const auto ip = EndpointIPv4(address)) {
+        if (ip == ParseIPv4(Settings::values.nextendo_server_ip.GetValue()) ||
+            ip == ParseIPv4(Settings::values.nextendo_nat_ip.GetValue())) {
+            return true;
+        }
+        std::scoped_lock lock{host_mutex};
+        return provider_ipv4.contains(*ip);
+    }
+    std::scoped_lock lock{host_mutex};
+    return address.family == Network::Domain::INET6 && provider_ipv6.contains(address.ip6);
+}
+
+void ClearRememberedHosts() {
+    std::scoped_lock lock{host_mutex};
+    host_for_address.clear();
+    provider_ipv4.clear();
+    provider_ipv6.clear();
 }
 
 std::vector<u8> AlpnProtocols(std::string_view host_in, std::span<const u8> requested) {

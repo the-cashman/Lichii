@@ -809,6 +809,12 @@ FN_MAX_LIMIT_LIST
         return cooperative_hmma_16x16x16;
     }
 
+    /// Returns true if the guest's HMMA can run through shared memory on 8x8x8 cooperative
+    /// matrices with fp16 inputs and an fp32 accumulator.
+    bool IsCooperativeHmma8x8x8Supported() const {
+        return cooperative_hmma_8x8x8;
+    }
+
     /// Returns true if the device supports VK_KHR_shader_maximal_reconvergence.
     bool IsKhrShaderMaximalReconvergenceSupported() const {
         return extensions.shader_maximal_reconvergence &&
@@ -1560,6 +1566,7 @@ private:
     bool float16_math{};                       ///< Shaders may do float16 arithmetic.
     bool cooperative_hmma_16x8x16{};           ///< HMMA runs on the guest's matrix shape.
     bool cooperative_hmma_16x16x16{};          ///< HMMA runs on 16x16x16 matrices.
+    bool cooperative_hmma_8x8x8{};             ///< HMMA runs on 8x8x8 matrices.
     bool fp8_matrix_shapes{}; ///< 16x16x16 FP16 and FP8 matrices with FP32 results (fsr4-vk).
     bool is_integrated{};                      ///< Is GPU an iGPU.
     bool is_virtual{};                         ///< Is GPU a virtual GPU.

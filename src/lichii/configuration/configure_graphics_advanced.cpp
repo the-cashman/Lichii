@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <vector>
+#include <QComboBox>
 #include <QLabel>
 #include <qnamespace.h>
 #include "common/settings.h"
@@ -62,6 +63,22 @@ void ConfigureGraphicsAdvanced::Setup(const ConfigurationShared::Builder& builde
 
     for (const auto& [id, widget] : normal_hold) {
         normal_layout.addWidget(widget);
+    }
+
+    // The wait per frame applies only to the Bounded mode. Hidden rather than disabled, as on
+    // the graphics page: a disabled widget would read as using the global value.
+    const auto mode = normal_hold.find(Settings::values.native_async_draws.Id());
+    const auto wait = normal_hold.find(Settings::values.native_pipeline_wait_ms.Id());
+    if (mode != normal_hold.end() && wait != normal_hold.end()) {
+        auto* combobox = static_cast<ConfigurationShared::Widget*>(mode->second)->combobox;
+        if (combobox != nullptr) {
+            const auto update = [combobox, row = wait->second] {
+                row->setVisible(combobox->currentData().toUInt() ==
+                                static_cast<u32>(Settings::NativeAsyncDraws::Bounded));
+            };
+            update();
+            connect(combobox, &QComboBox::currentIndexChanged, this, update);
+        }
     }
 }
 

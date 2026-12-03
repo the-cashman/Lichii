@@ -26,6 +26,10 @@ namespace Core {
 
 class System;
 
+namespace Frontend {
+struct ErrorCode;
+}
+
 class Reporter {
 public:
     enum class FSAccessLogPolicy { Disk, Disabled };
@@ -67,7 +71,7 @@ public:
                         std::optional<u64> process_id = {}, std::optional<u128> user_id = {}) const;
 
     // Used by error applet
-    void SaveErrorReport(u64 title_id, Result result,
+    void SaveErrorReport(u64 title_id, const Frontend::ErrorCode& error,
                          const std::optional<std::string>& custom_text_main = {},
                          const std::optional<std::string>& custom_text_detail = {}) const;
 

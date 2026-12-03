@@ -387,6 +387,7 @@ void ResetMetadata(bool show_message) {
 
     if (!Common::FS::Exists(Common::FS::GetEdenPath(Common::FS::EdenPath::CacheDir) /
                             "game_list/")) {
+        UISettings::values.reset_game_list_cache_pending = true;
         if (show_message)
             QtCommon::Frontend::Warning(rootObject, title,
                                         tr("The metadata cache is already empty."));
@@ -395,7 +396,7 @@ void ResetMetadata(bool show_message) {
         if (show_message)
             QtCommon::Frontend::Information(rootObject, title,
                                             tr("The operation completed successfully."));
-        UISettings::values.is_game_list_reload_pending.exchange(true);
+        UISettings::values.reset_game_list_cache_pending = true;
     } else {
         if (show_message)
             QtCommon::Frontend::Warning(

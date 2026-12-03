@@ -41,6 +41,7 @@
 #include "common/settings.h"
 #include "lichii/configuration/configuration_shared.h"
 #include "lichii/configuration/shared_widget.h"
+#include "lichii/spotlight/dither.h"
 #include "lichii/spotlight/settings_page.h"
 #include "lichii/spotlight/theme.h"
 #include "lichii/spotlight/top_bar.h"
@@ -75,18 +76,23 @@ public:
         : fill{fill_}, border{border_}, radius{radius_} {
         setProperty("spotlightTransparent", true);
     }
+    /// Follows the background brightness, which can change while the surface is shown.
+    Surface(Color::Source source_, int radius_) : Surface(source_(), radius_) {
+        source = source_;
+    }
 
 protected:
     void paintEvent(QPaintEvent*) override {
         QPainter painter(this);
         painter.setRenderHint(QPainter::Antialiasing);
-        painter.setBrush(fill);
+        painter.setBrush(source ? source() : fill);
         painter.setPen(border.alpha() == 0 ? QPen(Qt::NoPen) : QPen(border));
         painter.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), radius, radius);
     }
 
 private:
     QColor fill;
+    Color::Source source = nullptr;
     QColor border;
     int radius;
 };
@@ -95,11 +101,18 @@ class SettingsBackdrop final : public QWidget {
 protected:
     void paintEvent(QPaintEvent*) override {
         QPainter painter(this);
-        QLinearGradient fill(0, 0, width() * 0.3, height());
-        fill.setColorAt(0, Color::SettingsTop());
-        fill.setColorAt(1, Color::SettingsBottom());
-        painter.fillRect(rect(), fill);
+        const QColor top = Color::SettingsTop();
+        const QColor bottom = Color::SettingsBottom();
+        backdrop.Draw(painter, {top, bottom}, [&](QPainter& image) {
+            QLinearGradient fill(0, 0, width() * 0.3, height());
+            fill.setColorAt(0, top);
+            fill.setColorAt(1, bottom);
+            image.fillRect(rect(), fill);
+        });
     }
+
+private:
+    DitheredBackdrop backdrop{this};
 };
 
 class IconTile final : public QWidget {
@@ -382,7 +395,13 @@ QWidget* NumberField(QAbstractSpinBox* editor) {
     editor->setAlignment(Qt::AlignCenter);
     editor->setFrame(false);
     editor->setFont(Font(13, 600));
-    editor->setStyleSheet(FieldStyle(QString::fromLatin1(editor->metaObject()->className())));
+    // With a style sheet and NoButtons, Qt leaves the line edit 1 px wide unless the buttons
+    // are given a size, so the value was never drawn.
+    const QString type = QString::fromLatin1(editor->metaObject()->className());
+    editor->setStyleSheet(FieldStyle(type) +
+                          QStringLiteral("%1::up-button, %1::down-button { subcontrol-origin: "
+                                         "border; width: 0px; }")
+                              .arg(type));
     editor->setMinimumWidth(56);
     QObject::connect(minus, &QAbstractButton::clicked, editor, &QAbstractSpinBox::stepDown);
     QObject::connect(plus, &QAbstractButton::clicked, editor, &QAbstractSpinBox::stepUp);
@@ -1300,7 +1319,7 @@ SettingsPage::SettingsPage(QWidget* parent, bool per_game) : QWidget(parent) {
     shell->setContentsMargins(0, 0, 0, 0);
     shell->setSpacing(0);
 
-    navigation = new Surface(Color::SettingsSidebar(), 0);
+    navigation = new Surface(Color::SettingsSidebar, 0);
     navigation->setFixedWidth(264);
     sidebar = new QVBoxLayout(navigation);
     sidebar->setContentsMargins(14, 18, 14, 18);
@@ -1426,7 +1445,7 @@ SettingsPage::SettingsPage(QWidget* parent, bool per_game) : QWidget(parent) {
     auto* header_bar = new WindowDragBar(background);
     header_bar->setProperty("spotlightTransparent", true);
     header_row = new QHBoxLayout(header_bar);
-    header_row->setContentsMargins(40, 22, ClientFrame ? 14 : 40, 14);
+    header_row->setContentsMargins(40, 22, ClientFrame() ? 14 : 40, 14);
     header_row->setSpacing(12);
     header_row->addLayout(header, 1);
     mode_switch = new Surface(Color::Field(), 19);
@@ -1440,7 +1459,7 @@ SettingsPage::SettingsPage(QWidget* parent, bool per_game) : QWidget(parent) {
     mode_layout->addWidget(everyday_mode);
     mode_layout->addWidget(advanced_mode);
     header_row->addWidget(mode_switch, 0, Qt::AlignTop);
-    if constexpr (ClientFrame) {
+    if (ClientFrame()) {
         header_bar->AddWindowControls(header_row);
         header_row->itemAt(header_row->count() - 1)->setAlignment(Qt::AlignTop);
         edges = new FrameEdges(this);
@@ -1770,7 +1789,7 @@ QLabel* SettingsPage::PlaceRow(int category, const Slot& slot, const QString& ti
     auto* detail =
         AddRow(rows, slot.title.isEmpty() ? title : slot.title,
                slot.title.isEmpty() ? description : slot.description, {}, {}, control, tooltip);
-    auto* row = detail->parentWidget();
+    auto* row = RowOf(detail);
     row->setProperty("slotOrder", slot.order);
     rows->removeWidget(row);
     int position = 0;
@@ -1945,9 +1964,8 @@ void SettingsPage::BuildPage(int category, Page& page) {
                 control->deleteLater();
                 return;
             }
-            auto* row = PlaceRow(category, *slot, title.isEmpty() ? page.name : title,
-                                 Summary(tooltip), PlainText(tooltip), control)
-                            ->parentWidget();
+            auto* row = RowOf(PlaceRow(category, *slot, title.isEmpty() ? page.name : title,
+                                       Summary(tooltip), PlainText(tooltip), control));
             row->setProperty("sourceVisible", true);
             new VisibilityMirror(sources, source, row, changed);
             return;
@@ -2364,7 +2382,7 @@ void SettingsPage::SetCategory(int category) {
             !ShowsAdvanced(category));
     }
     content->setContentsMargins(entry.wide ? 24 : 40, 0, entry.wide ? 24 : 40, 24);
-    header_row->setContentsMargins(entry.wide ? 24 : 40, 22, ClientFrame ? 14 : 40, 14);
+    header_row->setContentsMargins(entry.wide ? 24 : 40, 22, ClientFrame() ? 14 : 40, 14);
     scroll->setHorizontalScrollBarPolicy(entry.wide ? Qt::ScrollBarAsNeeded
                                                     : Qt::ScrollBarAlwaysOff);
     if (entry.parent != -1) {
@@ -2643,8 +2661,12 @@ QWidget* SettingsPage::Card(const QString& icon, int image_size) {
     return new Surface(Color::FillFaint(), Radius::Card, Color::StrokeSubtle());
 }
 
+QWidget* SettingsPage::RowOf(QLabel* detail) {
+    return qobject_cast<QWidget*>(detail->property("rowWidget").value<QObject*>());
+}
+
 void SettingsPage::NestRow(QLabel* detail) {
-    auto* layout = static_cast<QHBoxLayout*>(detail->parentWidget()->layout());
+    auto* layout = static_cast<QHBoxLayout*>(RowOf(detail)->layout());
     const auto margins = layout->contentsMargins();
     layout->setContentsMargins(46, margins.top(), margins.right(), margins.bottom());
     layout->insertWidget(0, new Elbow, 0, Qt::AlignVCenter);
@@ -2775,8 +2797,14 @@ QLabel* SettingsPage::AddRow(QVBoxLayout* group, const QString& title, const QSt
     detail->setMaximumWidth(420);
     copy->addLayout(title_line);
     copy->addWidget(detail);
-    layout->addLayout(copy, 1);
-    layout->setAlignment(copy, Qt::AlignVCenter);
+    // A widget, not an aligned sub-layout: an aligned layout gets the height its labels need at
+    // their preferred width, which clipped wrapped titles next to wide controls.
+    auto* copy_box = new QWidget;
+    copy_box->setProperty("spotlightTransparent", true);
+    copy_box->setLayout(copy);
+    copy->setContentsMargins(0, 0, 0, 0);
+    layout->addWidget(copy_box, 1, Qt::AlignVCenter);
+    detail->setProperty("rowWidget", QVariant::fromValue<QObject*>(row));
     if (control != nullptr) {
         if (control->metaObject() == &QWidget::staticMetaObject) {
             control->setProperty("spotlightTransparent", true);

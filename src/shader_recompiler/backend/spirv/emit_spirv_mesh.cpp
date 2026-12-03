@@ -209,12 +209,11 @@ void ComputeMeshEpilogue(EmitContext& ctx) {
             copy();
         }
     }
-    // Primitive p: its k vertex indices (map bytes 4 + k * p). Past the count: 0 0 0 for a
-    // triangle (degenerate), MESH_EMULATION_UNUSED_VERTEX for a point or a line. Its lines
-    // follow all the indices, at p * primitive_lines + l.
+    // Primitive p: its k vertex indices (map bytes 4 + k * p). Its lines follow all the
+    // indices, at p * primitive_lines + l.
     const u32 corners{mesh.PrimitiveVertices()};
-    const Id unused_vertex{corners == 3 ? ctx.u32_zero_value
-                                        : ctx.Const(MESH_EMULATION_UNUSED_VERTEX)};
+    const Id unused_vertex{ctx.Const(MESH_EMULATION_UNUSED_VERTEX)};
+    const Id max_vertices{ctx.Const(mesh.max_vertices)};
     const Id index_base{ctx.OpIAdd(ctx.U32[1], block, ctx.Const(vertex_words))};
     const u32 primitive_lines{static_cast<u32>(mesh.primitive_lines.size())};
     const Id primitive_line_base{
@@ -222,18 +221,23 @@ void ComputeMeshEpilogue(EmitContext& ctx) {
     for (u32 first = 0; first < mesh.max_primitives; first += threads) {
         const Id primitive{ctx.OpIAdd(ctx.U32[1], invocation, ctx.Const(first))};
         const auto write = [&] {
-            const Id used{ctx.OpULessThan(ctx.U1, primitive, count)};
+            Id used{ctx.OpULessThan(ctx.U1, primitive, count)};
             const Id offset{ctx.OpIMul(ctx.U32[1], primitive, ctx.Const(corners))};
             const Id byte{ctx.OpIAdd(ctx.U32[1], offset, ctx.Const(4U))};
             const Id destination{ctx.OpIAdd(ctx.U32[1], index_base, offset)};
+            std::array<Id, 3> indices;
             for (u32 element = 0; element < corners; ++element) {
                 const Id map_index{
                     Clamped(ctx, ctx.OpIAdd(ctx.U32[1], byte, ctx.Const(element)),
                             ctx.mesh_map_bytes)};
-                const Id value{ctx.OpLoad(ctx.U32[1], SharedWord(ctx, ctx.mesh_map, map_index))};
+                indices[element] = ctx.OpLoad(ctx.U32[1], SharedWord(ctx, ctx.mesh_map, map_index));
+                const Id in_range{ctx.OpULessThan(ctx.U1, indices[element], max_vertices)};
+                used = ctx.OpLogicalAnd(ctx.U1, used, in_range);
+            }
+            for (u32 element = 0; element < corners; ++element) {
                 ctx.OpStore(
                     OutputWord(ctx, ctx.OpIAdd(ctx.U32[1], destination, ctx.Const(element))),
-                    ctx.OpSelect(ctx.U32[1], used, value, unused_vertex));
+                    ctx.OpSelect(ctx.U32[1], used, indices[element], unused_vertex));
             }
             if (primitive_lines == 0) {
                 return;
@@ -447,90 +451,92 @@ void EmitContext::DefineMeshTaskLookup() {
     OpFunctionEnd();
 }
 
-void EmitMeshPrologue(EmitContext& ctx) {
-    // No branches here: the entry block's label is a phi predecessor for later blocks.
-    const bool as_compute{ctx.runtime_info.mesh_as_compute};
-    if (ctx.stage == Stage::Task) {
-        if (!as_compute) {
-            // A task that culls all its threads never writes the mesh workgroup count, and the
-            // payload starts undefined: launching that many mesh workgroups hangs the GPU.
-            // Every invocation stores the zero (upstream 8e87cf5a66).
-            ctx.OpStore(PayloadWord(ctx, ctx.Const(1U)), ctx.u32_zero_value);
-            Barrier(ctx);
-            return;
-        }
-    } else if (ctx.stage != Stage::Mesh) {
+void EmitContext::DefineComputeMeshPrologue() {
+    if (!runtime_info.mesh_as_compute || (stage != Stage::Task && stage != Stage::Mesh)) {
         return;
-    } else {
+    }
+    compute_mesh_prologue =
+        OpFunction(void_id, spv::FunctionControlMask::MaskNone, TypeFunction(void_id));
+    AddLabel(OpLabel());
+    if (stage == Stage::Mesh) {
+        // Every invocation stores the zero.
+        OpStore(mesh_primitive_count, u32_zero_value);
+    }
+    const Id invocation{LocalInvocation(*this)};
+    const u32 step{(std::max)(mesh_threads, 1U)};
+    const auto for_each_element = [&](u32 count, const auto& write) {
+        for (u32 first = 0; first < count; first += step) {
+            const Id index{OpIAdd(U32[1], invocation, Const(first))};
+            const auto store = [&] { write(index); };
+            if (first + step > count) {
+                If(*this, OpULessThan(U1, index, Const(count)), store);
+            } else {
+                store();
+            }
+        }
+    };
+    const bool has_task{Sirit::ValidId(mesh_group_index)};
+    const u32 stride{(std::max)(runtime_info.mesh_task_payload_stride, 1U)};
+    Id block{};
+    if (has_task) {
+        // Find this workgroup's task and its index within the task's mesh workgroups.
+        const Id global{WorkgroupX(*this)};
+        const Id task{OpFunctionCall(U32[1], mesh_task_lookup, global)};
+        const Id first_group{OpLoad(U32[1], BufferWord(*this, mesh_task_offsets_buffer, task))};
+        OpStore(mesh_group_index, OpISub(U32[1], global, first_group));
+        block = OpIMul(U32[1], task, Const(stride));
+    }
+    // The task wrote stride words; words past them (or with no task) read zero.
+    for_each_element(mesh_info.payload_words, [&](Id word) {
+        Id value{u32_zero_value};
+        if (has_task) {
+            const Id source{OpUMin(U32[1], word, Const(stride - 1))};
+            const Id loaded{OpLoad(U32[1], BufferWord(*this, mesh_task_payload_buffer,
+                                                      OpIAdd(U32[1], block, source)))};
+            value = OpSelect(U32[1], OpULessThan(U1, word, Const(stride)), loaded, u32_zero_value);
+        }
+        OpStore(OpAccessChain(mesh_payload_u32, mesh_payload, word), value);
+    });
+    if (stage == Stage::Mesh) {
+        // A vertex the program never wrote starts as NaN, which the rasterizer drops.
+        const auto& lines{mesh_info.vertex_lines};
+        const u32 num_lines{static_cast<u32>(lines.size())};
+        const Id nan{Const(0x7fc00000U)};
+        for (u32 line = 0; line < num_lines; ++line) {
+            const auto attribute{static_cast<IR::Attribute>(lines[line])};
+            if (attribute < IR::Attribute::PositionX || attribute > IR::Attribute::PositionW) {
+                continue;
+            }
+            for_each_element(mesh_info.max_vertices, [&](Id vertex) {
+                const Id group{OpShiftRightLogical(U32[1], vertex, Const(5U))};
+                const Id slot{OpBitwiseAnd(U32[1], vertex, Const(31U))};
+                const Id index{OpIAdd(U32[1], OpIMul(U32[1], group, Const(num_lines * 32)),
+                                      OpIAdd(U32[1], slot, Const(line * 32)))};
+                OpStore(SharedWord(*this, mesh_attributes, index), nan);
+            });
+        }
+    }
+    Barrier(*this);
+    OpReturn();
+    OpFunctionEnd();
+}
+
+void EmitMeshPrologue(EmitContext& ctx) {
+    // Keep the entry block's label a phi predecessor by branching only in the helper.
+    if (Sirit::ValidId(ctx.compute_mesh_prologue)) {
+        ctx.OpFunctionCall(ctx.void_id, ctx.compute_mesh_prologue);
+        return;
+    }
+    if (ctx.stage == Stage::Task) {
+        // A task that culls all its threads never writes the mesh workgroup count, and the
+        // payload starts undefined: launching that many mesh workgroups hangs the GPU.
+        // Every invocation stores the zero (upstream 8e87cf5a66).
+        ctx.OpStore(PayloadWord(ctx, ctx.Const(1U)), ctx.u32_zero_value);
+    } else if (ctx.stage == Stage::Mesh) {
         // Every invocation stores the zero.
         ctx.OpStore(ctx.mesh_primitive_count, ctx.u32_zero_value);
-    }
-    if (as_compute) {
-        const Id invocation{LocalInvocation(ctx)};
-        const u32 step{(std::max)(ctx.mesh_threads, 1U)};
-        const u32 words{ctx.mesh_info.payload_words};
-        if (ctx.stage == Stage::Mesh && Sirit::ValidId(ctx.mesh_group_index)) {
-            // Mesh emulation with a task: find this workgroup's task and its index within the
-            // task's mesh workgroups, and copy the task's payload into the input region. Words
-            // past the payload are clamped to its last one, so every store writes a real word.
-            const Id global{WorkgroupX(ctx)};
-            const Id task{ctx.OpFunctionCall(ctx.U32[1], ctx.mesh_task_lookup, global)};
-            const Id first_group{
-                ctx.OpLoad(ctx.U32[1], BufferWord(ctx, ctx.mesh_task_offsets_buffer, task))};
-            ctx.OpStore(ctx.mesh_group_index, ctx.OpISub(ctx.U32[1], global, first_group));
-            // The task wrote stride words; words past them (a larger mesh region) read zero.
-            const u32 stride{(std::max)(ctx.runtime_info.mesh_task_payload_stride, 1U)};
-            const Id block{ctx.OpIMul(ctx.U32[1], task, ctx.Const(stride))};
-            for (u32 first = 0; first < words; first += step) {
-                const Id word{ctx.OpUMin(ctx.U32[1],
-                                         ctx.OpIAdd(ctx.U32[1], invocation, ctx.Const(first)),
-                                         ctx.Const(words - 1))};
-                const Id source{ctx.OpUMin(ctx.U32[1], word, ctx.Const(stride - 1))};
-                const Id value{ctx.OpLoad(ctx.U32[1],
-                                          BufferWord(ctx, ctx.mesh_task_payload_buffer,
-                                                     ctx.OpIAdd(ctx.U32[1], block, source)))};
-                ctx.OpStore(PayloadWord(ctx, word),
-                            ctx.OpSelect(ctx.U32[1],
-                                         ctx.OpULessThan(ctx.U1, word, ctx.Const(stride)), value,
-                                         ctx.u32_zero_value));
-            }
-        } else {
-            // Without a task (and for the task's own output): plain workgroup memory, zeroed so
-            // words nobody writes read as zero, not garbage. Indices past the region are clamped
-            // to its last word, which is zeroed as well.
-            for (u32 first = 0; first < words; first += step) {
-                ctx.OpStore(PayloadWord(ctx, ctx.OpIAdd(ctx.U32[1], invocation, ctx.Const(first))),
-                            ctx.u32_zero_value);
-            }
-        }
-        if (ctx.stage == Stage::Mesh) {
-            // Workgroup memory keeps whatever the previous workgroup left. A primitive that uses
-            // a vertex the program never wrote would draw a stray triangle, so every vertex
-            // position starts as NaN, which the rasterizer drops.
-            const auto& lines{ctx.mesh_info.vertex_lines};
-            const u32 num_lines{static_cast<u32>(lines.size())};
-            const Id nan{ctx.Const(0x7fc00000U)};
-            const u32 max_vertices{ctx.mesh_info.max_vertices};
-            for (u32 line = 0; line < num_lines; ++line) {
-                const auto attribute{static_cast<IR::Attribute>(lines[line])};
-                if (attribute < IR::Attribute::PositionX || attribute > IR::Attribute::PositionW) {
-                    continue;
-                }
-                for (u32 first = 0; first < max_vertices; first += step) {
-                    // Past the last vertex the index is clamped to it, which is a NaN store too.
-                    const Id vertex{ctx.OpUMin(ctx.U32[1],
-                                               ctx.OpIAdd(ctx.U32[1], invocation, ctx.Const(first)),
-                                               ctx.Const(max_vertices - 1))};
-                    const Id group{ctx.OpShiftRightLogical(ctx.U32[1], vertex, ctx.Const(5U))};
-                    const Id slot{ctx.OpBitwiseAnd(ctx.U32[1], vertex, ctx.Const(31U))};
-                    const Id index{ctx.OpIAdd(
-                        ctx.U32[1],
-                        ctx.OpIMul(ctx.U32[1], group, ctx.Const(num_lines * 32)),
-                        ctx.OpIAdd(ctx.U32[1], slot, ctx.Const(line * 32)))};
-                    ctx.OpStore(SharedWord(ctx, ctx.mesh_attributes, index), nan);
-                }
-            }
-        }
+    } else {
+        return;
     }
     Barrier(ctx);
 }
@@ -608,18 +614,13 @@ std::vector<u32> EmitMeshEmulationVertex(const Profile& profile, const MeshInfo&
         module.Decorate(point_size_output, spv::Decoration::BuiltIn, spv::BuiltIn::PointSize);
         interfaces.push_back(point_size_output);
     }
-    // Points and lines past the primitive count are culled with a clip distance: a repeated
-    // index is not degenerate for them, and a position outside the view volume alone still let
-    // RADV draw such points.
-    Id clip_distance{};
-    if (corners != 3) {
-        module.AddCapability(spv::Capability::ClipDistance);
-        const Id clip_array{module.TypeArray(f32_type, constant(1))};
-        clip_distance = module.AddGlobalVariable(
-            module.TypePointer(spv::StorageClass::Output, clip_array), spv::StorageClass::Output);
-        module.Decorate(clip_distance, spv::Decoration::BuiltIn, spv::BuiltIn::ClipDistance);
-        interfaces.push_back(clip_distance);
-    }
+    // A degenerate triangle can still rasterize, e.g. with conservative rasterization.
+    module.AddCapability(spv::Capability::ClipDistance);
+    const Id clip_array{module.TypeArray(f32_type, constant(1))};
+    const Id clip_distance{module.AddGlobalVariable(
+        module.TypePointer(spv::StorageClass::Output, clip_array), spv::StorageClass::Output)};
+    module.Decorate(clip_distance, spv::Decoration::BuiltIn, spv::BuiltIn::ClipDistance);
+    interfaces.push_back(clip_distance);
     std::array<Id, IR::NUM_GENERICS> generics{};
     const auto define_generic = [&](IR::Attribute attribute) {
         const u32 index{IR::GenericAttributeIndex(attribute)};
@@ -700,6 +701,7 @@ std::vector<u32> EmitMeshEmulationVertex(const Profile& profile, const MeshInfo&
         u32_type, module.OpIAdd(u32_type, block, constant(mesh.max_vertices * vertex_lines)),
         module.OpIAdd(u32_type, module.OpIMul(u32_type, primitive, constant(corners)), corner))};
     const Id index{load(index_word)};
+    const Id unused{module.OpIEqual(bool_type, index, constant(MESH_EMULATION_UNUSED_VERTEX))};
     const Id vertex{
         module.OpUMin(u32_type, index, constant((std::max)(mesh.max_vertices, 1U) - 1))};
     const Id vertex_base{
@@ -707,7 +709,8 @@ std::vector<u32> EmitMeshEmulationVertex(const Profile& profile, const MeshInfo&
 
     module.OpStore(position, default_vec4);
     if (Sirit::ValidId(point_size_output)) {
-        module.OpStore(point_size_output, module.Constant(f32_type, point_size));
+        module.OpStore(point_size_output, module.OpSelect(f32_type, unused, one_f,
+                                                          module.Constant(f32_type, point_size)));
     }
     for (const Id generic : generics) {
         if (Sirit::ValidId(generic)) {
@@ -734,7 +737,7 @@ std::vector<u32> EmitMeshEmulationVertex(const Profile& profile, const MeshInfo&
                                                 constant(IR::GenericAttributeElement(attribute))),
                            value);
         } else if (attribute == IR::Attribute::PointSize && Sirit::ValidId(point_size_output)) {
-            module.OpStore(point_size_output, value);
+            module.OpStore(point_size_output, module.OpSelect(f32_type, unused, one_f, value));
         }
     }
     // The primitive's lines, after all the block's indices: the same on each of its vertices.
@@ -757,7 +760,8 @@ std::vector<u32> EmitMeshEmulationVertex(const Profile& profile, const MeshInfo&
                                                 constant(IR::GenericAttributeElement(attribute))),
                            module.OpBitcast(f32_type, word));
         } else {
-            module.OpStore(primitive_targets[line], word);
+            module.OpStore(primitive_targets[line],
+                           module.OpSelect(u32_type, unused, constant(0), word));
         }
     }
     // OpenGL-style clip space, as the mesh epilogue's ConvertDepth: z = (z + w) / 2.
@@ -766,21 +770,15 @@ std::vector<u32> EmitMeshEmulationVertex(const Profile& profile, const MeshInfo&
                                  module.Constant(f32_type, 0.5f))};
         module.OpStore(module.OpAccessChain(output_f32, position, constant(2)), z);
     }
-    // A point or line past the primitive count: outside the clip volume (x and y beyond w), so
-    // nothing is drawn for it.
-    if (corners != 3) {
-        const Id outside{module.ConstantComposite(
-            vec4_type, std::array<Id, 4>{module.Constant(f32_type, 2.0f),
-                                         module.Constant(f32_type, 2.0f), zero_f, one_f})};
-        const Id unused{module.OpIEqual(bool_type, index, constant(MESH_EMULATION_UNUSED_VERTEX))};
-        const Id unused4{module.OpCompositeConstruct(module.TypeVector(bool_type, 4), unused,
-                                                     unused, unused, unused)};
-        module.OpStore(position, module.OpSelect(vec4_type, unused4, outside,
-                                                 module.OpLoad(vec4_type, position)));
-        module.OpStore(module.OpAccessChain(output_f32, clip_distance, constant(0)),
-                       module.OpSelect(f32_type, unused, module.Constant(f32_type, -1.0f),
-                                       one_f));
-    }
+    const Id outside{module.ConstantComposite(
+        vec4_type, std::array<Id, 4>{module.Constant(f32_type, 2.0f),
+                                     module.Constant(f32_type, 2.0f), zero_f, one_f})};
+    const Id unused4{module.OpCompositeConstruct(module.TypeVector(bool_type, 4), unused, unused,
+                                                 unused, unused)};
+    module.OpStore(
+        position, module.OpSelect(vec4_type, unused4, outside, module.OpLoad(vec4_type, position)));
+    module.OpStore(module.OpAccessChain(output_f32, clip_distance, constant(0)),
+                   module.OpSelect(f32_type, unused, module.Constant(f32_type, -1.0f), one_f));
     module.OpReturn();
     module.OpFunctionEnd();
     module.AddEntryPoint(spv::ExecutionModel::Vertex, main, "main", interfaces);

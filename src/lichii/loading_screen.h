@@ -56,6 +56,8 @@ private:
     QColor tint;
     u64 program_id = 0;
     QPixmap backdrop;
+    // The Scrim colour the backdrop was painted with.
+    QColor backdrop_scrim;
     QString title;
     QString version;
     QString estimate;
@@ -65,6 +67,8 @@ private:
     QAbstractButton* cancel_button = nullptr;
     QAction* cancel_action = nullptr;
     QTimer repaint;
+    // Paints the backdrop again once a resize has settled; until then the old one is stretched.
+    QTimer backdrop_settle;
     QVariantAnimation fade;
     std::chrono::steady_clock::time_point slow_shader_start{};
     std::chrono::steady_clock::time_point previous_time{};

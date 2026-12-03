@@ -7,6 +7,44 @@
 
 using namespace VideoCommon::OotNetwork;
 
+TEST_CASE("The network is not bypassed while a temporal upscale really runs",
+          "[video_core][oot_network]") {
+    CHECK(UpscaleRanRecently(true, true, false, 11, 11));
+    CHECK(UpscaleRanRecently(true, true, false, 10, 11));
+    // Two frames without an upscale, none ever run, a failed evaluation, no upscaler on this
+    // device, or the setting off: all of them keep the network bypassed.
+    CHECK_FALSE(UpscaleRanRecently(true, true, false, 9, 11));
+    CHECK_FALSE(UpscaleRanRecently(true, true, false, 0, 11));
+    CHECK_FALSE(UpscaleRanRecently(true, true, true, 11, 11));
+    CHECK_FALSE(UpscaleRanRecently(true, false, false, 11, 11));
+    CHECK_FALSE(UpscaleRanRecently(false, true, false, 11, 11));
+}
+
+TEST_CASE("The network is bypassed between declines only while the upscaler is parked",
+          "[video_core][oot_network]") {
+    // Never parked: the network runs, which is how the upscaler gets tried at all.
+    CHECK_FALSE(BypassWhileParked(0, 500));
+    CHECK(BypassWhileParked(530, 500));
+    CHECK(BypassWhileParked(530, 529));
+    // The parked frame is the retry itself, so it runs the network.
+    CHECK_FALSE(BypassWhileParked(530, 530));
+    CHECK_FALSE(BypassWhileParked(530, 531));
+}
+
+TEST_CASE("The bypass composes temporal state with the park", "[video_core][oot_network]") {
+    // Temporal upscaling off, or resolved to Native: the bypass is the whole feature and always
+    // applies, whether or not a park was ever set.
+    CHECK(BypassOotNetworkNow(false, 0, 500));
+    CHECK(BypassOotNetworkNow(false, 530, 500));
+    CHECK(BypassOotNetworkNow(false, 530, 599));
+    // Temporal upscaling on: the network runs unless the upscaler is parked, because that dispatch
+    // is how it gets tried again.
+    CHECK_FALSE(BypassOotNetworkNow(true, 0, 500));
+    CHECK(BypassOotNetworkNow(true, 530, 500));
+    CHECK(BypassOotNetworkNow(true, 530, 529));
+    CHECK_FALSE(BypassOotNetworkNow(true, 530, 530));
+}
+
 TEST_CASE("Unused AA dispatch requires confirmed output replacement and a skipped prepass",
           "[video_core][oot_network]") {
     CHECK_FALSE(ShouldSkipUnusedDispatch(UnusedDispatchProgramKey, false, false));

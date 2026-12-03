@@ -6,6 +6,9 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include "common/nextendo.h"
+#include "common/scope_exit.h"
+#include "common/settings.h"
 #include "video_core/host_vsync.h"
 
 namespace HostVsync = VideoCore::HostVsync;
@@ -36,4 +39,36 @@ TEST_CASE("HostVsync counts timer starts against the FPS limit", "[video_core][h
     REQUIRE(HostVsync::TimerTick(&owner, 16ms, [&] { ++starts; }));
     REQUIRE(starts == 3);
     HostVsync::Reset();
+}
+
+TEST_CASE("HostVsync drops a display start already scheduled when Nextendo connects",
+          "[video_core][host_vsync]") {
+    const bool saved = Settings::values.nextendo_enabled.GetValue();
+    SCOPE_EXIT {
+        Settings::values.nextendo_enabled = saved;
+        HostVsync::Reset();
+    };
+    Settings::values.nextendo_enabled = true;
+    const Common::Nextendo::GameOnlinePlay game;
+    Common::Nextendo::GameConnection connection;
+    const auto start = HostVsync::Clock::now() - 2 * Common::Nextendo::GameConnection::Grace;
+    const int owner = 0;
+    int starts = 0;
+    HostVsync::Reset();
+    HostVsync::AddListener(&owner, [&] { ++starts; });
+    HostVsync::SetPacing(&owner, true, 120);
+    REQUIRE(HostVsync::NextStart(start));
+
+    connection.Connect(start);
+    CHECK_FALSE(HostVsync::Active());
+    CHECK_FALSE(HostVsync::NextStart(start));
+    HostVsync::StartFrame();
+    CHECK(starts == 0);
+    CHECK(HostVsync::TimerTick(&owner, 16ms, [&] { ++starts; }));
+    CHECK(starts == 1);
+
+    connection.Disconnect(start);
+    CHECK(HostVsync::Active());
+    HostVsync::StartFrame();
+    CHECK(starts == 2);
 }

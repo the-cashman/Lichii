@@ -175,6 +175,8 @@ public:
     static QAbstractButton* Manage(const QString& text = {});
     /// Indents a row AddRow made under the one before it, with an elbow.
     static void NestRow(QLabel* detail);
+    /// The row AddRow made around the detail label it returned.
+    static QWidget* RowOf(QLabel* detail);
     static ConfigurationShared::Widget* Editor(QWidget* page,
                                                const Settings::BasicSetting& setting);
     static QWidget* BindSetting(ConfigurationShared::Widget* source);

@@ -28,6 +28,7 @@
 #include "core/hle/kernel/k_process.h"
 #include "core/hle/service/filesystem/filesystem.h"
 #include "core/loader/deconstructed_rom_directory.h"
+#include "core/loader/loose_metadata.h"
 #include "core/loader/nso.h"
 
 #ifdef HAS_NCE
@@ -379,27 +380,14 @@ std::string RomFSProductVersion(const FileSys::VirtualDir& romfs_dir) {
 // ExeFS or in the game folder above it (<game>/exefs/main, <game>/base/exefs/main and
 // <game>/updates/<title id>/exefs/main layouts).
 std::vector<FileSys::VirtualDir> FindSidecarDirs(const FileSys::VirtualDir& exefs_dir) {
-    const auto equals_ignore_case = [](const std::string& a, std::string_view b) {
-        return a.size() == b.size() &&
-               std::equal(a.begin(), a.end(), b.begin(), [](char x, char y) {
-                   return std::tolower(static_cast<unsigned char>(x)) ==
-                          std::tolower(static_cast<unsigned char>(y));
-               });
-    };
-
     std::vector<FileSys::VirtualDir> dirs{exefs_dir};
-    for (auto dir = exefs_dir; dirs.size() < 4;) {
+    for (auto dir = exefs_dir; dirs.size() < LooseMetadata::MaxDirectories;) {
         const auto parent = dir->GetParentDirectory();
         if (parent == nullptr) {
             break;
         }
-        const auto& name = parent->GetName();
         dirs.push_back(parent);
-        const bool storage_level =
-            equals_ignore_case(name, "base") || equals_ignore_case(name, "update") ||
-            equals_ignore_case(name, "updates") ||
-            (!name.empty() && name.find_first_not_of("0123456789abcdefABCDEF") == std::string::npos);
-        if (!storage_level) {
+        if (!LooseMetadata::IsStorageDirectory(parent->GetName())) {
             break;
         }
         dir = parent;
@@ -493,8 +481,7 @@ AppLoader_DeconstructedRomDirectory::AppLoader_DeconstructedRomDirectory(FileSys
             const auto& files = sidecar_dir->GetFiles();
             const auto icon_iter =
                 std::find_if(files.begin(), files.end(), [](const FileSys::VirtualFile& f) {
-                    return f->GetExtension() == "png" || f->GetExtension() == "jpg" ||
-                           f->GetExtension() == "bmp" || f->GetExtension() == "jpeg";
+                    return LooseMetadata::IsImageExtension(f->GetExtension());
                 });
             if (icon_iter != files.end()) {
                 icon_data = (*icon_iter)->ReadAllBytes();
@@ -513,7 +500,9 @@ AppLoader_DeconstructedRomDirectory::AppLoader_DeconstructedRomDirectory(FileSys
         const auto& files = sidecar_dir->GetFiles();
         const auto nacp_iter =
             std::find_if(files.begin(), files.end(),
-                         [](const FileSys::VirtualFile& f) { return f->GetExtension() == "nacp"; });
+                         [](const FileSys::VirtualFile& f) {
+                             return LooseMetadata::IsControlExtension(f->GetExtension());
+                         });
         if (nacp_iter != files.end()) {
             nacp_file = *nacp_iter;
             break;

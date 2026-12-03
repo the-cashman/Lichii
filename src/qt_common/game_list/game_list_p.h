@@ -120,6 +120,12 @@ public:
     static constexpr int HasIconRole = SortRole + 5;
     /// True when the game's main.npdm says it is a Switch 2 program.
     static constexpr int Switch2Role = SortRole + 6;
+    /// The library folder the game was found in: its path, or what the folder holds for the SD
+    /// card and NAND. Only the flat library sets it.
+    static constexpr int LibraryFolderRole = SortRole + 7;
+    /// The library folder's short name, set only when the same game is also in another folder.
+    static constexpr int LibraryFolderNameRole = SortRole + 8;
+    static constexpr int VersionTooltipRole = SortRole + 9;
 
     GameListItemPath() = default;
     GameListItemPath(const QString& game_path, const std::vector<u8>& picture_data,
@@ -130,12 +136,6 @@ public:
         setData(game_name, TitleRole);
         setData(qulonglong(program_id), ProgramIdRole);
         setData(game_type, FileTypeRole);
-
-        const auto readable_play_time =
-            play_time > 0 ? QObject::tr("Play Time: %1")
-                                .arg(QString::fromStdString(
-                                    PlayTime::PlayTimeManager::GetReadablePlayTime(play_time)))
-                          : QObject::tr("Never Played");
 
         const auto enabled_update = [patch_versions]() -> QString {
             const QStringList lines = patch_versions.split(QLatin1Char('\n'));
@@ -148,11 +148,23 @@ public:
             return QObject::tr("Version: 1.0.0");
         }();
 
-        const auto tooltip = QStringLiteral("%1\n%2").arg(readable_play_time, enabled_update);
-
-        setData(tooltip, Qt::ToolTipRole);
+        setData(enabled_update, VersionTooltipRole);
+        SetPlayTimeTooltip(this, play_time);
 
         SetPicture(this, picture_data);
+    }
+
+    static void SetPlayTimeTooltip(QStandardItem* item, u64 seconds) {
+        const auto version = item->data(VersionTooltipRole).toString();
+        if (version.isEmpty()) {
+            return;
+        }
+        const auto play_time =
+            seconds > 0 ? QObject::tr("Play Time: %1")
+                              .arg(QString::fromStdString(
+                                  PlayTime::PlayTimeManager::GetReadablePlayTime(seconds)))
+                        : QObject::tr("Never Played");
+        item->setToolTip(QStringLiteral("%1\n%2").arg(play_time, version));
     }
 
     /// Shows an image file as a game's picture, or the default art when it is not an image.
@@ -354,13 +366,12 @@ class GameListDir : public GameListItem {
 public:
     static constexpr int GameDirRole = Qt::UserRole + 2;
 
-    explicit GameListDir(UISettings::GameDir& directory,
+    explicit GameListDir(const UISettings::GameDir& directory, qsizetype directory_index,
+                         bool folder_exists,
                          GameListItemType dir_type_ = GameListItemType::CustomDir)
         : dir_type{dir_type_} {
         setData(type(), TypeRole);
-
-        UISettings::GameDir* game_dir = &directory;
-        setData(QVariant(UISettings::values.game_dirs.indexOf(directory)), GameDirRole);
+        setData(QVariant(directory_index), GameDirRole);
 
         const char* icon_name = nullptr;
 
@@ -378,8 +389,8 @@ public:
             setData(QObject::tr("System Titles"), Qt::DisplayRole);
             break;
         case GameListItemType::CustomDir: {
-            const QString path = QString::fromStdString(game_dir->path);
-            icon_name = QFileInfo::exists(path) ? "folder" : "bad_folder";
+            const QString path = QString::fromStdString(directory.path);
+            icon_name = folder_exists ? "folder" : "bad_folder";
             setData(path, Qt::DisplayRole);
             break;
         }

@@ -42,9 +42,6 @@ public:
     void ApplyConfiguration() override;
     void SetConfiguration() override;
 
-signals:
-    void ExternalContentDirsChanged();
-
 private:
     void Setup(const ConfigurationShared::Builder& builder);
 

@@ -559,12 +559,11 @@ json SampleThreads(ToolState& state, const json& params) {
 
 // Lifts or restores the speed limit (test scripts boot through the logos and menus unlimited).
 json SpeedLimit(ToolState&, const json& params) {
-    auto& setting = Settings::values.use_speed_limit;
-    const bool previous = setting.GetValue();
+    const bool previous = Settings::SpeedLimitEnabled();
     if (params.contains("on")) {
-        setting.SetValue(params.at("on").get<bool>());
+        Settings::SetSpeedLimitEnabled(params.at("on").get<bool>());
     }
-    return {{"previous", previous}, {"on", setting.GetValue()}};
+    return {{"previous", previous}, {"on", Settings::SpeedLimitEnabled()}};
 }
 
 json HostTiming(ToolState& state, const json& params) {

@@ -36,8 +36,6 @@ signals:
     void LanguageChanged(const QString& locale);
 
 private:
-    void RequestGameListUpdate();
-
     void SetConfiguration();
 
     void changeEvent(QEvent*) override;

@@ -13,6 +13,7 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "common/common_funcs.h"
@@ -114,6 +115,9 @@ public:
     // a file's start (a concatenation can begin with filler), so a range of a file asks its base
     // about exactly the bytes it covers. Defaults to the part of the range inside GetSize().
     virtual std::size_t GetHeldSizeInRange(std::size_t offset, std::size_t length) const;
+    virtual std::optional<std::pair<VirtualFile, std::size_t>> GetBackingFileSlice() const {
+        return std::nullopt;
+    }
     // Resizes the file to new_size. Returns whether or not the operation was successful.
     virtual bool Resize(std::size_t new_size) = 0;
     // Gets a pointer to the directory containing this file, returning nullptr if there is none.

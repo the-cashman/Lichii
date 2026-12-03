@@ -46,6 +46,10 @@ std::optional<std::array<u8, 4>> ParseIPv4(std::string_view text);
 // address still sends that name as SNI: Nextendo routes its auth servers on :443 by SNI.
 void RememberHost(const std::string& address, const std::string& host);
 std::string HostForAddress(const std::string& address);
+void RememberProviderAddress(const Network::SockAddrIn& address, std::string_view host,
+                             u64 program_id, bool redirected);
+bool IsProviderEndpoint(const Network::SockAddrIn& address);
+void ClearRememberedHosts();
 
 // The ALPN list a TLS connection to host offers, in wire format. NPLN is gRPC, which needs h2, so
 // its hosts offer the h2 and http/1.1 entries the game asked for; every other host, and every host

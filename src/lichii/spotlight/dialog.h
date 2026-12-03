@@ -44,8 +44,21 @@ public:
     void SetCloseVisible(bool visible);
 };
 
-/// Rounds the corners of a top-level window that draws its own frame (Radius::Tile) while it is
-/// neither maximized nor full screen, for platforms whose window manager leaves it square.
+/// Whether the system rounds windows and draws their border itself, as Windows 11 does.
+bool SystemRoundsWindows();
+
+/// The radius, in device-independent pixels, a window's corners are clipped to now. FrameEdges
+/// draws the outline along it. Unset or 0 while the window is square.
+inline constexpr char WindowCornerRadiusProperty[] = "windowCornerRadius";
+
+/// Set on a window while it fills its screen as a borderless window instead of exclusive
+/// fullscreen. Its corners stay square.
+inline constexpr char BorderlessFullscreenProperty[] = "lichiiBorderlessFullscreen";
+
+/// Rounds the corners of a top-level window that draws its own frame while it is neither maximized
+/// nor full screen, for platforms whose window manager leaves it square: Radius::Tile, or 8 px as
+/// Windows 11 draws them on Windows 10, square there while snapped too. Calling it again does
+/// nothing.
 void RoundWindowCorners(QWidget* window);
 
 /// Shows a message box with the success icon (a green check) instead of its information icon.

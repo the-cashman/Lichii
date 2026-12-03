@@ -381,12 +381,13 @@ TEST_CASE("Mesh fallback blocks hold one index per point and two per line",
     REQUIRE(SPIRV::MeshEmulationBlockWords(mesh) == vertex_words + 8);
 }
 
-TEST_CASE("Mesh fallback vertex shader gives points a size and culls unused points and lines",
+TEST_CASE("Mesh fallback vertex shader gives points a size and clips unused primitives",
           "[video_core][spirv][mesh_fallback]") {
     MeshInfo mesh{TriangleMesh()};
-    REQUIRE_FALSE(HasBuiltIn(
-        SPIRV::EmitMeshEmulationVertex(MakeProfile(), mesh, OUTPUT_BINDING, ~0U, false),
-        spv::BuiltIn::PointSize));
+    const auto triangles{
+        SPIRV::EmitMeshEmulationVertex(MakeProfile(), mesh, OUTPUT_BINDING, ~0U, false)};
+    REQUIRE_FALSE(HasBuiltIn(triangles, spv::BuiltIn::PointSize));
+    REQUIRE(HasBuiltIn(triangles, spv::BuiltIn::ClipDistance));
     mesh.topology = 1;
     const std::vector<u32> lines{
         SPIRV::EmitMeshEmulationVertex(MakeProfile(), mesh, OUTPUT_BINDING, ~0U, false)};
@@ -589,17 +590,37 @@ struct PrologueScan {
 };
 
 PrologueScan ScanPrologue(const std::vector<u32>& code) {
+    const auto instructions{Instructions(code)};
+    const auto entry_point{
+        std::ranges::find(instructions, spv::Op::OpEntryPoint, &Instruction::op)};
+    REQUIRE(entry_point != instructions.end());
+    const auto function = [&](u32 id) {
+        const auto it{std::ranges::find_if(instructions, [&](const Instruction& inst) {
+            return inst.op == spv::Op::OpFunction && inst.operands[1] == id;
+        })};
+        REQUIRE(it != instructions.end());
+        return it;
+    };
+    auto prologue{function(entry_point->operands[1])};
+    if (entry_point->operands[0] == static_cast<u32>(spv::ExecutionModel::GLCompute)) {
+        REQUIRE((instructions.end() - prologue) > 2);
+        const auto& call{prologue[2]};
+        REQUIRE(call.op == spv::Op::OpFunctionCall);
+        prologue = function(call.operands[2]);
+    }
+
     PrologueScan scan;
-    for (const Instruction& inst : Instructions(code)) {
-        if (scan.barrier_seen) {
-            break;
+    for (const Instruction& inst : instructions) {
+        if (inst.op == spv::Op::OpConstant) {
+            scan.constants[inst.operands[1]] = inst.operands[2];
         }
+    }
+    for (auto it{prologue + 1};
+         it != instructions.end() && it->op != spv::Op::OpFunctionEnd && !scan.barrier_seen; ++it) {
+        const auto& inst{*it};
         switch (inst.op) {
         case spv::Op::OpControlBarrier:
             scan.barrier_seen = true;
-            break;
-        case spv::Op::OpConstant:
-            scan.constants[inst.operands[1]] = inst.operands[2];
             break;
         case spv::Op::OpAccessChain:
             if (inst.operands.size() == 4) {
@@ -729,4 +750,63 @@ TEST_CASE("Mesh fallback zeroes the payload region when no task fills it",
             REQUIRE(IsConstant(scan, store.value, 0));
         }
     }
+}
+
+TEST_CASE("Mesh fallback initialization preserves entry-block phi predecessors",
+          "[video_core][spirv][mesh_fallback]") {
+    using NodeType = IR::AbstractSyntaxNode::Type;
+    ObjectPool<IR::Inst> pool;
+    IR::Block entry{pool}, body{pool}, merge{pool};
+    IR::IREmitter start{entry}, end{merge};
+    entry.AddBranch(&body);
+    entry.AddBranch(&merge);
+    body.AddBranch(&merge);
+    start.Prologue();
+    const auto pred{start.IEqual(start.LocalInvocationIdX(), start.Imm32(0))};
+    merge.AppendNewInst(IR::Opcode::Phi, {});
+    auto& phi{merge.back()};
+    phi.SetFlags(IR::Type::U32);
+    phi.AddPhiOperand(&entry, start.Imm32(0U));
+    phi.AddPhiOperand(&body, start.Imm32(1U));
+    end.IsbeWriteMapU32(end.Imm32(3), IR::U32{IR::Value{&phi}});
+    end.Epilogue();
+
+    IR::Program program;
+    program.stage = Stage::Mesh;
+    program.workgroup_size = {32, 1, 1};
+    program.blocks = {&entry, &body, &merge};
+    program.post_order_blocks = {&merge, &body, &entry};
+    program.syntax_list = {
+        {{.block = &entry}, NodeType::Block}, {{.if_node{pred, &body, &merge}}, NodeType::If},
+        {{.block = &body}, NodeType::Block},  {{.end_if{&merge}}, NodeType::EndIf},
+        {{.block = &merge}, NodeType::Block}, {{}, NodeType::Return},
+    };
+    program.mesh = TriangleMesh();
+    program.info.is_mesh = true;
+    program.info.uses_workgroup_id = true;
+    program.info.uses_local_invocation_id = true;
+    RuntimeInfo runtime;
+    runtime.mesh_as_compute = true;
+    runtime.mesh_output_binding = OUTPUT_BINDING;
+    Backend::Bindings bindings;
+    const auto code{SPIRV::EmitSPIRV(MakeProfile(), runtime, program, bindings)};
+    Dump(code, "prologue-mesh-phi");
+
+    const u32 entry_id{entry.Definition<u32>()};
+    const u32 merge_id{merge.Definition<u32>()};
+    u32 label{};
+    bool entry_branches_to_merge{};
+    bool phi_uses_entry{};
+    for (const auto& inst : Instructions(code)) {
+        if (inst.op == spv::Op::OpLabel) {
+            label = inst.operands[0];
+        } else if (inst.op == spv::Op::OpBranchConditional && label == entry_id) {
+            entry_branches_to_merge = inst.operands[2] == merge_id;
+        } else if (inst.op == spv::Op::OpPhi && label == merge_id) {
+            REQUIRE(inst.operands.size() == 6);
+            phi_uses_entry = inst.operands[3] == entry_id || inst.operands[5] == entry_id;
+        }
+    }
+    CHECK(entry_branches_to_merge);
+    CHECK(phi_uses_entry);
 }

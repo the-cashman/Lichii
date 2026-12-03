@@ -4,10 +4,13 @@
 #include <algorithm>
 
 #include <QHeaderView>
+#include <QHelpEvent>
 #include <QPainter>
 #include <QStyledItemDelegate>
+#include <QToolTip>
 
 #include "lichii/game/artwork_image.h"
+#include "lichii/game/folder_badge.h"
 #include "lichii/game/game_tree.h"
 #include "lichii/spotlight/menu.h"
 #include "lichii/spotlight/nextendo_live.h"
@@ -92,16 +95,32 @@ public:
                                 rect.center().y() - online.height() / 2);
             PaintOnlineBadge(*painter, QRect(corner, online), id);
         }
+        const QRect folder = FolderRect(option, index);
+        if (!folder.isEmpty()) {
+            FolderBadge::Paint(*painter, folder, FolderBadge::Name(index));
+        }
         if (lines.size() > 1) {
             rect.setTop(primary.bottom() + 1);
+            const int right = !folder.isEmpty()  ? folder.left() - 10
+                              : online.isEmpty() ? rect.right()
+                                                 : rect.right() - online.width() - 10;
             painter->setFont(Font(12));
             painter->setPen(UISettings::IsLichiiTheme() ? Color::TextMuted() : native_text);
             painter->drawText(rect, Qt::AlignLeft | Qt::AlignTop,
-                              painter->fontMetrics().elidedText(
-                                  lines.value(1).trimmed(), Qt::ElideRight,
-                                  rect.width() - (online.isEmpty() ? 0 : online.width() + 10)));
+                              painter->fontMetrics().elidedText(lines.value(1).trimmed(),
+                                                                Qt::ElideRight,
+                                                                right - rect.left() + 1));
         }
         painter->restore();
+    }
+
+    bool helpEvent(QHelpEvent* event, QAbstractItemView* view, const QStyleOptionViewItem& option,
+                   const QModelIndex& index) override {
+        if (event->type() == QEvent::ToolTip && FolderRect(option, index).contains(event->pos())) {
+            QToolTip::showText(event->globalPos(), FolderBadge::ToolTip(index), view);
+            return true;
+        }
+        return QStyledItemDelegate::helpEvent(event, view, option, index);
     }
 
     QSize sizeHint(const QStyleOptionViewItem&, const QModelIndex& index) const override {
@@ -119,6 +138,34 @@ public:
     }
 
 private:
+    /// The library folder badge at the right of the name cell, before the Nextendo badge. It takes
+    /// only the room the title leaves, so it never shortens the title.
+    QRect FolderRect(const QStyleOptionViewItem& option, const QModelIndex& index) const {
+        using namespace Spotlight;
+        const QString name = FolderBadge::Name(index);
+        if (index.column() != GameListModel::COLUMN_NAME || name.isEmpty()) {
+            return {};
+        }
+        auto rect = option.rect.adjusted(6, 0, -8, 0);
+        if (icon_size > 0) {
+            rect.setLeft(rect.x() + icon_size + 13);
+        }
+        const u64 id = index.data(GameListItemPath::ProgramIdRole).toULongLong();
+        const bool favorite = UISettings::values.favorited_ids.contains(id);
+        const QSize online = OnlineBadgeSize(id);
+        const int extra = (favorite ? 21 : 0) + (online.isEmpty() ? 0 : online.width() + 10);
+        const QFontMetrics metrics(Font(14, 600));
+        const QString title = index.data().toString().section(QLatin1Char('\n'), 0, 0);
+        const int title_end = rect.x() +
+                              metrics.horizontalAdvance(metrics.elidedText(
+                                  title, Qt::ElideRight, std::max(0, rect.width() - extra))) +
+                              (favorite ? 21 : 0);
+        const int right = rect.right() - (online.isEmpty() ? 0 : online.width() + 10);
+        const int width = FolderBadge::Width(name, right - title_end - 10);
+        return {right + 1 - width, rect.center().y() - FolderBadge::Height / 2, width,
+                FolderBadge::Height};
+    }
+
     int icon_size = 0;
 };
 

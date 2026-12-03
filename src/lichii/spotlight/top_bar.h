@@ -22,10 +22,17 @@ namespace Spotlight {
 class SegmentedControl;
 
 #ifdef Q_OS_MACOS
-inline constexpr bool ClientFrame = false;
+inline constexpr bool HiddenMenuBar = false;
 #else
-inline constexpr bool ClientFrame = true;
+/// The main window's menu bar stays hidden until Alt or the pin in the More menu shows it, and the
+/// running game's menus sit in RunningTitleBar.
+inline constexpr bool HiddenMenuBar = true;
 #endif
+
+/// Whether windows draw their own title bar, window controls and resize edges instead of the
+/// system's. Off on macOS and with the system title bar setting; read once, so a change applies
+/// after a restart.
+bool ClientFrame();
 
 #ifdef Q_OS_WIN
 inline constexpr bool NativeMainWindowFrame = true;
@@ -47,14 +54,21 @@ private:
 inline constexpr bool NativeMainWindowFrame = false;
 #endif
 
-inline constexpr bool QtFramelessMainWindow = ClientFrame && !NativeMainWindowFrame;
+/// Whether the main window is a Qt frameless window with FrameEdges for resizing. On Windows it
+/// keeps its native frame, and WindowsWindowFrame removes the caption.
+inline bool QtFramelessMainWindow() {
+    return ClientFrame() && !NativeMainWindowFrame;
+}
 
 /// Resize handles along the edges of a frameless window, masked to leave the inside clickable.
+/// They also draw the window's 1 px outline, which Windows 11 draws itself. On Windows they only
+/// draw it: the native frame handles resizing.
 class FrameEdges final : public QWidget {
 public:
     explicit FrameEdges(QWidget* parent);
 
 protected:
+    void paintEvent(QPaintEvent* event) override;
     void resizeEvent(QResizeEvent* event) override;
     void mouseMoveEvent(QMouseEvent* event) override;
     void mousePressEvent(QMouseEvent* event) override;

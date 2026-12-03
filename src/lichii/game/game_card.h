@@ -28,13 +28,29 @@ public:
     bool HitTest(const QPoint& point, const QRect& cell) const;
     /// The Nextendo player pill in the tile's top-right corner; empty when it shows none.
     QRect OnlineBadgeRect(const QRect& tile, u64 program_id, bool favorite) const;
-    QString OnlineToolTip(const QPoint& point, const QRect& cell, const QModelIndex& index) const;
+    /// The library folder badge: on the artwork of large tiles, in a row below smaller ones. Empty
+    /// when the game shows no folder or the badge does not fit.
+    QRect FolderBadgeRect(const QRect& cell, const QModelIndex& index, bool hover) const;
+    QString ToolTip(const QPoint& point, const QRect& cell, const QModelIndex& index) const;
+    /// Whether any game shows its library folder, so tiles too small for the badge on their
+    /// artwork keep a row for it.
+    void SetFolderRow(bool shown);
     QSize sizeHint(const QStyleOptionViewItem& option, const QModelIndex& index) const override;
     QSize UpdateSize(QSize available, bool carousel);
 
 private:
+    /// The smallest artwork that shows the folder badge on itself.
+    static constexpr int BadgeOnArt = 96;
+    static constexpr int BadgeRow = 30;
+    /// The narrowest cell with a badge row, so a short folder name fits under a small tile.
+    static constexpr int BadgeCell = 124;
+
+    bool BadgeBelow() const;
+    int ContentHeight() const;
+
     QSize cell_size;
     int tile_size = 0;
     int icon_size = 0;
     bool show_name = false;
+    bool folder_row = false;
 };

@@ -333,7 +333,9 @@ void PerformanceOverlay::paintEvent(QPaintEvent*) {
 void PerformanceOverlay::paintGraph(QPainter& painter, const QRectF& area) {
     const qreal target_ms =
         1000.0 /
-        (Settings::CurrentProgramIsSwitch2() ? Settings::values.frame_rate_limit.GetValue() : 60);
+        (Settings::CurrentProgramIsSwitch2() && !Settings::OnlineSpeedLocked()
+             ? Settings::values.frame_rate_limit.GetValue()
+             : 60);
     constexpr qreal target_y = 12;
     if (m_frames.size() >= 2) {
         const auto newest = m_frames.back().end;
