@@ -593,6 +593,10 @@ private:
     bool verify_delta{};
     bool delta_mismatch{};
     std::array<bool, NUM_STAGES> configured_stages{};
+    /// EDEN_NX2_CHAIN_KEEP: the storage buffer pointers the configured stages read (built once).
+    std::vector<VideoCommon::BufferCache<BufferCacheParams>::ChainHandle> chain_handles;
+    bool chain_handles_built{};
+    std::span<const VideoCommon::BufferCache<BufferCacheParams>::ChainHandle> ChainHandles();
     std::array<u32, NUM_STAGES> handle_constant_buffers{};
     std::array<std::array<std::pair<u32, u32>, Tegra::Engines::Maxwell3D::Regs::MaxConstBuffers>,
                NUM_STAGES>

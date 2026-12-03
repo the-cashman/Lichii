@@ -20,6 +20,7 @@
 #include "core/core.h"
 #include "core/core_timing.h"
 #include "video_core/dirty_flags.h"
+#include "video_core/nx2_segment_probe.h"
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/gpu.h"
@@ -1875,6 +1876,13 @@ Maxwell3D::FrontState& Maxwell3D::Front(Core::System& system, VideoCommon::GpuSp
     return *front;
 }
 
+u64 Maxwell3D::FrontStateHash() const {
+    if (!front) {
+        return 0;
+    }
+    return VideoCommon::Nx2SegmentProbe::Hash(front->regs.data(), front->regs.size(), 0);
+}
+
 // With the split on, engine methods run on its back only: one here on another thread means the
 // split stopped (accuracy settings changed mid-game). Hand the macros back: the front's copy
 // goes stale from now on, and a restart copies the registers again (Front).
@@ -2976,6 +2984,10 @@ void Maxwell3D::FrontMarkDelta(VideoCommon::GpuSplit& split, FrontState& fs, u32
 
 void Maxwell3D::FrontSend(VideoCommon::GpuSplit& split, FrontState& fs, u32 method,
                           u32 argument, u32 value, bool is_last_call, bool from_macro) {
+    if (VideoCommon::Nx2SegmentProbe::g_enabled && method == MAXWELL3D_REG_INDEX(draw.end))
+        [[unlikely]] {
+        VideoCommon::Nx2SegmentProbe::Draw();
+    }
     const FrontState::BatchWrite write{method, argument, is_last_call, from_macro};
     if (method == MAXWELL3D_REG_INDEX(draw.begin)) {
         // Regs::Draw::instance_id, bits 26-27 of the value the back will hold.

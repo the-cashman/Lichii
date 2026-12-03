@@ -635,6 +635,8 @@ private:
     /// 3D method of the last break.
     u8 full_reason{};
     u32 full_break_method{};
+    /// The delta TakeReusableDraw took last (EDEN_NX2_CHAIN_KEEP reads it in ConfigureDelta).
+    VideoCommon::Nx2FastDraw::Delta draw_delta;
     ReusableDraw taken_draw; ///< The draw TakeReusableDraw last returned the pipeline of
     /// Device memory of the constant buffers TakeReusableDraw checks for texture handle writes.
     std::array<std::array<VideoCommon::Nx2FastDraw::DeviceSpans, Maxwell::MaxConstBuffers>,

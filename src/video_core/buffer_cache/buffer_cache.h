@@ -3011,9 +3011,12 @@ void BufferCache<P>::RecordUniformStage(size_t stage, bool any_unsuitable) {
 
 template <class P>
 void BufferCache<P>::ReportUniformStageReplay() {
+    // The clock only every 4096 binds: read for every stage bind it cost ~2.4 % of the back.
+    if ((ubo_stage_stats[0] + ubo_stage_stats[1]) % 4096 != 0) {
+        return;
+    }
     const auto now = std::chrono::steady_clock::now();
-    if ((ubo_stage_stats[0] + ubo_stage_stats[1]) % 4096 != 0 ||
-        now - ubo_stage_window < std::chrono::seconds{10}) {
+    if (now - ubo_stage_window < std::chrono::seconds{10}) {
         return;
     }
     ubo_stage_window = now;
@@ -3023,6 +3026,425 @@ void BufferCache<P>::ReportUniformStageReplay() {
              ubo_stage_stats[0], ubo_stage_stats[1], ubo_stage_stats[2], ubo_stage_stats[3],
              ubo_stage_stats[4]);
     ubo_stage_stats[0] = ubo_stage_stats[1] = ubo_stage_stats[2] = 0;
+}
+
+// EDEN_NX2_CHAIN_KEEP: indices into chain_stats.
+namespace ChainStat {
+enum : size_t {
+    Replayed = 0, SlotsKept, SlotsRebound, Records,
+    FailNoKeep = 4, FailDelta, FailState, FailTick, FailEpoch, FailSync, FailVertex, FailIndex,
+    FailHandle, FailRead, FailResolve,
+    RefuseTextureBuffers = 16, RefuseLayout, RefuseSegments, RefuseIndex, RefuseHandle,
+    VerifyChecked = 24, VerifyEntryMismatches, VerifyDrawMismatches, VerifySyncDirty,
+    VerifySyncDirtyRebound,
+};
+}
+
+template <class P>
+bool BufferCache<P>::ChainReplayCheck(const void* pipeline, bool is_indexed) {
+    if constexpr (!ChainKeepRuntime<Runtime>) {
+        return false;
+    } else {
+        const Nx2FastDraw::Delta* const delta = TakeChainDelta();
+        chain_check_delta = delta;
+        const auto fail = [this](size_t reason) {
+            ++chain_stats[reason];
+            return false;
+        };
+        if (!chain.valid) {
+            return fail(ChainStat::FailNoKeep);
+        }
+        if (delta == nullptr || delta->no_uniform_keeps) {
+            return fail(ChainStat::FailDelta);
+        }
+        if (chain.pipeline != pipeline || chain.channel != static_cast<const void*>(channel_state) ||
+            chain.is_indexed != is_indexed ||
+            chain.uniform_masks != channel_state->enabled_uniform_buffer_masks ||
+            chain.uniform_sizes != static_cast<const void*>(channel_state->uniform_buffer_sizes)) {
+            return fail(ChainStat::FailState);
+        }
+        if (chain.tick != runtime.CurrentTick()) {
+            return fail(ChainStat::FailTick);
+        }
+        if (chain.binding_epoch != binding_epoch || chain.map_serial != gpu_memory->MapSerial() ||
+            chain.as_id != gpu_memory->GetID()) {
+            return fail(ChainStat::FailEpoch);
+        }
+        // Within a sync interval the guest CPU writes nothing a draw already read for its later
+        // draws without a race on hardware: what the GPU command stream wrote is in the delta.
+        if (chain.sync_serial != Nx2FastDraw::SyncSerial()) {
+            return fail(ChainStat::FailSync);
+        }
+        const auto reaches = [delta](DAddr begin, DAddr end) {
+            for (u32 i = 0; i < delta->num_device_writes; ++i) {
+                if (delta->device_begin[i] < end && begin < delta->device_end[i]) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        const auto gpu_reaches = [delta](GPUVAddr begin, GPUVAddr end) {
+            for (u32 i = 0; i < delta->num_writes; ++i) {
+                if (delta->write_begin[i] < end && begin < delta->write_end[i]) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        const auto& flags = maxwell3d->dirty.flags;
+        if (flags[Dirty::VertexBuffers]) {
+            return fail(ChainStat::FailVertex);
+        }
+        for (u32 mask = enabled_vertex_buffers_mask; mask != 0; mask &= mask - 1) {
+            if (flags[Dirty::VertexBuffer0 + std::countr_zero(mask)]) {
+                return fail(ChainStat::FailVertex);
+            }
+        }
+        if (is_indexed) {
+            const auto& draw_state = maxwell3d->draw_manager.draw_state;
+            const auto& index = draw_state.index_buffer;
+            if (!draw_state.inline_index_draw_indexes.empty() ||
+                index.StartAddress() != chain.index_begin || index.EndAddress() != chain.index_end ||
+                static_cast<u32>(index.format) != chain.index_format) {
+                return fail(ChainStat::FailIndex);
+            }
+            const u64 draw_size =
+                (u64{index.count} + index.first) * u64(index.FormatSizeInBytes());
+            const u64 size = (std::min)(u64(chain.index_end - chain.index_begin), draw_size);
+            if (size > chain.index_binding.size) {
+                return fail(ChainStat::FailIndex);
+            }
+        }
+        for (const ChainHandleWords& words : chain.handles) {
+            const auto& cbuf =
+                maxwell3d->state.shader_stages[words.stage].const_buffers[words.cbuf_index];
+            if (cbuf.address != words.cbuf_address || gpu_reaches(words.begin, words.begin + 16) ||
+                reaches(words.device, words.device + 16)) {
+                return fail(ChainStat::FailHandle);
+            }
+        }
+        if (delta->num_device_writes != 0) {
+            for (const auto& [begin, end] : chain.reads) {
+                if (reaches(begin, end)) {
+                    return fail(ChainStat::FailRead);
+                }
+            }
+        }
+        // Newly bound uniform buffers are resolved as UpdateUniformBuffers does; a buffer that
+        // lookup creates or deletes ends the chain.
+        for (size_t stage = 0; stage < NUM_STAGES; ++stage) {
+            if (chain.stages[stage] && delta->binds[stage] != 0) {
+                UpdateUniformBuffers(stage);
+            }
+        }
+        if (chain.binding_epoch != binding_epoch) {
+            return fail(ChainStat::FailResolve);
+        }
+        for (size_t stage = 0; stage < NUM_STAGES; ++stage) {
+            chain_rebind[stage] = 0;
+            if (!chain.stages[stage]) {
+                continue;
+            }
+            u32 rebind = 0;
+            ForEachEnabledBit(channel_state->enabled_uniform_buffer_masks[stage], [&](u32 index) {
+                const Binding& now = channel_state->uniform_buffers[stage][index];
+                const Binding& was = chain.uniforms[stage][index];
+                const DAddr end =
+                    now.device_addr +
+                    (std::min)(now.size, (*channel_state->uniform_buffer_sizes)[stage][index]);
+                bool again = index == 17 || now.device_addr != was.device_addr ||
+                             now.size != was.size || now.buffer_id != was.buffer_id ||
+                             reaches(now.device_addr, end);
+                for (size_t i = 0; !again && i < chain.writes.size(); ++i) {
+                    again = chain.writes[i].first < end && now.device_addr < chain.writes[i].second;
+                }
+                rebind |= again ? 1U << index : 0U;
+            });
+            chain_rebind[stage] = rebind;
+        }
+        return true;
+    }
+}
+
+template <class P>
+void BufferCache<P>::ChainReplayGeometry(bool is_indexed) {
+    ++chain_stats[ChainStat::Replayed];
+    current_draw_indexed = is_indexed;
+    if (!is_indexed) {
+        return;
+    }
+    // Vertex buffers stay bound in the command buffer (no binding changed); the index buffer is
+    // bound again as BindHostIndexBuffer would (the runtime skips an unchanged rebind).
+    const auto& draw_state = maxwell3d->draw_manager.draw_state;
+    Buffer& buffer = slot_buffers[chain.index_binding.buffer_id];
+    const u32 offset = buffer.Offset(chain.index_binding.device_addr);
+    if constexpr (HAS_FULL_INDEX_AND_PRIMITIVE_SUPPORT) {
+        const u32 new_offset = offset + draw_state.index_buffer.first *
+                                            u32(draw_state.index_buffer.FormatSizeInBytes());
+        runtime.BindIndexBuffer(buffer, new_offset, chain.index_binding.size);
+    } else {
+        runtime.BindIndexBuffer(draw_state.topology, draw_state.index_buffer.format,
+                                draw_state.index_buffer.first, draw_state.index_buffer.count,
+                                buffer, offset, chain.index_binding.size);
+    }
+}
+
+template <class P>
+void BufferCache<P>::ChainReplayStage(size_t stage) {
+    if constexpr (ChainKeepRuntime<Runtime>) {
+        const u32 first = chain.first[stage];
+        const u32 rebind = chain_rebind[stage];
+        if (rebind == 0) {
+            runtime.AddDescriptorEntries(chain.entries.data() + first,
+                                         chain.uniform_count[stage] + chain.rest_count[stage]);
+            chain_stats[ChainStat::SlotsKept] += chain.uniform_count[stage];
+        } else {
+            u32 entry = 0;
+            u32 run = 0; // kept entries not added yet, ending at entry
+            u32 binding_index = 0;
+            ForEachEnabledBit(channel_state->enabled_uniform_buffer_masks[stage], [&](u32 index) {
+                if (((rebind >> index) & 1) != 0) {
+                    runtime.AddDescriptorEntries(chain.entries.data() + first + entry - run, run);
+                    run = 0;
+                    BindHostGraphicsUniformBuffer(stage, index, binding_index, true);
+                    chain.entries[first + entry] =
+                        runtime.DescriptorData()[runtime.DescriptorCount() - 1];
+                    chain.uniforms[stage][index] = channel_state->uniform_buffers[stage][index];
+                    ++chain_stats[ChainStat::SlotsRebound];
+                } else {
+                    ++run;
+                    ++chain_stats[ChainStat::SlotsKept];
+                }
+                ++entry;
+                if constexpr (NEEDS_BIND_UNIFORM_INDEX) {
+                    ++binding_index;
+                }
+            });
+            runtime.AddDescriptorEntries(chain.entries.data() + first + entry - run,
+                                         run + chain.rest_count[stage]);
+        }
+        MarkGraphicsStorageWrites(stage);
+        uniform_stage_replay[stage].valid = false;
+    }
+}
+
+template <class P>
+void BufferCache<P>::MarkGraphicsStorageWrites(size_t stage) {
+    // As BindHostGraphicsStorageBuffers marks them (the bindings are the kept ones).
+    ForEachEnabledBit(channel_state->written_storage_buffers[stage] &
+                          channel_state->enabled_storage_buffers[stage],
+                      [&](u32 index) {
+        const Binding& binding = channel_state->storage_buffers[stage][index];
+        u64 write_mark_limit = ~u64{0};
+        if (const auto& extent = channel_state->graphics_storage_write_extents[stage][index];
+            extent.bounded) {
+            std::optional<u64> max_vertex_id;
+            if (extent.vertex_stride == 0 && extent.guard_vertex_stride == 0) {
+            } else if (!current_draw_indexed && current_draw_indirect == nullptr) {
+                const auto& vertices = maxwell3d->draw_manager.draw_state.vertex_buffer;
+                const u64 end = u64{vertices.first} + vertices.count;
+                max_vertex_id = end != 0 ? end - 1 : 0;
+            } else if (const u32 held = maxwell3d->GetMaxStreamVertices(); held != 0) {
+                max_vertex_id = held - 1;
+            }
+            if (const auto reach = Shader::ResolveDrawStorageWriteExtent(extent, max_vertex_id)) {
+                write_mark_limit = u64{channel_state->graphics_storage_write_pads[stage][index]} +
+                                   (std::max<u64>)(*reach, 1);
+            }
+            Nx2NoteDrawWriteExtent(binding.size, write_mark_limit);
+        }
+        MarkWrittenBuffer(binding.buffer_id, binding.device_addr,
+                          static_cast<u32>((std::min<u64>)(binding.size, write_mark_limit)));
+    });
+}
+
+template <class P>
+void BufferCache<P>::ChainRecord(const void* pipeline, bool is_indexed,
+                                 std::span<const ChainHandle> handles,
+                                 const std::array<std::pair<u32, u32>, NUM_STAGES>& ranges,
+                                 const std::array<bool, NUM_STAGES>& configured) {
+    chain.valid = false;
+    if constexpr (ChainKeepRuntime<Runtime>) {
+        const auto refuse = [this](size_t reason) { ++chain_stats[reason]; };
+        if (is_indexed) {
+            const auto& draw_state = maxwell3d->draw_manager.draw_state;
+            if (!draw_state.inline_index_draw_indexes.empty() ||
+                draw_state.index_buffer.format == Maxwell::IndexFormat::UnsignedByte ||
+                channel_state->index_buffer.buffer_id == NULL_BUFFER_ID) {
+                return refuse(ChainStat::RefuseIndex);
+            }
+        }
+        for (const ChainHandle& handle : handles) {
+            if (handle.indirect) {
+                return refuse(ChainStat::RefuseSegments);
+            }
+        }
+        const ChainEntry* const data = runtime.DescriptorData();
+        chain.entries.clear();
+        chain.reads.clear();
+        chain.writes.clear();
+        chain.handles.clear();
+        for (size_t stage = 0; stage < NUM_STAGES; ++stage) {
+            chain.stages[stage] = configured[stage];
+            if (!configured[stage]) {
+                continue;
+            }
+            if (channel_state->enabled_texture_buffers[stage] != 0) {
+                return refuse(ChainStat::RefuseTextureBuffers);
+            }
+            const u32 uniforms =
+                static_cast<u32>(std::popcount(channel_state->enabled_uniform_buffer_masks[stage]));
+            const u64 storage_mask = channel_state->enabled_storage_buffers[stage];
+            const u32 storage = static_cast<u32>(std::popcount(storage_mask));
+            const auto [first, end] = ranges[stage];
+            if (end < first || end - first != uniforms + storage) {
+                return refuse(ChainStat::RefuseLayout);
+            }
+            bool segments = false;
+            ForEachEnabledBit(storage_mask, [&](u32 index) {
+                const Binding& binding = channel_state->storage_buffers[stage][index];
+                segments |= binding.segment_count != 0;
+                chain.reads.emplace_back(binding.device_addr, binding.device_addr + binding.size);
+                if (((channel_state->written_storage_buffers[stage] >> index) & 1) != 0) {
+                    chain.writes.emplace_back(binding.device_addr,
+                                              binding.device_addr + binding.size);
+                }
+            });
+            if (segments) {
+                return refuse(ChainStat::RefuseSegments);
+            }
+            chain.first[stage] = static_cast<u32>(chain.entries.size());
+            chain.uniform_count[stage] = uniforms;
+            chain.rest_count[stage] = storage;
+            chain.entries.insert(chain.entries.end(), data + first, data + end);
+            chain.uniforms[stage] = channel_state->uniform_buffers[stage];
+        }
+        for (const ChainHandle& handle : handles) {
+            const auto& cbuf =
+                maxwell3d->state.shader_stages[handle.stage].const_buffers[handle.cbuf_index];
+            const GPUVAddr begin = cbuf.address + handle.cbuf_offset;
+            const std::optional<DAddr> device = gpu_memory->GpuToCpuAddress(begin);
+            if (!device) {
+                return refuse(ChainStat::RefuseHandle);
+            }
+            chain.handles.push_back(ChainHandleWords{
+                .stage = handle.stage,
+                .cbuf_index = handle.cbuf_index,
+                .cbuf_address = cbuf.address,
+                .begin = begin,
+                .device = *device,
+            });
+        }
+        for (u32 mask = enabled_vertex_buffers_mask; mask != 0; mask &= mask - 1) {
+            const Binding& binding = v_buffer[std::countr_zero(mask)];
+            chain.reads.emplace_back(binding.device_addr, binding.device_addr + binding.size);
+        }
+        if (is_indexed) {
+            const auto& index = maxwell3d->draw_manager.draw_state.index_buffer;
+            chain.index_binding = channel_state->index_buffer;
+            chain.index_begin = index.StartAddress();
+            chain.index_end = index.EndAddress();
+            chain.index_format = static_cast<u32>(index.format);
+            chain.reads.emplace_back(chain.index_binding.device_addr,
+                                     chain.index_binding.device_addr + chain.index_binding.size);
+        }
+        chain.pipeline = pipeline;
+        chain.channel = channel_state;
+        chain.is_indexed = is_indexed;
+        chain.uniform_masks = channel_state->enabled_uniform_buffer_masks;
+        chain.uniform_sizes = channel_state->uniform_buffer_sizes;
+        chain.tick = runtime.CurrentTick();
+        chain.binding_epoch = binding_epoch;
+        chain.sync_serial = Nx2FastDraw::SyncSerial();
+        chain.map_serial = gpu_memory->MapSerial();
+        chain.as_id = gpu_memory->GetID();
+        chain.valid = true;
+        ++chain_stats[ChainStat::Records];
+    }
+}
+
+template <class P>
+void BufferCache<P>::ChainVerify(const std::array<std::pair<u32, u32>, NUM_STAGES>& ranges,
+                                 u64 sync_dirty_before) {
+    if constexpr (ChainKeepRuntime<Runtime>) {
+        ++chain_stats[ChainStat::VerifyChecked];
+        const ChainEntry* const data = runtime.DescriptorData();
+        // The bytes a descriptor uses: a buffer's handle, offset and range, or a descriptor
+        // buffer's address, range and format (padding left out).
+        const auto same = [](const ChainEntry& lhs, const ChainEntry& rhs) {
+            return std::memcmp(&lhs, &rhs, 20) == 0;
+        };
+        bool mismatch = false;
+        bool any_rebind = false;
+        for (size_t stage = 0; stage < NUM_STAGES; ++stage) {
+            if (!chain.stages[stage]) {
+                continue;
+            }
+            const auto [first, end] = ranges[stage];
+            const u32 count = chain.uniform_count[stage] + chain.rest_count[stage];
+            if (end - first != count) {
+                mismatch = true;
+                ++chain_stats[ChainStat::VerifyEntryMismatches];
+                continue;
+            }
+            any_rebind |= chain_rebind[stage] != 0;
+            u32 entry = 0;
+            ForEachEnabledBit(chain.uniform_masks[stage], [&](u32 index) {
+                if (((chain_rebind[stage] >> index) & 1) == 0 &&
+                    !same(data[first + entry], chain.entries[chain.first[stage] + entry])) {
+                    mismatch = true;
+                    ++chain_stats[ChainStat::VerifyEntryMismatches];
+                    if (chain_stats[ChainStat::VerifyEntryMismatches] <= 16) {
+                        LOG_ERROR(HW_GPU,
+                                  "Chain keep verify: stage {} uniform slot {} bound other "
+                                  "bytes than the kept descriptor",
+                                  stage, index);
+                    }
+                }
+                ++entry;
+            });
+            for (; entry < count; ++entry) {
+                if (!same(data[first + entry], chain.entries[chain.first[stage] + entry])) {
+                    mismatch = true;
+                    ++chain_stats[ChainStat::VerifyEntryMismatches];
+                    if (chain_stats[ChainStat::VerifyEntryMismatches] <= 16) {
+                        LOG_ERROR(HW_GPU,
+                                  "Chain keep verify: stage {} storage entry {} differs from "
+                                  "the kept descriptor",
+                                  stage, entry);
+                    }
+                }
+            }
+        }
+        chain_stats[ChainStat::VerifyDrawMismatches] += mismatch ? 1 : 0;
+        if (chain_sync_dirty != sync_dirty_before) {
+            ++chain_stats[any_rebind ? ChainStat::VerifySyncDirtyRebound
+                                     : ChainStat::VerifySyncDirty];
+        }
+    }
+}
+
+template <class P>
+void BufferCache<P>::ChainReport() {
+    if ((++chain_report_calls & 4095) != 0) {
+        return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now - chain_window < std::chrono::seconds{10}) {
+        return;
+    }
+    chain_window = now;
+    const auto& s = chain_stats;
+    LOG_INFO(HW_GPU,
+             "Chain keep (EDEN_NX2_CHAIN_KEEP) since the last report: {} replayed ({} uniform "
+             "slots kept, {} bound again), {} records | not replayed: no keep {}, delta {}, "
+             "state {}, tick {}, buffers {}, sync {}, vertex {}, index {}, handle {}, read {}, "
+             "resolve {} | not kept: texture buffers {}, layout {}, segments/indirect {}, index {}, "
+             "handle {} | verify: {} checked, {} entry mismatches in {} draws, {} draws synced "
+             "data ({} with slots bound again)",
+             s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12],
+             s[13], s[14], s[16], s[17], s[18], s[19], s[20], s[24], s[25], s[26], s[27], s[28]);
+    chain_stats = {};
 }
 
 template <class P>
@@ -4833,6 +5255,7 @@ bool BufferCache<P>::SynchronizeBuffer(Buffer& buffer, DAddr device_addr, u32 si
             if (!hot_changed_pages.empty()) {
                 UploadHotPages(buffer);
                 hot_uploaded = true;
+                ++chain_sync_dirty; // EDEN_NX2_CHAIN_KEEP verify
             }
         } else {
             for_each_upload_range(add_dirty);
@@ -4846,6 +5269,7 @@ bool BufferCache<P>::SynchronizeBuffer(Buffer& buffer, DAddr device_addr, u32 si
         }
         Nx2BufCache::Note(Nx2BufCache::Stat::SyncUpload);
         Nx2BufCache::Note(Nx2BufCache::Stat::SyncUploadBytes, total_size_bytes);
+        ++chain_sync_dirty; // EDEN_NX2_CHAIN_KEEP verify
         const std::span<BufferCopy> copies_span(upload_copies.data(), upload_copies.size());
         bool uploaded = false;
         if constexpr (USE_MEMORY_MAPS && USE_MEMORY_MAPS_FOR_UPLOADS) {
