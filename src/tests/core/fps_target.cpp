@@ -363,9 +363,15 @@ TEST_CASE("EDEN_NX2_FE_TARGET parses a top rate and an optional fallback rate", 
     const auto pair = ParseForced("120:90");
     CHECK(pair.top == 120);
     CHECK(pair.fallback == 90);
-    // A fallback at or above the top rate, or below 20, keeps the half rate.
+    // A fallback at or above the top rate, or below 30, keeps the half rate.
     CHECK(ParseForced("100:100").fallback == 50);
     CHECK(ParseForced("100:10").fallback == 50);
+    CHECK(ParseForced("100:29").fallback == 50);
+    CHECK(ParseForced("100:30").fallback == 30);
+    // Never below 30, the game's slowest target.
+    CHECK(ParseForced("30").fallback == 30);
+    CHECK(ParseForced("45").fallback == 30);
+    CHECK(ParseForced("45:20").fallback == 30);
     CHECK(ParseForced("90:x").fallback == 45);
     CHECK_FALSE(ParseForced("120:90").dynamic);
 }
@@ -384,6 +390,8 @@ TEST_CASE("EDEN_NX2_FE_TARGET=dynamic parses its range", "[core][fps_target]") {
     const auto bad = ParseForced("dynamic:120:60");
     CHECK(bad.top == 120);
     CHECK(bad.fallback == 30);
+    // A floor below 30, the game's slowest target, too.
+    CHECK(ParseForced("dynamic:20:120") == Loader::FpsTarget::DynamicDefault);
 }
 
 TEST_CASE("Fortune's Weave mode: the env var overrides the dynamic setting", "[core][fps_target]") {
@@ -466,6 +474,7 @@ TEST_CASE("Fortune's Weave mode: above 60 only with the loader's patches, never 
 
 namespace {
 constexpr u64 TalkImageSize = 0x1A46000;
+constexpr u64 TalkTextStart = 0;
 constexpr u64 TalkTextEnd = 0x1A452F0;
 constexpr u64 TalkCaveEnd = 0x1A46000;
 
@@ -495,7 +504,7 @@ u32 WordAt(const std::vector<u8>& image, u64 offset) {
 
 TEST_CASE("Talk text patch sends both reveal calls through the stub", "[core][fps_target]") {
     auto image = TalkImage();
-    const auto patch = Loader::FpsTarget::PatchTalkText(image, TalkTextEnd, TalkCaveEnd);
+    const auto patch = Loader::FpsTarget::PatchTalkText(image, TalkTextStart, TalkTextEnd, TalkCaveEnd);
     REQUIRE(patch.has_value());
     REQUIRE(patch->stub == 0x1A452F0);
     REQUIRE(patch->word == 0x1A4530C);
@@ -526,7 +535,7 @@ TEST_CASE("Talk text patch leaves another build alone", "[core][fps_target]") {
         INFO("changed word at " << changed);
         const char* why = nullptr;
         REQUIRE_FALSE(
-            Loader::FpsTarget::PatchTalkText(image, TalkTextEnd, TalkCaveEnd, &why).has_value());
+            Loader::FpsTarget::PatchTalkText(image, TalkTextStart, TalkTextEnd, TalkCaveEnd, &why).has_value());
         REQUIRE(why != nullptr);
         REQUIRE(image == before);
     }
@@ -537,21 +546,41 @@ TEST_CASE("Talk text patch needs zero padding after .text", "[core][fps_target]"
         auto image = TalkImage();
         // one word short
         REQUIRE_FALSE(
-            Loader::FpsTarget::PatchTalkText(image, TalkTextEnd, TalkTextEnd + 7 * 4).has_value());
+            Loader::FpsTarget::PatchTalkText(image, TalkTextStart, TalkTextEnd, TalkTextEnd + 7 * 4).has_value());
     }
     {
         auto image = TalkImage();
         image[TalkTextEnd + 8] = 1;
         const auto before = image;
         REQUIRE_FALSE(
-            Loader::FpsTarget::PatchTalkText(image, TalkTextEnd, TalkCaveEnd).has_value());
+            Loader::FpsTarget::PatchTalkText(image, TalkTextStart, TalkTextEnd, TalkCaveEnd).has_value());
         REQUIRE(image == before);
     }
     {
         auto image = TalkImage();
-        // the sites must lie in .text
-        REQUIRE_FALSE(Loader::FpsTarget::PatchTalkText(image, 0x115D330, TalkCaveEnd).has_value());
+        // the sites must lie in .text: its end
+        REQUIRE_FALSE(Loader::FpsTarget::PatchTalkText(image, TalkTextStart, 0x115D330, TalkCaveEnd)
+                          .has_value());
     }
+    {
+        auto image = TalkImage();
+        const auto before = image;
+        // and its start
+        REQUIRE_FALSE(Loader::FpsTarget::PatchTalkText(image, 0x1154700, TalkTextEnd, TalkCaveEnd)
+                          .has_value());
+        REQUIRE(image == before);
+    }
+}
+
+TEST_CASE("Talk text patch: b and bl reach +/-128 MiB", "[core][fps_target]") {
+    using Loader::FpsTarget::detail::BranchInRange;
+    constexpr u64 Pc = 0x1154704;
+    CHECK(BranchInRange(Pc, 0x1A452F0));
+    CHECK(BranchInRange(Pc, Pc + (u64{1} << 27) - 4));
+    CHECK_FALSE(BranchInRange(Pc, Pc + (u64{1} << 27)));
+    CHECK(BranchInRange(Pc + (u64{1} << 27), Pc));
+    CHECK_FALSE(BranchInRange(Pc + (u64{1} << 27) + 4, Pc));
+    CHECK_FALSE(BranchInRange(Pc, Pc + 2));
 }
 
 TEST_CASE("Talk text carry reveals 180 characters a second at any target", "[core][fps_target]") {

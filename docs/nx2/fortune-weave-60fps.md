@@ -180,12 +180,15 @@ Read from the code of build `DB93B0125F485060`:
   mode, 180 in the 60 FPS mode and 360 at 120 (measured below). Above 60 only, the loader
   (`PatchTalkText` in `loader/fps_target.h`) sends both calls through a stub in the zero
   padding after `.text` that, for `w1 = 3`, passes the word after the stub instead; it checks
-  the six expected instruction words and that the padding is zero first, and leaves everything
-  alone otherwise (then no target above 60 is written, see above). nx2:vi2 sets that word at
+  the six expected instruction words inside `.text`, that the padding is zero and still in the
+  code segment's executable mapping, and that every branch reaches its target first, and leaves
+  everything alone otherwise (then no target above 60 is written, see above). nx2:vi2 sets that word at
   every present to the frame's share of 180 characters a second at the target it writes
   (`TalkTextFor`: 1, 2, 1, 2 ... at 120, 6 at a dynamic fallback of 30; a share of 0 skips the
   call), so the text runs at the 60 FPS mode's speed at any target. While no mode above 60 is in
-  effect (off, the 60 FPS mode, a range capped at 60) it holds the game's 3. The word lives in
+  effect (off, the 60 FPS mode, a range capped at 60, the online speed lock) it holds the
+  game's 3, written at once even while the game's frame object is unavailable; each new
+  vi2 session writes the word at its first present, whatever an earlier one left there. The word lives in
   `.text`'s padding because `.bss` ends on a page boundary: no guest-writable byte is left in
   the image. The box's open and close animation and the portrait are not frame-counted.
 - `app::time::Manager` (main+0x180eea0) adds the real elapsed time when a frame took at least
@@ -224,7 +227,8 @@ Read from the code of build `DB93B0125F485060`:
 - `EDEN_NX2_FE_TARGET=dynamic[:<min>:<max>]` turns the dynamic mode on with another range;
   `EDEN_NX2_FE_TARGET=<fps>[:<fallback>]` (e.g. `100`, `120:90`) writes a fixed target, held to
   `1/target` per present when it is below the vsync rate, with the fallback controller dropping
-  to the second rate (default half). Either overrides the settings, and the vsync event is raised
+  to the second rate (default half). No rate below 30, the game's slowest target: a lower
+  fallback or dynamic floor is ignored, and the default fallback is at least 30. Either overrides the settings, and the vsync event is raised
   to the top rate as above.
 - `EDEN_NX2_FE_SWING=<period ms>:<fps>` makes every other period's frames take at least
   `1/<fps>`, as if the game had that much more work, to check that the rate follows the load.

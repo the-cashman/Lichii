@@ -45,7 +45,8 @@ struct Forced {
 inline constexpr Forced DynamicDefault{120, 30, true};
 
 /// EDEN_NX2_FE_TARGET, for testing: <fps>[:<fallback fps>] (e.g. 100, or 120:90; fallback
-/// default half; top 0 when out of 30..240), or dynamic[:<min>:<max>] (default 30:120).
+/// default half, at least 30; top 0 when out of 30..240), or dynamic[:<min>:<max>] (default
+/// 30:120). No rate below 30, the game's slowest target (a step of 2.0).
 inline Forced ParseForced(const char* text) {
     if (text == nullptr) {
         return {};
@@ -61,7 +62,7 @@ inline Forced ParseForced(const char* text) {
                 high = std::strtoul(end + 1, nullptr, 10);
             }
         }
-        if (low < 20 || high > 240 || low >= high) {
+        if (low < 30 || high > 240 || low >= high) {
             return DynamicDefault;
         }
         return {static_cast<u32>(high), static_cast<u32>(low), true};
@@ -71,10 +72,10 @@ inline Forced ParseForced(const char* text) {
     if (top < 30 || top > 240) {
         return {};
     }
-    unsigned long fallback = top / 2;
+    unsigned long fallback = (std::max)(top / 2, 30UL);
     if (end != nullptr && *end == ':') {
         const unsigned long value = std::strtoul(end + 1, nullptr, 10);
-        if (value >= 20 && value < top) {
+        if (value >= 30 && value < top) {
             fallback = value;
         }
     }
@@ -530,6 +531,12 @@ constexpr u32 EncodeImm19(u32 base, u64 pc, u64 target) {
     return base | ((static_cast<u32>(words) & 0x7FFFF) << 5);
 }
 
+/// Whether a b or bl at pc reaches target: a signed 26-bit word offset (+/-128 MiB).
+constexpr bool BranchInRange(u64 pc, u64 target) {
+    const s64 bytes = static_cast<s64>(target) - static_cast<s64>(pc);
+    return bytes % 4 == 0 && bytes >= -(s64{1} << 27) && bytes < (s64{1} << 27);
+}
+
 } // namespace detail
 
 /// Fortune's Weave's talk window (game::talk::Seq's text step, build DB93B0125F485060) reveals its
@@ -558,10 +565,13 @@ constexpr u32 PerSecond = 180;         ///< 3 a frame at 60
 constexpr u32 StubWords = 8;           ///< 7 instructions and the word
 } // namespace TalkText
 
-/// text_end: end of .text (module offset), the stub goes at the next word; cave_end: start of the
-/// next segment, the stub must end before it. Patches `image` only when every expected word is in
-/// place and the stub's room is zero; why, when given, gets the reason for a refusal.
-inline std::optional<TalkTextPatch> PatchTalkText(std::span<u8> image, u64 text_end, u64 cave_end,
+/// text_start, text_end: .text (module offsets), which must hold every site; the stub goes at the
+/// word after text_end. cave_end: the end of the room for the stub, the earlier of the next
+/// segment's start and the end of the executable mapping. Patches `image` only when every
+/// expected word is in place, the stub's room is zero and every branch reaches its target; why,
+/// when given, gets the reason for a refusal.
+inline std::optional<TalkTextPatch> PatchTalkText(std::span<u8> image, u64 text_start,
+                                                  u64 text_end, u64 cave_end,
                                                   const char** why = nullptr) {
     using namespace TalkText;
     const auto refuse = [why](const char* reason) {
@@ -584,7 +594,7 @@ inline std::optional<TalkTextPatch> PatchTalkText(std::span<u8> image, u64 text_
     };
     const u32 first_bl = detail::EncodeBranch(FirstCall + 4, Reveal, true);
     const u32 second_bl = detail::EncodeBranch(SecondCall + 8, Reveal, true);
-    if (text_end < Reveal + 8 || !expect(NormalSpeed, {0x52800061}) ||
+    if (text_start > NormalSpeed || text_end < Reveal + 8 || !expect(NormalSpeed, {0x52800061}) ||
         !expect(SkipSpeed, {0x52808001}) || !expect(FirstCall, {0x91036260, first_bl}) ||
         !expect(SecondCall, {0x52800061, 0x91036120, second_bl}) ||
         !expect(Reveal, {0xD503237F, 0xD100C3FF})) {
@@ -594,6 +604,11 @@ inline std::optional<TalkTextPatch> PatchTalkText(std::span<u8> image, u64 text_
     const u64 stub_end = stub + StubWords * sizeof(u32);
     if (stub_end > cave_end || stub_end > image.size()) {
         return refuse("no room after .text");
+    }
+    if (!detail::BranchInRange(FirstCall + 4, stub) ||
+        !detail::BranchInRange(SecondCall + 8, stub) ||
+        !detail::BranchInRange(stub + 6 * sizeof(u32), Reveal)) {
+        return refuse("the stub is out of branch range");
     }
     for (u64 at = stub; at < stub_end; ++at) {
         if (image[at] != 0) {
