@@ -110,11 +110,12 @@ TEST_CASE("FE dynamic: paying back a carried error never goes above max",
 TEST_CASE("FE dynamic: no target above 60 without the result list patch",
           "[core][nx2_fe_dynamic]") {
     // The loader didn't patch the result list step (a mismatch, or a build it doesn't know): the
-    // setting's 30..120 becomes 30..60. And dynamic:30:60, which never needs the patch.
-    using Loader::FpsTarget::DynamicDefault;
+    // launcher's EDEN_NX2_FE_TARGET=dynamic (30..120) becomes 30..60. And dynamic:30:60, which
+    // never needs the patch.
     using Loader::FpsTarget::Limit;
     using Loader::FpsTarget::ParseForced;
-    for (const auto& mode : {Limit(DynamicDefault, false, 0), ParseForced("dynamic:30:60")}) {
+    for (const auto& mode :
+         {Limit(ParseForced("dynamic"), false, 0), ParseForced("dynamic:30:60")}) {
         REQUIRE(mode.dynamic);
         REQUIRE(mode.top == 60);
         u32 highest = 0;
