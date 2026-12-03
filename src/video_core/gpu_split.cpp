@@ -1376,6 +1376,11 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
     if (Nx2AsyncUntrack::t_defer) {
         LOG_INFO(HW_GPU, "EDEN_NX2_ASYNC_UNTRACK: GPU back thread untracks pages on a helper");
     }
+    if (Nx2LazyUntrack::t_hold && Nx2EagerUntrack::Enabled()) {
+        LOG_INFO(HW_GPU, "EDEN_NX2_EAGER_UNTRACK: GPU back thread untracks pages on a helper "
+                         "instead of holding them (A/B period {} ms)",
+                 Nx2EagerUntrack::AbMs());
+    }
     tick_state.store(tick_state.load(std::memory_order_relaxed) + TickGeneration + TickAccepting,
                      std::memory_order_release);
     back_running.store(true, std::memory_order_release);

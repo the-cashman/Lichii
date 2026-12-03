@@ -450,6 +450,8 @@ struct WordManager {
         if (!Nx2Perf::Verify()) {
             CoalesceInPlace(ranges);
             Nx2TrackerStats::Note(ranges, delta);
+            // EDEN_NX2_EAGER_UNTRACK: the back's untracks go to the helper, not held.
+            const bool eager = delta < 0 && Nx2LazyUntrack::t_hold && Nx2EagerUntrack::Now();
             if constexpr (requires(DeviceTracker& t) { t.BeginDeferredCachedUpdates(); }) {
                 // EDEN_NX2_LAZY_UNTRACK: tracking uses the counts held since the untrack.
                 if (delta > 0 && Nx2LazyUntrack::Enabled() && Nx2LazyUntrack::Get().Any()) {
@@ -457,7 +459,7 @@ struct WordManager {
                     if (ranges.empty()) {
                         return;
                     }
-                } else if (delta < 0 &&
+                } else if (delta < 0 && !eager &&
                            (Nx2LazyUntrack::t_hold ||
                             (t_deferred_page_caching != nullptr && Nx2LazyUntrack::HoldGuest()))) {
                     Nx2LazyUntrack::Get().Hold(
@@ -491,7 +493,7 @@ struct WordManager {
                 }
             }
             if constexpr (requires(DeviceTracker& t) { t.BeginDeferredCachedUpdates(); }) {
-            if (delta < 0 && Nx2AsyncUntrack::t_defer) {
+            if (delta < 0 && (Nx2AsyncUntrack::t_defer || eager)) {
                 // EDEN_NX2_ASYNC_UNTRACK: the helper applies it; unmaps wait for it.
                 tracker->BeginDeferredCachedUpdates();
                 Nx2AsyncUntrack::Get().Push(
