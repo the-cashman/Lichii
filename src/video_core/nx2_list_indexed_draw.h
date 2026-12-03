@@ -72,6 +72,53 @@ namespace Tegra::Nx2ListIndexedDraw {
     return ((ms / period) & 1) != 0;
 }
 
+/// [bazzite dkbx-stall] EDEN_NX2_LIST_DRAW_DELTA=1: list indexed draws take the fast draw (delta)
+/// path as the direct draws around them do, and keep its chain. Before, each was resolved in full
+/// (indirect draws were ineligible), and so was the draw after it: ~4.7 us more each on GPUBack,
+/// ~1,500 full resolves a frame while Bananza's terrain breaks (500-1,100 list indexed draws a
+/// frame). What a list indexed draw changes besides registers (the address it draws from, its index
+/// buffer bound as far as it can be read) is bound for every draw on either path: the indirect
+/// buffer by UpdateGraphicsBuffers, the index buffer through its dirty flag.
+/// EDEN_NX2_LIST_DRAW_DELTA_AB_MS=<ms>: in-session A/B, on in odd periods of the steady clock
+/// ((steady_ns / 1e6 / ms) % 2 == 1), off in even ones; implies 1. EDEN_NX2_FAST_DRAW_VERIFY=1
+/// resolves the delta draws in full and compares (the list indexed ones among them).
+[[nodiscard]] inline s64 DeltaAbPeriodMs() {
+    static const s64 period = [] {
+        const char* const value = std::getenv("EDEN_NX2_LIST_DRAW_DELTA_AB_MS");
+        const s64 ms = value != nullptr ? std::atoll(value) : 0;
+        if (ms > 0) {
+            LOG_INFO(HW_GPU, "EDEN_NX2_LIST_DRAW_DELTA_AB_MS={}: list indexed delta draws in odd "
+                             "periods of the steady clock",
+                     ms);
+        }
+        return ms;
+    }();
+    return period;
+}
+
+[[nodiscard]] inline bool DeltaMode() {
+    static const bool on = [] {
+        const char* const value = std::getenv("EDEN_NX2_LIST_DRAW_DELTA");
+        return value != nullptr ? value[0] == '1' : DeltaAbPeriodMs() > 0;
+    }();
+    return on;
+}
+
+/// Whether list indexed draws take the delta path now (the switch and its A/B phase).
+[[nodiscard]] inline bool DeltaOn() {
+    if (!DeltaMode()) {
+        return false;
+    }
+    const s64 period = DeltaAbPeriodMs();
+    if (period <= 0) {
+        return true;
+    }
+    const s64 ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                       std::chrono::steady_clock::now().time_since_epoch())
+                       .count();
+    return ((ms / period) & 1) != 0;
+}
+
 /// EDEN_NX2_LIST_INDEXED_DRAW_DIAG: the counters below are logged every 2 s.
 [[nodiscard]] inline bool Diagnostics() {
     static const bool enabled = std::getenv("EDEN_NX2_LIST_INDEXED_DRAW_DIAG") != nullptr;
@@ -152,6 +199,11 @@ struct Stats {
     std::atomic<u64> dropped{};        ///< Back: address left at a draw of another kind
     std::atomic<u64> checked{};        ///< Front, mode 2: records read back
     std::atomic<u64> mismatched{};     ///< Front, mode 2: of those, changed past the count
+    /// Back, EDEN_NX2_LIST_DRAW_DELTA: list indexed draws prepared on the delta path, in full
+    /// with the switch on (why: the fast draw stats), and in full with it off (A/B off phase)
+    std::atomic<u64> delta{};
+    std::atomic<u64> full_on{};
+    std::atomic<u64> full_off{};
 };
 inline Stats g_stats;
 
@@ -180,11 +232,15 @@ inline void MaybeLog() {
     const u64 dropped = take(g_stats.dropped);
     const u64 checked = take(g_stats.checked);
     const u64 mismatched = take(g_stats.mismatched);
+    const u64 delta = take(g_stats.delta);
+    const u64 full_on = take(g_stats.full_on);
+    const u64 full_off = take(g_stats.full_off);
     LOG_INFO(HW_GPU,
              "list indexed draw 2s: {} lists taken, {} refused by their record, {} refused "
              "otherwise | back: {} drawn indirectly, {} dropped | check: {} read back, {} "
-             "changed past the count",
-             taken, refused_record, refused, drawn, dropped, checked, mismatched);
+             "changed past the count | prepared: {} delta, {} full (switch on), {} full (off)",
+             taken, refused_record, refused, drawn, dropped, checked, mismatched, delta, full_on,
+             full_off);
 }
 
 } // namespace Tegra::Nx2ListIndexedDraw

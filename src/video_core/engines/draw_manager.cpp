@@ -328,8 +328,10 @@ void Maxwell3D::DrawManager::DrawEnd(Maxwell3D& maxwell3d, u32 instance_count, b
             indirect_state.buffer_size = 5 * sizeof(u32);
             indirect_state.max_draw_counts = 1;
             indirect_state.stride = 0;
+            indirect_state.list_indexed = true;
             maxwell3d.dirty.flags[VideoCommon::Dirty::IndexBuffer] = true;
             ProcessDrawIndirect(maxwell3d);
+            indirect_state.list_indexed = false;
             // The next draw binds the index buffer for its own count again.
             maxwell3d.dirty.flags[VideoCommon::Dirty::IndexBuffer] = true;
             draw_state.draw_indexed = false;

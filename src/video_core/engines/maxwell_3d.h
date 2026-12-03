@@ -3122,6 +3122,9 @@ public:
             /// vertex, not a draw command; list_keep_id is the id their copy is kept as.
             bool list_words{};
             u64 list_keep_id{};
+            /// List indexed draws (nx2_list_indexed_draw.h): indirect_start_address is a GPU-written
+            /// five-word record (EDEN_NX2_LIST_DRAW_DELTA lets these take the delta path).
+            bool list_indexed{};
         };
         void ProcessMethodCall(Maxwell3D& maxwell3d, u32 method, u32 argument);
         void Clear(Maxwell3D& maxwell3d, u32 layer_count);
