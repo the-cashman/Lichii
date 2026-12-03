@@ -3032,6 +3032,8 @@ void BufferCache<P>::ReportUniformStageReplay() {
 namespace ChainStat {
 enum : size_t {
     Replayed = 0, SlotsKept, SlotsRebound, Records,
+    VertexUpdates = 21, IndexUpdates, SlotsCompared, // (21-23; 24+ verify)
+    SlotsChanged = 29,
     FailNoKeep = 4, FailDelta, FailState, FailTick, FailEpoch, FailSync, FailVertex, FailIndex,
     FailHandle, FailRead, FailResolve,
     RefuseTextureBuffers = 16, RefuseLayout, RefuseSegments, RefuseIndex, RefuseHandle,
@@ -3091,29 +3093,30 @@ bool BufferCache<P>::ChainReplayCheck(const void* pipeline, bool is_indexed) {
             }
             return false;
         };
+        // A vertex stream or the index buffer that changed is resolved and bound the normal way
+        // (ChainReplayGeometry); the stage buffers are replayed all the same.
         const auto& flags = maxwell3d->dirty.flags;
-        if (flags[Dirty::VertexBuffers]) {
-            return fail(ChainStat::FailVertex);
+        chain_vertex_update = flags[Dirty::VertexBuffers];
+        for (u32 mask = enabled_vertex_buffers_mask; mask != 0 && !chain_vertex_update;
+             mask &= mask - 1) {
+            chain_vertex_update = flags[Dirty::VertexBuffer0 + std::countr_zero(mask)];
         }
-        for (u32 mask = enabled_vertex_buffers_mask; mask != 0; mask &= mask - 1) {
-            if (flags[Dirty::VertexBuffer0 + std::countr_zero(mask)]) {
-                return fail(ChainStat::FailVertex);
-            }
-        }
+        chain_index_update = false;
         if (is_indexed) {
             const auto& draw_state = maxwell3d->draw_manager.draw_state;
             const auto& index = draw_state.index_buffer;
             if (!draw_state.inline_index_draw_indexes.empty() ||
-                index.StartAddress() != chain.index_begin || index.EndAddress() != chain.index_end ||
-                static_cast<u32>(index.format) != chain.index_format) {
+                index.format == Maxwell::IndexFormat::UnsignedByte) {
                 return fail(ChainStat::FailIndex);
             }
             const u64 draw_size =
                 (u64{index.count} + index.first) * u64(index.FormatSizeInBytes());
-            const u64 size = (std::min)(u64(chain.index_end - chain.index_begin), draw_size);
-            if (size > chain.index_binding.size) {
-                return fail(ChainStat::FailIndex);
-            }
+            const u64 size = (std::min)(u64(index.EndAddress() - index.StartAddress()), draw_size);
+            chain_index_update = flags[Dirty::IndexBuffer] ||
+                                 index.StartAddress() != chain.index_begin ||
+                                 index.EndAddress() != chain.index_end ||
+                                 static_cast<u32>(index.format) != chain.index_format ||
+                                 size > chain.index_binding.size;
         }
         for (const ChainHandleWords& words : chain.handles) {
             const auto& cbuf =
@@ -3137,9 +3140,36 @@ bool BufferCache<P>::ChainReplayCheck(const void* pipeline, bool is_indexed) {
                 UpdateUniformBuffers(stage);
             }
         }
+        // Constant data written over vertex or index data: those are synchronised the normal way.
+        if (delta->num_device_writes != 0) {
+            for (u32 mask = enabled_vertex_buffers_mask; mask != 0 && !chain_vertex_update;
+                 mask &= mask - 1) {
+                const Binding& binding = v_buffer[std::countr_zero(mask)];
+                chain_vertex_update = reaches(binding.device_addr, binding.device_addr + binding.size);
+            }
+            if (is_indexed && !chain_index_update) {
+                const Binding& binding = channel_state->index_buffer;
+                chain_index_update = reaches(binding.device_addr, binding.device_addr + binding.size);
+            }
+        }
+        if (chain_vertex_update || chain_index_update) {
+            do {
+                channel_state->has_deleted_buffers = false;
+                if (chain_index_update) {
+                    UpdateIndexBuffer();
+                }
+                if (chain_vertex_update) {
+                    UpdateVertexBuffers();
+                }
+            } while (channel_state->has_deleted_buffers);
+        }
         if (chain.binding_epoch != binding_epoch) {
             return fail(ChainStat::FailResolve);
         }
+        // Streamed slots keep their copy only while guest memory still holds its bytes, as a
+        // slot hit (BindSmallUniformReusing) decides: guest CPU writes to uniform memory are not
+        // tracked.
+        [[maybe_unused]] const u64 tick = runtime.CurrentTick();
         for (size_t stage = 0; stage < NUM_STAGES; ++stage) {
             chain_rebind[stage] = 0;
             if (!chain.stages[stage]) {
@@ -3158,6 +3188,25 @@ bool BufferCache<P>::ChainReplayCheck(const void* pipeline, bool is_indexed) {
                 for (size_t i = 0; !again && i < chain.writes.size(); ++i) {
                     again = chain.writes[i].first < end && now.device_addr < chain.writes[i].second;
                 }
+                if constexpr (VideoCommon::StreamUniformReusable<Runtime>) {
+                    using Reuse =
+                        VideoCommon::UniformStreamReuse<typename Runtime::StreamUniformRef>;
+                    Reuse& reuse =
+                        VideoCommon::UniformStreamReuseState<typename Runtime::StreamUniformRef>();
+                    const auto& slot = reuse.slots[stage][index];
+                    if (!again && slot.serial != 0 && stage < Reuse::NumStages &&
+                        index < Reuse::NumSlots) {
+                        const auto& copy = reuse.copies[slot.copy];
+                        if (copy.serial == slot.serial && copy.address == now.device_addr) {
+                            const u32 size = static_cast<u32>(end - now.device_addr);
+                            const u8* const guest = device_memory.GetSpan(now.device_addr, size);
+                            again = copy.tick != tick || copy.size != size || guest == nullptr ||
+                                    std::memcmp(reuse.Bytes(slot.copy), guest, size) != 0;
+                            chain_stats[ChainStat::SlotsCompared] += 1;
+                            chain_stats[ChainStat::SlotsChanged] += again ? 1 : 0;
+                        }
+                    }
+                }
                 rebind |= again ? 1U << index : 0U;
             });
             chain_rebind[stage] = rebind;
@@ -3170,7 +3219,21 @@ template <class P>
 void BufferCache<P>::ChainReplayGeometry(bool is_indexed) {
     ++chain_stats[ChainStat::Replayed];
     current_draw_indexed = is_indexed;
+    if (chain_vertex_update) {
+        ++chain_stats[ChainStat::VertexUpdates];
+        BindHostVertexBuffers();
+    }
     if (!is_indexed) {
+        return;
+    }
+    if (chain_index_update) {
+        ++chain_stats[ChainStat::IndexUpdates];
+        BindHostIndexBuffer();
+        const auto& index = maxwell3d->draw_manager.draw_state.index_buffer;
+        chain.index_binding = channel_state->index_buffer;
+        chain.index_begin = index.StartAddress();
+        chain.index_end = index.EndAddress();
+        chain.index_format = static_cast<u32>(index.format);
         return;
     }
     // Vertex buffers stay bound in the command buffer (no binding changed); the index buffer is
@@ -3335,18 +3398,12 @@ void BufferCache<P>::ChainRecord(const void* pipeline, bool is_indexed,
                 .device = *device,
             });
         }
-        for (u32 mask = enabled_vertex_buffers_mask; mask != 0; mask &= mask - 1) {
-            const Binding& binding = v_buffer[std::countr_zero(mask)];
-            chain.reads.emplace_back(binding.device_addr, binding.device_addr + binding.size);
-        }
         if (is_indexed) {
             const auto& index = maxwell3d->draw_manager.draw_state.index_buffer;
             chain.index_binding = channel_state->index_buffer;
             chain.index_begin = index.StartAddress();
             chain.index_end = index.EndAddress();
             chain.index_format = static_cast<u32>(index.format);
-            chain.reads.emplace_back(chain.index_binding.device_addr,
-                                     chain.index_binding.device_addr + chain.index_binding.size);
         }
         chain.pipeline = pipeline;
         chain.channel = channel_state;
@@ -3457,10 +3514,12 @@ void BufferCache<P>::ChainReport() {
              "slots kept, {} bound again), {} records | not replayed: no keep {}, delta {}, "
              "state {}, tick {}, buffers {}, sync {}, vertex {}, index {}, handle {}, read {}, "
              "resolve {} | not kept: texture buffers {}, layout {}, segments/indirect {}, index {}, "
-             "handle {} | verify: {} checked, {} entry mismatches in {} draws, {} draws synced "
+             "handle {} | vertex streams bound normally {}, index {} | streamed slots compared {}, "
+             "changed {} | verify: {} checked, {} entry mismatches in {} draws, {} draws synced "
              "data ({} with slots bound again)",
              s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12],
-             s[13], s[14], s[16], s[17], s[18], s[19], s[20], s[24], s[25], s[26], s[27], s[28]);
+             s[13], s[14], s[16], s[17], s[18], s[19], s[20], s[21], s[22], s[23], s[29], s[24],
+             s[25], s[26], s[27], s[28]);
     chain_stats = {};
 }
 

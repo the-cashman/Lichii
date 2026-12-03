@@ -1653,6 +1653,8 @@ private:
     const Nx2FastDraw::Delta* chain_delta{};
     const Nx2FastDraw::Delta* chain_check_delta{};
     std::array<u32, NUM_STAGES> chain_rebind{};
+    bool chain_vertex_update{};
+    bool chain_index_update{};
     std::array<std::vector<ChainEntry>, NUM_STAGES> chain_verify_entries;
     u64 chain_sync_dirty{};
     /// replayed, slots kept, slots bound again, records, then refusals by reason (ChainFail),
