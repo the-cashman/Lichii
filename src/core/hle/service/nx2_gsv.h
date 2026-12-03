@@ -1988,14 +1988,14 @@ inline u32 Nx2FpsLimit(bool online_locked) {
 /// Fire Emblem: Fortune's Weave as the loader left it in a process (fixed once it is loaded).
 struct Nx2FortuneWeave {
     bool target{};              ///< its target frame rate was found: the modes can run
-    bool result_step_patched{}; ///< the result list step is fractional: targets above 60 are safe
+    bool above_60_patched{}; ///< result list step and talk text patched: targets above 60 are safe
 
     static Nx2FortuneWeave Of(const Kernel::KProcess* process) {
         if (process == nullptr || process->GetProgramId() != Settings::FortuneWeaveProgramId ||
             process->GetFrameTargetAddress() == 0) {
             return {};
         }
-        return {true, process->IsFrameTargetResultStepPatched()};
+        return {true, process->IsFrameTargetAbove60Patched()};
     }
 
     /// The mode in effect beyond the 60 FPS mode (top 0: none): EDEN_NX2_FE_TARGET, at most 60
@@ -2005,7 +2005,7 @@ struct Nx2FortuneWeave {
         if (!target || online_locked) {
             return {};
         }
-        return Loader::FpsTarget::Limit(Loader::FpsTarget::ForcedTargets(), result_step_patched,
+        return Loader::FpsTarget::Limit(Loader::FpsTarget::ForcedTargets(), above_60_patched,
                                         Nx2FpsLimit(online_locked));
     }
 };
@@ -2868,8 +2868,8 @@ private:
                          requested.top, top,
                          Settings::OnlineSpeedLocked() ? "the online speed lock"
                          : requested.top > 60 && top <= 60 &&
-                                 !process.IsFrameTargetResultStepPatched()
-                             ? "the loader did not keep the result list step fractional"
+                                 !process.IsFrameTargetAbove60Patched()
+                             ? "the loader's result list or talk text patch did not apply"
                              : "the FPS limit");
             }
             const u32 vsync_hz =

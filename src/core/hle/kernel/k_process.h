@@ -127,7 +127,7 @@ private:
     std::atomic<u64> m_frame_target_address{};
     std::atomic<u32> m_frame_target_field{};
     std::atomic<u64> m_talk_text_word_address{};
-    std::atomic_bool m_frame_target_result_step_patched{};
+    std::atomic_bool m_frame_target_above_60_patched{};
     std::atomic<s64> m_num_process_switches{};
     std::atomic<s64> m_num_thread_switches{};
     std::atomic<s64> m_num_fpu_switches{};
@@ -258,14 +258,15 @@ public:
         m_talk_text_word_address.store(address, std::memory_order_relaxed);
     }
 
-    /// Whether the loader kept Fortune's Weave's result list step fractional, which its targets
-    /// above 60 need (loader/fps_target.h PatchResultStep).
-    bool IsFrameTargetResultStepPatched() const {
-        return m_frame_target_result_step_patched.load(std::memory_order_relaxed);
+    /// Whether the loader applied the patches Fortune's Weave's targets above 60 need: the result
+    /// list step kept fractional and the talk text following the target (loader/fps_target.h
+    /// PatchResultStep, PatchTalkText).
+    bool IsFrameTargetAbove60Patched() const {
+        return m_frame_target_above_60_patched.load(std::memory_order_relaxed);
     }
 
-    void SetFrameTargetResultStepPatched(bool patched) {
-        m_frame_target_result_step_patched.store(patched, std::memory_order_relaxed);
+    void SetFrameTargetAbove60Patched(bool patched) {
+        m_frame_target_above_60_patched.store(patched, std::memory_order_relaxed);
     }
 
     u64 GetProcessId() const {
