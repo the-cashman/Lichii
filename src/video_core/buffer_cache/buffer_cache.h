@@ -3139,8 +3139,10 @@ bool BufferCache<P>::ChainReplayCheck(const void* pipeline, bool is_indexed) {
         }
         // Newly bound uniform buffers are resolved as UpdateUniformBuffers does; a buffer that
         // lookup creates or deletes ends the chain.
+        // Every stage: a slot bound since (BindGraphicsUniformBuffer leaves it unresolved) need
+        // not show in the delta's bind masks (ba1/ba2 crashed binding such a slot).
         for (size_t stage = 0; stage < NUM_STAGES; ++stage) {
-            if (chain.stages[stage] && delta->binds[stage] != 0) {
+            if (chain.stages[stage]) {
                 UpdateUniformBuffers(stage);
             }
         }
