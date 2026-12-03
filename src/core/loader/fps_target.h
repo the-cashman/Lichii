@@ -4,8 +4,10 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <map>
 #include <optional>
 #include <span>
@@ -382,5 +384,139 @@ inline std::optional<Target> Find(std::span<const u8> image, u64 text_offset, u6
     }
     return found;
 }
+
+namespace detail {
+
+inline void WriteWord(std::span<u8> image, u64 offset, u32 value) {
+    std::memcpy(image.data() + offset, &value, sizeof(value));
+}
+
+constexpr u32 EncodeAdrp(u32 reg, u64 pc, u64 target) {
+    const s64 pages =
+        (static_cast<s64>(target & ~u64{0xFFF}) - static_cast<s64>(pc & ~u64{0xFFF})) / 0x1000;
+    return 0x90000000U | ((static_cast<u32>(pages) & 3) << 29) |
+           (((static_cast<u32>(pages) >> 2) & 0x7FFFF) << 5) | reg;
+}
+
+/// b (link false) or bl (link true) from pc to target.
+constexpr u32 EncodeBranch(u64 pc, u64 target, bool link) {
+    const s64 words = (static_cast<s64>(target) - static_cast<s64>(pc)) / 4;
+    return (link ? 0x94000000U : 0x14000000U) | (static_cast<u32>(words) & 0x03FFFFFF);
+}
+
+/// b.<cond>, cbz/cbnz (base 0x54000000 | cond, 0xB4000000 | rt, 0x35000000 | rt ...): the 19-bit
+/// word offset at bit 5.
+constexpr u32 EncodeImm19(u32 base, u64 pc, u64 target) {
+    const s64 words = (static_cast<s64>(target) - static_cast<s64>(pc)) / 4;
+    return base | ((static_cast<u32>(words) & 0x7FFFF) << 5);
+}
+
+} // namespace detail
+
+/// Fortune's Weave's talk window (game::talk::Seq's text step, build DB93B0125F485060) reveals its
+/// text a fixed 3 characters per frame: it calls the reveal function with w1 = 3 (0x400 while a
+/// button skips ahead) from two sites and never reads the target frame rate. That is 180
+/// characters a second in the 60 FPS mode and more above it (twice at 120). The patch sends both
+/// calls through a stub in the zero padding after .text: for w1 = 3 it passes the word after the
+/// stub instead, which nx2:vi2 sets every present to that frame's share of 180 characters a
+/// second at the target it writes (TalkTextCarry); a share of 0 (above 180 FPS) skips the call and
+/// reports "not done". The 0x400 skip passes unchanged. The word starts at 3, the game's own
+/// value, until nx2:vi2 writes it.
+///   cmp w1, #3; b.ne tail; ldr w1, word; cbnz w1, tail; mov w0, #0; ret; tail: b Reveal; word: 3
+struct TalkTextPatch {
+    u64 stub{}; ///< module offset of the stub
+    u64 word{}; ///< module offset of the characters-per-frame word
+};
+
+namespace TalkText {
+constexpr u64 NormalSpeed = 0x11546B4; ///< mov w1, #3
+constexpr u64 SkipSpeed = 0x11546C0;   ///< mov w1, #0x400
+constexpr u64 FirstCall = 0x1154700;   ///< add x0, x19, #0xd8; bl Reveal
+constexpr u64 SecondCall = 0x1154754;  ///< mov w1, #3; add x0, x9, #0xd8; bl Reveal
+constexpr u64 Reveal = 0x115D330;      ///< pacibsp; sub sp, sp, #0x30
+constexpr u32 PerFrame = 3;            ///< the game's characters a frame
+constexpr u32 PerSecond = 180;         ///< 3 a frame at 60
+constexpr u32 StubWords = 8;           ///< 7 instructions and the word
+} // namespace TalkText
+
+/// text_end: end of .text (module offset), the stub goes at the next word; cave_end: start of the
+/// next segment, the stub must end before it. why, when given, gets the reason for a refusal.
+inline std::optional<TalkTextPatch> PatchTalkText(std::span<u8> image, u64 text_end, u64 cave_end,
+                                                  const char** why = nullptr) {
+    using namespace TalkText;
+    const auto refuse = [why](const char* reason) {
+        if (why != nullptr) {
+            *why = reason;
+        }
+        return std::optional<TalkTextPatch>{};
+    };
+    const auto expect = [&image](u64 offset, std::initializer_list<u32> words) {
+        if (offset + words.size() * sizeof(u32) > image.size()) {
+            return false;
+        }
+        for (const u32 word : words) {
+            if (detail::ReadWord(image, offset) != word) {
+                return false;
+            }
+            offset += sizeof(u32);
+        }
+        return true;
+    };
+    const u32 first_bl = detail::EncodeBranch(FirstCall + 4, Reveal, true);
+    const u32 second_bl = detail::EncodeBranch(SecondCall + 8, Reveal, true);
+    if (text_end < Reveal + 8 || !expect(NormalSpeed, {0x52800061}) ||
+        !expect(SkipSpeed, {0x52808001}) || !expect(FirstCall, {0x91036260, first_bl}) ||
+        !expect(SecondCall, {0x52800061, 0x91036120, second_bl}) ||
+        !expect(Reveal, {0xD503237F, 0xD100C3FF})) {
+        return refuse("the instructions differ");
+    }
+    const u64 stub = (text_end + 3) & ~u64{3};
+    const u64 stub_end = stub + StubWords * sizeof(u32);
+    if (stub_end > cave_end || stub_end > image.size()) {
+        return refuse("no room after .text");
+    }
+    for (u64 at = stub; at < stub_end; ++at) {
+        if (image[at] != 0) {
+            return refuse("the padding after .text is not zero");
+        }
+    }
+    const auto at = [stub](u32 index) { return stub + index * sizeof(u32); };
+    const u64 tail = at(6);
+    const std::array<u32, StubWords> code{
+        0x71000C3FU,                                    // cmp w1, #3
+        detail::EncodeImm19(0x54000001U, at(1), tail),  // b.ne tail
+        detail::EncodeImm19(0x18000001U, at(2), at(7)), // ldr w1, word
+        detail::EncodeImm19(0x35000001U, at(3), tail),  // cbnz w1, tail
+        0x52800000U,                                    // mov w0, #0
+        0xD65F03C0U,                                    // ret
+        detail::EncodeBranch(tail, Reveal, false),      // tail: b Reveal
+        PerFrame,                                       // word
+    };
+    for (u32 i = 0; i < StubWords; ++i) {
+        detail::WriteWord(image, at(i), code[i]);
+    }
+    detail::WriteWord(image, FirstCall + 4, detail::EncodeBranch(FirstCall + 4, stub, true));
+    detail::WriteWord(image, SecondCall + 8, detail::EncodeBranch(SecondCall + 8, stub, true));
+    return TalkTextPatch{.stub = stub, .word = at(7)};
+}
+
+/// The talk window's characters for each frame at a varying target: 180 a second, the fraction
+/// (in 1/65536 characters) carried to the next frame (at 120: 1, 2, 1, 2, ...). A target outside
+/// 1..240 gets the game's 3.
+struct TalkTextCarry {
+    static constexpr u32 One = 1U << 16;
+    u32 carry{};
+
+    u32 Next(u32 target) {
+        if (target == 0 || target > 240) {
+            carry = 0;
+            return TalkText::PerFrame;
+        }
+        carry += TalkText::PerSecond * One / target;
+        const u32 chars = carry / One;
+        carry %= One;
+        return chars;
+    }
+};
 
 } // namespace Loader::FpsTarget
