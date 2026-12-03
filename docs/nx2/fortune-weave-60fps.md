@@ -117,11 +117,12 @@ rate: `nx2_frame_rate_limit=120` in the game's settings (the vsync event starts 
 
 What the mode may use (`Loader::FpsTarget::Limit`, `Nx2FortuneWeave::Mode` in `nx2_gsv.h`):
 
-- **Above 60 only with the loader's result list patch** (below). When the loader didn't apply it
-  (the original words differ, or a build other than `DB93B0125F485060` that the scan found), no
-  target above 60 is written: the dynamic range becomes 30 to 60 and the vsync event isn't
-  raised. The log says `result list step not found ... targets stay at 60 or below` and `120 fps
-  asked for, at most 60: the loader did not keep the result list step fractional`.
+- **Above 60 only with both loader patches** (the result list step and the talk text, below). When
+  the loader didn't apply one of them (the original words differ, or a build other than
+  `DB93B0125F485060` that the scan found), no target above 60 is written: the dynamic range
+  becomes 30 to 60 and the vsync event isn't raised. The log says `... left as is: targets stay at
+  60 or below` and `120 fps asked for, at most 60: the loader's result list or talk text patch did
+  not apply`.
 - **The FPS limit** (`fps_limit`, or `EDEN_NX2_FPS_LIMIT`) caps the range. A limit at or below
   the range's floor makes it a fixed rate at the limit with the usual 30 fallback; a limit below
   30 turns the mode off (the game's slowest step is 2.0, so no target fits; presents are still

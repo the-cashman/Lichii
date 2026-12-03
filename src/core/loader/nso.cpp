@@ -448,7 +448,8 @@ std::optional<VAddr> AppLoader_NSO::LoadModule(Kernel::KProcess& process, Core::
     u64 frame_target_offset = 0;
     u32 frame_target_field = 0;
     u64 talk_text_word_offset = 0;
-    bool frame_target_result_step_patched = false;
+    bool frame_target_above_60_patched = false;
+    bool result_step_patched = false;
     if (name == "main" && process.GetProgramId() == Settings::FortuneWeaveProgramId) {
         const auto& text = nso_header.segments[0];
         const auto& data = nso_header.segments[2];
@@ -474,14 +475,14 @@ std::optional<VAddr> AppLoader_NSO::LoadModule(Kernel::KProcess& process, Core::
 
             // Above 60 FPS the target's step 60 / target is below 1, and one of the field's
             // readers truncates it to an integer of at least 1 (the result lists' count step,
-            // FpsTarget::PatchResultStep). Only above 60; without the patch the emulator writes
-            // no target above 60 (FpsTarget::Limit).
+            // FpsTarget::PatchResultStep). Only above 60; without it, or without the talk text
+            // patch below, the emulator writes no target above 60 (FpsTarget::Limit).
             constexpr u64 ResultStepSite = 0x17885F8;
             if (FpsTarget::ForcedTarget() > 60) {
                 const std::span<u8> code{codeset.memory.data() + module_start,
                                          codeset.memory.size() - module_start};
                 if (FpsTarget::PatchResultStep(code, ResultStepSite, text.location, text.size)) {
-                    frame_target_result_step_patched = true;
+                    result_step_patched = true;
                     LOG_INFO(Loader,
                              "Fire Emblem: Fortune's Weave: result list step kept fractional "
                              "(main+{:#x})",
@@ -514,10 +515,13 @@ std::optional<VAddr> AppLoader_NSO::LoadModule(Kernel::KProcess& process, Core::
                 } else {
                     LOG_WARNING(Loader,
                                 "Fire Emblem: Fortune's Weave: talk text reveal at main+{:#x} left "
-                                "as is: {} (.text end main+{:#x}, next segment main+{:#x})",
+                                "as is: {} (.text end main+{:#x}, next segment main+{:#x}): "
+                                "targets stay at 60 or below",
                                 FpsTarget::TalkText::NormalSpeed, why, text_end, cave_end);
                 }
             }
+            // Above 60 needs both patches (Nx2FortuneWeave::Mode, FpsTarget::Limit).
+            frame_target_above_60_patched = result_step_patched && talk_text_word_offset != 0;
         }
         if (target) {
             frame_target_offset = target->global_offset;
@@ -634,7 +638,7 @@ std::optional<VAddr> AppLoader_NSO::LoadModule(Kernel::KProcess& process, Core::
     if (frame_target_offset != 0) {
         process.SetFrameTarget(load_base + module_start + frame_target_offset,
                                frame_target_field);
-        process.SetFrameTargetResultStepPatched(frame_target_result_step_patched);
+        process.SetFrameTargetAbove60Patched(frame_target_above_60_patched);
     }
     if (talk_text_word_offset != 0) {
         process.SetTalkTextWordAddress(load_base + module_start + talk_text_word_offset);
