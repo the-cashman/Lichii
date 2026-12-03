@@ -21,6 +21,7 @@
 // on the wake word, the back's host GPU wait by polling the timeline semaphore every
 // EDEN_NX2_SPLIT_HWWAIT_POLL_US (default 8). After the budget they block in the OS as before.
 // EDEN_NX2_SPLIT_HWWAIT_AB_MS=<ms>: in-session A/B, on only in odd periods of the steady clock.
+// EDEN_NX2_SPLIT_HWWAIT_SPIN=1: a pause loop instead (the core stays in C0, so its clock stays up).
 // EDEN_NX2_WAKE_STATS=1: wake latency of the split's sleeps (waker's store to the sleeper
 // running), by side and wait kind, logged every 10 s by the back.
 namespace VideoCommon::Nx2SplitWait {
