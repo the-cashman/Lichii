@@ -129,11 +129,16 @@ limit and its own rate.
 
 What the mode may use (`Loader::FpsTarget::Limit`, `Nx2FortuneWeave::Mode` in `nx2_gsv.h`):
 
-- **Above 60 only with the loader's result list patch** (below). When the loader didn't apply it
-  (the original words differ, or a build other than `DB93B0125F485060` that the scan found), no
-  target above 60 is written: the dynamic range becomes 30 to 60 and the vsync event isn't
-  raised. The log says `result list step not found ... targets stay at 60 or below` and `120 fps
-  asked for, at most 60: the loader did not keep the result list step fractional`.
+- **Above 60 only with both of the loader's patches**, the result list step and the talk text
+  (below). When the loader didn't apply either of them (the original words differ, the talk
+  stub has no room, or a build other than `DB93B0125F485060` that the scan found), no target
+  above 60 is written: the dynamic range becomes 30 to 60 and the vsync event isn't raised. The
+  log says `result list step not found ... targets stay at 60 or below` or `talk text reveal at
+  ... left as is: <reason> ... targets stay at 60 or below`, and `120 fps asked for, at most 60:
+  the loader did not apply its result list and talk text patches`. Both patches leave the game
+  as it was at 30 and 60, so one that applied without the other changes nothing. A talk text
+  mismatch turns off the modes above 60 rather than only the text fix, because above 60 it would
+  bring back text at up to twice the speed (below).
 - **The FPS limit** (`fps_limit`, or `EDEN_NX2_FPS_LIMIT`) is a cap on presents: the present path
   holds every game's presents to it. For this game the mode also keeps the target it writes (the
   step the game counts) at or under the limit, so the game keeps its speed at the capped rate. A
@@ -146,7 +151,7 @@ What the mode may use (`Loader::FpsTarget::Limit`, `Nx2FortuneWeave::Mode` in `n
   while it holds; the 60 FPS mode keeps working at 60 Hz. The vsync timer reads the lock again at
   every tick, so the rate goes back to 120 Hz when the lock ends.
 
-These can change while the game runs (except the loader's patch, decided when it starts); the
+These can change while the game runs (except the loader's patches, decided when it starts); the
 dynamic controller then starts again for the new range. The dynamic mode paces every present
 itself, so the speed limit (slow or turbo) doesn't apply to it, as with any frame rate limit
 other than 60 Hz.
@@ -168,6 +173,21 @@ Read from the code of build `DB93B0125F485060`:
   at 30 and 60). It checks the four original instruction words first and leaves them alone if
   they differ; then no target above 60 is written (see above). The patch is tried only when a
   mode above 60 is set as the game starts.
+- The talk window (`game::talk::Seq`'s text step, main+0x1154310) never reads the target: it
+  reveals its text 3 characters per frame (`mov w1, #3` at main+0x11546b4 and main+0x1154754,
+  then `bl` main+0x115d330, which moves the reveal marker in the string by that many characters;
+  0x400 while a button skips ahead). That is 90 characters a second in the game's own 30 FPS
+  mode, 180 in the 60 FPS mode and 360 at 120 (measured below). Above 60 only, the loader
+  (`PatchTalkText` in `loader/fps_target.h`) sends both calls through a stub in the zero
+  padding after `.text` that, for `w1 = 3`, passes the word after the stub instead; it checks
+  the six expected instruction words and that the padding is zero first, and leaves everything
+  alone otherwise (then no target above 60 is written, see above). nx2:vi2 sets that word at
+  every present to the frame's share of 180 characters a second at the target it writes
+  (`TalkTextFor`: 1, 2, 1, 2 ... at 120, 6 at a dynamic fallback of 30; a share of 0 skips the
+  call), so the text runs at the 60 FPS mode's speed at any target. While no mode above 60 is in
+  effect (off, the 60 FPS mode, a range capped at 60) it holds the game's 3. The word lives in
+  `.text`'s padding because `.bss` ends on a page boundary: no guest-writable byte is left in
+  the image. The box's open and close animation and the portrait are not frame-counted.
 - `app::time::Manager` (main+0x180eea0) adds the real elapsed time when a frame took at least
   `step + 0.1` 60 Hz frames, else the step. A frame shorter than its step still counts a whole
   step, so uneven frames (a short catch-up frame after a slow one) run that part of the game ahead
@@ -235,7 +255,7 @@ of the same code; the two reference runs differ by 0.3 % pooled, up to 4 % in a 
 |---|---|---|---|
 | dynamic | 120 Hz (raised from 60) | 81.6 (the previous version, counted the same way: 80.5) | not measured cleanly: at this frame rate the scripted battle diverged from the references in two of four phases; the two that matched gave slopes of 0.995 and 1.038 |
 | 60 FPS mode, `nx2_frame_rate_limit` 120 | 120 Hz | 59.5 (each present held to 1/60) | slope 1.010 / 1.008, median ratio 1.002 / 0.998 |
-| dynamic capped at 60 by the FPS limit (the 30 to 60 range a build without the result list patch gets) | 60 Hz | 59.5 | slope 1.027 / 1.024, median ratio 1.017 / 1.009 (1-2.7 % behind) |
+| dynamic capped at 60 by the FPS limit (the 30 to 60 range a build without the loader's patches gets) | 60 Hz | 59.5 | slope 1.027 / 1.024, median ratio 1.017 / 1.009 (1-2.7 % behind) |
 
 The logs show `result list step kept fractional`, the vsync rates above, `dynamic FPS mode on
 (30 to 120 fps)` (or `(30 to 60 fps)` with `120 fps asked for, at most 60: the FPS limit`) and
@@ -284,6 +304,35 @@ mode in the same way and by more (0.2-0.4 s at the start of a phase, up to 2.5 s
 game's sequencing advances in whole frames, so higher rates finish steps sooner. The unheld
 floating rate ran 3.5-5 % ahead.
 
-**Not tested:** a real display or VRR (only a headless 120 Hz compositor), audio sync (the runs had
-no audio output), later and larger maps (the swing test stands in for heavier scenes), the result
-lists the loader patch is for (the scripted battle doesn't open them), Windows, NVIDIA GPUs.
+**Talk text** (on the development tree with the same talk text patch; every frame captured around
+the two player-phase dialogues of the scripted battle; docked 1x; times in 60 Hz frames of game
+time, the sum of `60 / target` over the presents; text rate = bright text pixels per game frame
+between 10 and 90 % of the line; phase 1 / phase 2 dialogue):
+
+| Run | Text reveal | Text rate | Box open |
+|---|---|---|---|
+| game's 30 FPS mode | 61.2 / 39.4 | 44.7 / 67.9 | 6.4 / 5.2 |
+| 60 FPS mode | 30.6 / 19.7 | 89.5 / 135.8 | 6.2 / 5.1 |
+| fixed 120, before the talk text patch | 14.8 / 10.5 | 180.6 / 272.5 (2.0x) | 4.9 / 4.3 |
+| fixed 120, patched | 30.8 / 20.3 | 88.3 / 134.3 (0.99x) | |
+| dynamic, before (the captures load it: targets 52-116) | - / 15.6 | - / 164.1 (1.21x) | - / 4.8 |
+| dynamic, patched (targets 61-119) | - / 20.7 | - / 137.0 (1.01x) | - / 5.0 |
+
+The box's open and close, and the wait before the window closes on its own (110-124 game frames
+at 60 and 120), follow game time; the steps between box, portrait and text are frame-granular
+(the text starts 10.6-12.8 game frames after the box starts opening at 120, 14.5-18.7 at 60). On
+that tree a dynamic run with the patch and without captures kept the game speed of the earlier
+dynamic runs (pooled slope 0.988 / 0.980 against the two 60 FPS mode runs). On this branch, a
+dynamic run with the patch (docked 1x, same setup as above, no sampler) gave 80.1 FPS (39 windows,
+66.8-119 FPS), and the log shows `result list step kept fractional` and `talk text reveal follows
+the target (main+0x1154704, main+0x115475c: stub main+0x1a452f0, characters word main+0x1a4530c)`.
+The text speed itself was measured on the development tree only.
+
+**Live display.** One play session of the dynamic mode on a VRR TV found the faster talk text
+(before the talk text patch). Nothing was measured on that display, and audio and the result
+lists weren't specifically checked there.
+
+**Not tested:** measurements on a real display or VRR (only a headless 120 Hz compositor), audio
+sync (the runs had no audio output), later and larger maps (the swing test stands in for heavier
+scenes), the result lists the result list patch is for (the scripted battle doesn't open them), other
+text outside the talk window (battle quotes, cutscene subtitles), Windows, NVIDIA GPUs.
