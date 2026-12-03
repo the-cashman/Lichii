@@ -68,7 +68,8 @@ TEST_CASE("HostVsync drops a display start already scheduled when Nextendo conne
     CHECK(starts == 1);
 
     connection.Disconnect(start);
-    CHECK(HostVsync::Active());
+    // Active again, here only with the EDEN_NX2_HOST_VSYNC=1 opt-in (d446d9473).
+    CHECK(HostVsync::Active() == HostVsync::Enabled());
     HostVsync::StartFrame();
     CHECK(starts == 2);
 }
