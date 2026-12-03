@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <mutex>
 #include <unordered_map>
@@ -126,6 +127,55 @@ private:
     bool sleeping{};
     std::atomic<u32> generation{};
     std::jthread thread;
+};
+
+/// [dkbx-guest] EDEN_NX2_EAGER_UNTRACK=1 (off by default): the GPU back thread neither holds the
+/// pages it untracks (EDEN_NX2_LAZY_UNTRACK) nor waits for their system calls: it hands them to
+/// Nx2AsyncUntrack's helper, as EDEN_NX2_ASYNC_UNTRACK does. Held pages stay protected for up to
+/// two frames, and every guest write to them traps (Bananza's GameUpdater threads: 3-5 million
+/// traps a second, each queued for the back's buffer cache lock and applied by the back); an
+/// eager untrack gives write access back at once, at the cost of re-protecting the pages the
+/// next sync tracks again (on the back, as without the hold). Holds made before stay valid
+/// (consumed by a track or released by age). EDEN_NX2_EAGER_UNTRACK_AB_MS=<ms>: only in odd
+/// periods of the steady clock (in-session A/B as EDEN_NX2_LIST_INDEXED_DRAW_AB_MS); implies
+/// the switch.
+class Nx2EagerUntrack {
+public:
+    [[nodiscard]] static s64 AbMs() noexcept {
+        static const s64 period = [] {
+            const char* const value = std::getenv("EDEN_NX2_EAGER_UNTRACK_AB_MS");
+            return value != nullptr ? static_cast<s64>(std::atoll(value)) : s64{0};
+        }();
+        return period;
+    }
+
+    [[nodiscard]] static bool Enabled() noexcept {
+        static const bool enabled = [] {
+            const char* const value = std::getenv("EDEN_NX2_EAGER_UNTRACK");
+            return (value != nullptr && value[0] == '1') || AbMs() > 0;
+        }();
+        return enabled;
+    }
+
+    /// Whether this untrack is eager (the switch, and the A/B phase read every 64 calls).
+    [[nodiscard]] static bool Now() noexcept {
+        if (!Enabled()) {
+            return false;
+        }
+        const s64 period = AbMs();
+        if (period <= 0) {
+            return true;
+        }
+        thread_local u32 calls = 0;
+        thread_local bool on = false;
+        if ((calls++ & 63) == 0) {
+            const s64 ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now().time_since_epoch())
+                               .count();
+            on = ((ms / period) & 1) != 0;
+        }
+        return on;
+    }
 };
 
 /// EDEN_NX2_LAZY_UNTRACK (on unless =0): a page the GPU back thread untracks keeps its cached
