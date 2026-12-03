@@ -126,6 +126,7 @@ private:
     std::atomic<u64> m_frame_interval_source_address{};
     std::atomic<u64> m_frame_target_address{};
     std::atomic<u32> m_frame_target_field{};
+    std::atomic<u64> m_talk_text_word_address{};
     std::atomic<s64> m_num_process_switches{};
     std::atomic<s64> m_num_thread_switches{};
     std::atomic<s64> m_num_fpu_switches{};
@@ -244,6 +245,16 @@ public:
     void SetFrameTarget(u64 address, u32 field) {
         m_frame_target_field.store(field, std::memory_order_relaxed);
         m_frame_target_address.store(address, std::memory_order_relaxed);
+    }
+
+    /// The word Fortune's Weave's patched talk window reveals per frame (loader/fps_target.h's
+    /// PatchTalkText), or 0.
+    u64 GetTalkTextWordAddress() const {
+        return m_talk_text_word_address.load(std::memory_order_relaxed);
+    }
+
+    void SetTalkTextWordAddress(u64 address) {
+        m_talk_text_word_address.store(address, std::memory_order_relaxed);
     }
 
     u64 GetProcessId() const {
