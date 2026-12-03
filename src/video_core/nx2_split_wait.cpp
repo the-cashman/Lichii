@@ -45,11 +45,11 @@ void Add(std::atomic<u64>& c, u64 v) {
     c.fetch_add(v, std::memory_order_relaxed);
 }
 
+bool SpinMode();
+
 #if defined(__x86_64__) && defined(__clang__)
 __attribute__((target("waitpkg,mwaitx")))
 #endif
-bool SpinMode();
-
 bool WaitChangeImpl(const std::atomic<u32>& word, u32 seen, std::chrono::nanoseconds budget) {
     const auto deadline = std::chrono::steady_clock::now() + budget;
 #if defined(__x86_64__)
