@@ -338,6 +338,10 @@ int main(int argc, char* argv[]) {
 #endif
 
 #if defined(__unix__) && !defined(__APPLE__) && !defined(__ANDROID__)
+    // The handler only sees the X11 connection loss diagnostics while warnings of Qt's "default"
+    // category are on: Qt drops filtered messages before calling it. Lichii doesn't filter them,
+    // but with QT_LOGGING_RULES="default.warning=false" (or a rule that covers it) the process
+    // ends through exit() as it did before this handler.
     g_previous_qt_message_handler = qInstallMessageHandler(EndOnX11ConnectionLoss);
 #endif
     QApplication app(argc, argv);
