@@ -11,7 +11,6 @@
 #include <string_view>
 #include <unordered_set>
 
-#include <boost/container/small_vector.hpp>
 #include <boost/container/static_vector.hpp>
 
 #include "common/common_types.h"
@@ -445,6 +444,8 @@ private:
     /// The render targets' formats the integer mask above was taken from
     u64 last_target_formats{};
     VideoCommon::OotNetwork::BypassState oot_network_bypass;
+    u32 mesh_emulation_groups{};             ///< mesh workgroups of the emulated draw
+    u32 mesh_emulation_vertices_per_group{}; ///< 0 unless the draw is an emulated mesh draw
     /// Mesh emulation diagnostics with a task program: one draw's distribution arguments.
     struct {
         std::span<const u8> args;
@@ -453,6 +454,11 @@ private:
         u32 capacity{};
         bool pending{};
     } mesh_task_probe;
+    /// With a task program: the vkCmdDrawIndirect arguments the distribution pass writes.
+    struct {
+        VkBuffer buffer{};
+        VkDeviceSize offset{};
+    } mesh_emulation_indirect;
     /// Mesh emulation diagnostics: one draw's output, read back once the GPU has written it.
     struct MeshEmulationProbe {
         std::span<const u8> data;
@@ -485,10 +491,8 @@ private:
     /// Mesh emulation: the draw's staging buffers, held until its commands are recorded.
     /// Configure can submit (an ASTC decode, a full descriptor buffer ring), so the tick when
     /// they were requested may be older than the submission that writes them.
-    boost::container::small_vector<StagingBufferRef, 4> mesh_draw_buffers;
+    boost::container::static_vector<StagingBufferRef, 4> mesh_draw_buffers;
     bool mesh_arena_used{};
-    bool mesh_chunking_logged{};
-    bool PrepareMeshEmulation(GraphicsPipeline& pipeline, bool is_indexed);
     void ReleaseMeshEmulationBuffers();
 
     /// Dynamic state last recorded into the command buffer of `epoch` (bit per DynSlot in

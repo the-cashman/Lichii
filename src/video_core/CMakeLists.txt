@@ -219,7 +219,6 @@ add_library(video_core STATIC
     renderer_vulkan/framebuffer_limits.h
     renderer_vulkan/maxwell_to_vk.cpp
     renderer_vulkan/maxwell_to_vk.h
-    renderer_vulkan/mesh_fallback.h
     renderer_vulkan/mesh_vertex_input.h
     renderer_vulkan/pipeline_build.h
     renderer_vulkan/fast_graphics_pipeline.h

@@ -12,20 +12,6 @@
 
 namespace Shader::Backend::SPIRV {
 namespace {
-Id LoadMeshEmulationBase(EmitContext& ctx) {
-    const Id pointer_type{ctx.TypePointer(spv::StorageClass::PushConstant, ctx.U32[1])};
-    return ctx.OpLoad(ctx.U32[1],
-                      ctx.OpAccessChain(pointer_type, ctx.rescaling_push_constants,
-                                        ctx.Const(ctx.mesh_base_member_index)));
-}
-
-Id LoadPrimitiveId(EmitContext& ctx) {
-    const Id id{ctx.OpLoad(ctx.U32[1], ctx.primitive_id)};
-    return ctx.runtime_info.mesh_primitive_id_base
-               ? ctx.OpIAdd(ctx.U32[1], id, LoadMeshEmulationBase(ctx))
-               : id;
-}
-
 template <typename... Args>
 Id AttrPointer(EmitContext& ctx, Id pointer_type, Id vertex, Id base, Args&&... args) {
     switch (ctx.stage) {
@@ -354,7 +340,7 @@ Id EmitGetAttribute(EmitContext& ctx, IR::Attribute attr, Id vertex) {
     }
     switch (attr) {
     case IR::Attribute::PrimitiveId:
-        return ctx.OpBitcast(ctx.F32[1], LoadPrimitiveId(ctx));
+        return ctx.OpBitcast(ctx.F32[1], ctx.OpLoad(ctx.U32[1], ctx.primitive_id));
     case IR::Attribute::Layer:
         return ctx.OpBitcast(ctx.F32[1], ctx.OpLoad(ctx.U32[1], ctx.layer));
     case IR::Attribute::PositionX:
@@ -411,7 +397,7 @@ Id EmitGetAttribute(EmitContext& ctx, IR::Attribute attr, Id vertex) {
 Id EmitGetAttributeU32(EmitContext& ctx, IR::Attribute attr, Id) {
     switch (attr) {
     case IR::Attribute::PrimitiveId:
-        return LoadPrimitiveId(ctx);
+        return ctx.OpLoad(ctx.U32[1], ctx.primitive_id);
     case IR::Attribute::InstanceId:
         if (ctx.profile.support_vertex_instance_id) {
             return ctx.OpLoad(ctx.U32[1], ctx.instance_id);
@@ -612,13 +598,7 @@ Id EmitWorkgroupId(EmitContext& ctx) {
         return ctx.OpCompositeConstruct(ctx.U32[3], ctx.OpLoad(ctx.U32[1], ctx.mesh_group_index),
                                         zero, zero);
     }
-    const Id workgroup{ctx.OpLoad(ctx.U32[3], ctx.workgroup_id)};
-    if (ctx.runtime_info.mesh_as_compute) {
-        const Id x{ctx.OpCompositeExtract(ctx.U32[1], workgroup, 0U)};
-        return ctx.OpCompositeInsert(
-            ctx.U32[3], ctx.OpIAdd(ctx.U32[1], x, LoadMeshEmulationBase(ctx)), workgroup, 0U);
-    }
-    return workgroup;
+    return ctx.OpLoad(ctx.U32[3], ctx.workgroup_id);
 }
 
 Id EmitLocalInvocationId(EmitContext& ctx) {
