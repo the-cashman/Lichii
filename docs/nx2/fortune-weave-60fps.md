@@ -86,8 +86,8 @@ mode changes one instruction sequence above 60 (below).
    band, and drop again. Hyrule Warriors keeps 1.2 because its action gameplay values the extra
    20 FPS over the 10–17% slowdown.
 
-3. **Settings** (Game Settings > Graphics): the native game modes card has
-   `Fire Emblem: Fortune's Weave: 60 FPS mode` (`fe_60fps`, off by default). The 30 FPS fallback
+3. **Settings** (Game Settings > Graphics, the `Fire Emblem: Fortune's Weave` section, which only
+   this game's settings show): `60 FPS mode` (`fe_60fps`, off by default). The 30 FPS fallback
    is always on while the mode is on; there is no separate setting for it. Next to it,
    `Dynamic FPS up to 120` (`fe_dynamic_fps`, off by default, takes effect when the game
    starts) takes precedence over the 60 FPS mode.
@@ -118,7 +118,7 @@ after its shaders compiled; its heavier loading moments dropped to 30 and return
 
 ## Dynamic FPS up to 120
 
-`fe_dynamic_fps` (Game Settings > Graphics, the native game modes card) writes a target between 30
+`fe_dynamic_fps` (Game Settings > Graphics, the game's own section) writes a target between 30
 and 120 every frame, following what the PC holds, and holds each present so the game keeps real
 time. The game starts its frames on the Switch 2 vsync event, so the mode raises that event to
 the top of the range it may use (below) when `nx2_frame_rate_limit` is lower (a higher limit is
