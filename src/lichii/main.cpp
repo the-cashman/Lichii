@@ -2,15 +2,21 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <algorithm>
+#include <array>
+#include <cstdio>
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
+#include <string>
+#include <string_view>
 #include <system_error>
+#include <vector>
 #include <QApplication>
 
 #include "common/fs/fs_paths.h"
 #include "common/fs/path_util.h"
 #include "common/nx2_huge_pages.h"
+#include "core/launch_params.h"
 #include "nx2_switches.h"
 #include "startup_checks.h"
 
@@ -39,8 +45,10 @@
 #if defined(__unix__) && !defined(__APPLE__) && !defined(__ANDROID__)
 #include <cstdio>
 #include <QByteArray>
+#include <QLibraryInfo>
 #include <QRegularExpression>
 #include <QString>
+#include <QVersionNumber>
 #include <QtGlobal>
 
 namespace {
@@ -51,24 +59,34 @@ QtMessageHandler g_previous_qt_message_handler = nullptr;
 ///     qWarning("The X11 connection broke: %s (code %d)", str, code);
 /// with str one of the plugin's xcb connection error names. It is uncategorized (category
 /// "default"), and the handler then returns into Xlib's _XDefaultIOError, which calls exit(1).
-/// Only that exact message matches. The plugin's other message, "The X11 connection broke
-/// (error %d). Did the X11 server die?" from its event loop, does not: since Qt 6.8 it is
-/// followed by QGuiApplication::exit(), not by exit(1).
-bool IsXlibIoErrorDiagnostic(QtMsgType type, const QMessageLogContext& context,
+/// The plugin's other message, from its event loop (processXcbEvents in qxcbconnection.cpp):
+///     qWarning("The X11 connection broke (error %d). Did the X11 server die?", error);
+/// is followed by exit(1) up to Qt 6.8.2 (checked 6.4.3, 6.5.3, 6.6.3, 6.7.3, 6.8.0, 6.8.2) and by
+/// QGuiApplication::exit() since 6.8.3 (checked 6.8.3, 6.9.0, 6.10.1, 6.11.1), which ends the
+/// event loop and lets main return normally. It matches only when the Qt running is older than
+/// 6.8.3. Only these exact messages match.
+bool IsX11LossFollowedByExit(QtMsgType type, const QMessageLogContext& context,
                              const QString& message) {
     if (type != QtWarningMsg || qstrcmp(context.category, "default") != 0 ||
-        !message.startsWith(QStringLiteral("The X11 connection broke: "))) {
+        !message.startsWith(QStringLiteral("The X11 connection broke"))) {
         return false;
     }
-    static const QRegularExpression diagnostic(QStringLiteral(
+    static const QRegularExpression io_error(QStringLiteral(
         "^The X11 connection broke: (No error|I/O error|Unsupported extension used|Out of memory|"
         "Maximum allowed requested length exceeded|Failed to parse display string|"
         "No such screen on display|Error during FD passing|Unknown error) \\(code -?\\d+\\)$"));
-    return diagnostic.match(message).hasMatch();
+    if (io_error.match(message).hasMatch()) {
+        return true;
+    }
+    static const QRegularExpression event_loop(QStringLiteral(
+        "^The X11 connection broke \\(error -?\\d+\\)\\. Did the X11 server die\\?$"));
+    static const bool event_loop_exits = QLibraryInfo::version() < QVersionNumber(6, 8, 3);
+    return event_loop_exits && event_loop.match(message).hasMatch();
 }
 
 /// When the X server goes away under a running game (gamescope stopped or killed), Xlib's
-/// default I/O error handler ends the process with exit(1) right after the diagnostic above.
+/// default I/O error handler (or, before Qt 6.8.3, the plugin's event loop) ends the process with
+/// exit(1) right after one of the diagnostics above.
 /// exit() runs the static destructors while the emulation threads still use those objects: the
 /// process then crashed in a different thread every time. Nothing can be shown or saved without
 /// the X server anyway, so the process ends at once instead, as gamescope's reaper would end it.
@@ -80,7 +98,7 @@ void EndOnX11ConnectionLoss(QtMsgType type, const QMessageLogContext& context,
         const QByteArray text = qFormatLogMessage(type, context, message).toLocal8Bit();
         std::fprintf(stderr, "%s\n", text.constData());
     }
-    if (IsXlibIoErrorDiagnostic(type, context, message)) {
+    if (IsX11LossFollowedByExit(type, context, message)) {
         std::fputs("Lichii: X server connection lost, ending the process without exit handlers\n",
                    stderr);
         std::fflush(stderr);
@@ -88,6 +106,11 @@ void EndOnX11ConnectionLoss(QtMsgType type, const QMessageLogContext& context,
     }
 }
 } // namespace
+#endif
+
+#ifdef _WIN32
+#include <windows.h>
+#include "common/string_util.h"
 #endif
 
 #ifdef _WIN32
@@ -101,6 +124,75 @@ static void OverrideWindowsFont() {
     }
 }
 #endif
+
+/// The arguments without those QApplication takes for itself, which it removes before MainWindow
+/// parses the rest: "-stylesheet" would otherwise read as -h and "-reverse" as -v.
+static std::vector<char*> WithoutQtArguments(int argc, char* argv[]) {
+    static constexpr std::array<std::string_view, 16> qt_options_with_value{
+        "-platform", "-platformpluginpath", "-platformtheme", "-plugin", "-qwindowgeometry",
+        "-geometry", "-qwindowtitle",       "-title",         "-qwindowicon", "-icon",
+        "-session",  "-display",            "-name",          "-style",  "-stylesheet",
+        "-qmljsdebugger"};
+    static constexpr std::array<std::string_view, 6> qt_flags{
+        "-reverse", "-testability", "-nograb", "-dograb", "-sync", "-widgetcount"};
+    std::vector<char*> args{argv[0]};
+    for (int i = 1; i < argc; ++i) {
+        std::string_view arg{argv[i]};
+        if (arg.starts_with("--")) {
+            arg.remove_prefix(1);
+        }
+        const auto name = arg.substr(0, arg.find('='));
+        if (std::ranges::find(qt_flags, arg) != qt_flags.end()) {
+            continue;
+        }
+        if (std::ranges::find(qt_options_with_value, name) != qt_options_with_value.end()) {
+            if (name.size() == arg.size()) {
+                ++i;
+            }
+            continue;
+        }
+        args.push_back(argv[i]);
+    }
+    args.push_back(nullptr);
+    return args;
+}
+
+static void PrintInformation(const std::string& text) {
+#ifdef _WIN32
+    // A GUI program has no console of its own. Output redirected to a file or pipe already has a
+    // handle; otherwise write to the console of the shell that started it, if there is one.
+    const HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (out == nullptr || out == INVALID_HANDLE_VALUE || GetFileType(out) == FILE_TYPE_UNKNOWN) {
+        if (!AttachConsole(ATTACH_PARENT_PROCESS) || !freopen("CONOUT$", "w", stdout)) {
+            MessageBoxW(nullptr, Common::UTF8ToUTF16W(text).c_str(), L"Lichii",
+                        MB_OK | MB_ICONINFORMATION);
+            return;
+        }
+        // The shell already printed its prompt: start on a new line.
+        std::fputs("\n", stdout);
+    }
+#endif
+    std::fputs(text.c_str(), stdout);
+    std::fflush(stdout);
+}
+
+/// -h/--help and -v/--version print and exit before Lichii reads its settings or opens a window.
+static bool PrintInformationRequested(int argc, char* argv[]) {
+#if LICHII_ROOM
+    // The dedicated room answers its own --help.
+    if (std::any_of(argv + 1, argv + argc,
+                    [](const char* arg) { return std::string_view{arg} == "--room"; })) {
+        return false;
+    }
+#endif
+    auto args = WithoutQtArguments(argc, argv);
+    const auto text = Core::LaunchInformationText(int(args.size()) - 1, args.data());
+    if (!text) {
+        return false;
+    }
+    PrintInformation(*text);
+    return true;
+}
 
 #if defined(__unix__) && !defined(__APPLE__) && !defined(__ANDROID__)
 /// On NVIDIA, Lichii keeps no driver pipeline cache of its own (DriverCachesPipelines) and relies on
@@ -133,6 +225,9 @@ static void SetUpNvidiaShaderDiskCache() {
 #endif
 
 int main(int argc, char* argv[]) {
+    if (PrintInformationRequested(argc, argv)) {
+        return 0;
+    }
 #if defined(__unix__) && !defined(__APPLE__) && !defined(__ANDROID__)
     SetUpNvidiaShaderDiskCache();
 #endif
@@ -245,6 +340,10 @@ int main(int argc, char* argv[]) {
 #endif
 
 #if defined(__unix__) && !defined(__APPLE__) && !defined(__ANDROID__)
+    // The handler only sees the X11 connection loss diagnostics while warnings of Qt's "default"
+    // category are on: Qt drops filtered messages before calling it. Lichii doesn't filter them,
+    // but with QT_LOGGING_RULES="default.warning=false" (or a rule that covers it) the process
+    // ends through exit() as it did before this handler.
     g_previous_qt_message_handler = qInstallMessageHandler(EndOnX11ConnectionLoss);
 #endif
     QApplication app(argc, argv);

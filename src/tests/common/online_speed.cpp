@@ -127,3 +127,26 @@ TEST_CASE("Nextendo game connections hold and release the speed lock", "[common]
         CHECK_FALSE(Settings::OnlineSpeedLocked());
     }
 }
+
+TEST_CASE("Max FPS caps the host presenter for Switch 1 games only", "[common]") {
+    auto& config = Settings::values;
+    const auto old_pacing = config.frame_pacing_mode.GetValue();
+    const auto old_fps = config.fps_limit.GetValue();
+    SCOPE_EXIT {
+        config.frame_pacing_mode.SetValue(old_pacing);
+        config.fps_limit.SetValue(old_fps);
+    };
+
+    config.frame_pacing_mode.SetValue(Settings::FramePacingMode::Target_Auto);
+    config.fps_limit.SetValue(0);
+    CHECK(Settings::HostFrameRateCap(false) == 0);
+    CHECK(Settings::HostFrameRateCap(true) == 0);
+
+    config.fps_limit.SetValue(45);
+    CHECK(Settings::HostFrameRateCap(false) == 45);
+    CHECK(Settings::HostFrameRateCap(true) == 0);
+
+    config.frame_pacing_mode.SetValue(Settings::FramePacingMode::Target_90);
+    CHECK(Settings::HostFrameRateCap(false) == 90);
+    CHECK(Settings::HostFrameRateCap(true) == 90);
+}

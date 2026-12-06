@@ -241,8 +241,7 @@ void GameCard::paint(QPainter* painter, const QStyleOptionViewItem& option,
     if (show_name || icon_size == 0) {
         const QRect name = icon_size > 0 ? QRect(tile.x(), tile.bottom() + 4, tile.width(), 20)
                                          : tile.adjusted(4, 0, -4, 0);
-        painter->setPen(UISettings::IsLichiiTheme() ? Color::TextSecondary()
-                                                    : option.palette.color(QPalette::Text));
+        painter->setPen(Color::TextSecondary());
         painter->drawText(name, Qt::AlignCenter,
                           painter->fontMetrics().elidedText(title, Qt::ElideRight, name.width()));
     }

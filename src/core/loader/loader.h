@@ -322,6 +322,11 @@ public:
         return true;
     }
 
+    /// Whether the program boots its title's enabled installed update's ExeFS.
+    virtual bool BootsInstalledUpdate() const {
+        return false;
+    }
+
     /**
      * Get the title of the application
      *

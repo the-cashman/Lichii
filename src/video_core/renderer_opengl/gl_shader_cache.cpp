@@ -6,9 +6,11 @@
 #include <atomic>
 #include <fstream>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "common/alignment.h"
 #include "common/assert.h"
@@ -318,12 +320,14 @@ void ShaderCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading,
         ComputePipelineKey key;
         file.read(reinterpret_cast<char*>(&key), sizeof(key));
         VideoCommon::CheckComputeRecord(env, key.shared_memory_size, key.workgroup_size);
-        queue_work([this, key, env_ = std::move(env), &state, &callback](Context* ctx) mutable {
+        const ComputePipelineLookupKey lookup{
+            key, env.LocalMemorySize(), env.RecordedLocalMemoryHighSize().value_or(0U)};
+        queue_work([this, lookup, env_ = std::move(env), &state, &callback](Context* ctx) mutable {
             ctx->pools.ReleaseContents();
-            auto pipeline{CreateComputePipeline(ctx->pools, key, env_, true)};
+            auto pipeline{CreateComputePipeline(ctx->pools, lookup.key, env_, true)};
             std::scoped_lock lock{state.mutex};
             if (pipeline) {
-                compute_cache.emplace(key, std::move(pipeline));
+                compute_cache.emplace(lookup, std::move(pipeline));
             }
             ++state.built;
             if (state.has_loaded) {
@@ -444,7 +448,10 @@ ComputePipeline* ShaderCache::CurrentComputePipeline() {
         .shared_memory_size = qmd.shared_alloc,
         .workgroup_size{qmd.block_dim_x, qmd.block_dim_y, qmd.block_dim_z},
     };
-    const auto [pair, is_new]{compute_cache.try_emplace(key)};
+    const ComputePipelineLookupKey lookup{
+        key, qmd.local_pos_alloc + qmd.local_crs_alloc,
+        kepler_compute->IsNativeMode() ? static_cast<u32>(qmd.local_crs_alloc.Value()) : 0U};
+    const auto [pair, is_new]{compute_cache.try_emplace(lookup)};
     auto& pipeline{pair->second};
     if (!is_new) {
         return pipeline.get();
@@ -635,15 +642,39 @@ std::unique_ptr<ComputePipeline> ShaderCache::CreateComputePipeline(
         UNREACHABLE();
     }
     return std::make_unique<ComputePipeline>(device, texture_cache, buffer_cache, program_manager, program.info, code, code_spirv, force_context_flush);
+} catch (const VideoCommon::MissingLocalMemoryLayout&) {
+    LOG_INFO(Render_OpenGL,
+             "Compute pipeline record {:016x} has no native local memory layout; the program is "
+             "translated when the game dispatches it",
+             key.Hash());
+    return nullptr;
 } catch (Shader::Exception& exception) {
     LOG_ERROR(Render_OpenGL, "{}", exception.what());
     return nullptr;
 }
 
 std::unique_ptr<ShaderWorker> ShaderCache::CreateWorkers() const {
-    return std::make_unique<ShaderWorker>((std::max)(std::thread::hardware_concurrency(), 2U) - 1,
-                                          "GlShaderBuilder",
-                                          [this] { return Context{emu_window}; });
+    const size_t num_workers = (std::max)(std::thread::hardware_concurrency(), 2U) - 1;
+    // Create the workers' contexts here, one after another, on the thread that sets up the
+    // renderer. The workers only make them current, so no frontend has to create a shared context
+    // on a worker thread, where no context of the share group is current.
+    using GraphicsContextPtr = std::unique_ptr<Core::Frontend::GraphicsContext>;
+    auto contexts = std::make_shared<std::vector<GraphicsContextPtr>>();
+    contexts->reserve(num_workers);
+    for (size_t i = 0; i < num_workers; ++i) {
+        contexts->push_back(emu_window.CreateSharedContext());
+    }
+    auto contexts_mutex = std::make_shared<std::mutex>();
+    return std::make_unique<ShaderWorker>(num_workers, "GlShaderBuilder",
+                                          [contexts, contexts_mutex] {
+                                              GraphicsContextPtr gl_context;
+                                              {
+                                                  std::scoped_lock lock{*contexts_mutex};
+                                                  gl_context = std::move(contexts->back());
+                                                  contexts->pop_back();
+                                              }
+                                              return Context{std::move(gl_context)};
+                                          });
 }
 
 } // namespace OpenGL

@@ -4,6 +4,7 @@
 import io
 import json
 import os
+import socket
 import sys
 import tempfile
 import unittest
@@ -322,6 +323,30 @@ class BenchTest(unittest.TestCase):
         self.assertFalse(cache_bench.check_cache_dir(log, self.root / "other"))
         log.write_text("[   2.000000] nothing\n")
         self.assertIsNone(cache_bench.check_cache_dir(log, self.shader))
+
+
+class PortOpenTest(unittest.TestCase):
+    def listen(self, family, host):
+        try:
+            server = socket.socket(family, socket.SOCK_STREAM)
+        except OSError as error:
+            self.skipTest(f"no socket for {host}: {error}")
+        self.addCleanup(server.close)
+        try:
+            server.bind((host, 0))
+        except OSError as error:
+            self.skipTest(f"can't listen on {host}: {error}")
+        server.listen(1)
+        return server.getsockname()[1]
+
+    def test_ipv4_address(self):
+        port = self.listen(socket.AF_INET, "127.0.0.1")
+        self.assertTrue(cache_bench.port_open(f"127.0.0.1:{port}"))
+
+    def test_bracketed_ipv6_address(self):
+        # The debug server accepts [::1]:<port> (ParseEndpoint strips the brackets).
+        port = self.listen(socket.AF_INET6, "::1")
+        self.assertTrue(cache_bench.port_open(f"[::1]:{port}"))
 
 
 if __name__ == "__main__":

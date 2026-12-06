@@ -138,6 +138,8 @@ Launcher::Launcher(QMainWindow* window, GameList* games_, GameListPlaceholder* p
     connect(hero, &Hero::PlayRequested, games, &GameList::PlaySelected);
     connect(hero, &Hero::MenuRequested, games, &GameList::ShowSelectedGameMenu);
     connect(hero, &Hero::AddDirectoryRequested, games, &GameList::AddDirectory);
+    connect(hero, &Hero::HeightDragged, this, &Launcher::SetBannerHeight);
+    connect(hero, &Hero::HeightReset, this, [this] { SetBannerHeight(0); });
     connect(library, &LibraryHeader::SortChanged, games, &GameList::SetLibrarySort);
     connect(games, &GameList::LibraryChanged, this, &Launcher::UpdateSelection);
     connect(games, &GameList::LibrarySortChanged, library, &LibraryHeader::SetSortLabel);
@@ -448,11 +450,32 @@ bool Launcher::event(QEvent* event) {
 }
 
 void Launcher::resizeEvent(QResizeEvent* event) {
-    const auto size = event->size();
-    hero->setVisible(size.height() >= 560);
-    const int height_budget = 206 + (size.height() - 800) * 45 / 100;
-    hero->setMaximumHeight(std::clamp(std::min(size.width() / 4, height_budget), 200, 290));
+    LayoutHero();
     QWidget::resizeEvent(event);
+}
+
+// A dragged banner keeps its height up to two fifths of the launcher, so the library keeps room.
+int Launcher::BannerLimit() const {
+    return std::clamp(height() * 2 / 5, Hero::MinimumHeight, Hero::MaximumHeight);
+}
+
+void Launcher::SetBannerHeight(int height) {
+    UISettings::values.banner_height =
+        height == 0 ? u16{0}
+                    : static_cast<u16>(std::clamp(height, Hero::MinimumHeight, BannerLimit()));
+    LayoutHero();
+}
+
+void Launcher::LayoutHero() {
+    hero->setVisible(height() >= 560);
+    const int chosen = UISettings::values.banner_height.GetValue();
+    if (chosen != 0) {
+        hero->setFixedHeight(std::clamp(chosen, Hero::MinimumHeight, BannerLimit()));
+        return;
+    }
+    const int height_budget = 186 + (height() - 800) * 45 / 100;
+    hero->setMinimumHeight(0);
+    hero->setMaximumHeight(std::clamp(std::min(width() / 4, height_budget), 180, 260));
 }
 
 void Launcher::paintEvent(QPaintEvent*) {

@@ -572,6 +572,29 @@ struct PlaintextNca {
         }
         return OpenFile(std::move(file));
     }
+
+    // As Open, but returns the first section's storage, or nullptr if it does not open.
+    VirtualFile OpenSection(size_t claimed_size, ReadCounter* reads = nullptr) const {
+        VirtualFile file = MakeFile(Bytes());
+        if (claimed_size > file->GetSize()) {
+            file = std::make_shared<OffsetVfsFile>(std::move(file), claimed_size, 0);
+        }
+        if (reads != nullptr) {
+            file = std::make_shared<CountingFile>(std::move(file), *reads);
+        }
+        auto reader = std::make_shared<NcaReader>();
+        if (R_FAILED(reader->Initialize(std::move(file), GetCryptoConfiguration(),
+                                        GetNcaCompressionConfiguration()))) {
+            return nullptr;
+        }
+        NcaFileSystemDriver driver{reader};
+        VirtualFile storage;
+        NcaFsHeaderReader header_reader;
+        if (R_FAILED(driver.OpenStorage(&storage, &header_reader, 0))) {
+            return nullptr;
+        }
+        return storage;
+    }
 };
 
 PlaintextNca MakeSha256Nca() {
@@ -904,6 +927,153 @@ TEST_CASE("NCA rejects a SHA-256 hash region past the section before allocating 
     auto nca = MakeSha256Nca();
     nca.fs.hash_data.hierarchical_sha256_data.hash_layer_region[0].size = s64{1} << 60;
     REQUIRE(nca.Open() == ResultNcaBaseStorageOutOfRangeC);
+}
+
+// A SHA-256 section whose data layer claims 16 GiB, in an NCA its container claims to be 2 TiB:
+// the section reports the claimed size, and the file holds only the NCA's first bytes. `data` is
+// what the file holds at the start of the data layer.
+PlaintextNca MakeClaimedSha256Nca(const std::vector<u8>& data) {
+    auto nca = MakeSha256Nca();
+    nca.header.fs_info[0].end_sector = 0xFFFFFF06;
+    auto& sha = nca.fs.hash_data.hierarchical_sha256_data;
+    sha.hash_block_size = 0x100000;
+    sha.hash_layer_region[1].offset = 0x1000;
+    sha.hash_layer_region[1].size = s64{1} << 34;
+    nca.section.assign(0x1000, 0);
+    nca.section.insert(nca.section.end(), data.begin(), data.end());
+    return nca;
+}
+
+// What a parser reads of an NCA section whose size is a claim is the bytes the file delivers, a
+// step at a time, not what the parser's header declares.
+void RequireReadsAsDelivered(const ReadCounter& reads) {
+    INFO("largest read " << reads.largest << ", total " << reads.total);
+    REQUIRE(reads.largest <= 0x10000);
+    REQUIRE(reads.total <= 0x40000);
+}
+
+TEST_CASE("PFS0 in an NCA section that claims more than its file holds reads its header only as "
+          "far as the bytes arrive",
+          "[core][file_sys]") {
+    // A header for 0x10000000 entries: 6 GiB of entries, inside the 16 GiB the section claims.
+    std::vector<u8> header;
+    Put(header, 0, Common::MakeMagic('P', 'F', 'S', '0'));
+    Put(header, 4, u32{0x10000000});
+    Put(header, 8, u32{0x100});
+    Put(header, 12, u32{0});
+    ReadCounter reads;
+    const auto storage = MakeClaimedSha256Nca(header).OpenSection(size_t{1} << 41, &reads);
+    REQUIRE(storage != nullptr);
+    REQUIRE(storage->GetSize() == size_t{1} << 34);
+    reads = {};
+    std::vector<std::string> refusals;
+    {
+        Tests::InitializeTestLog();
+        Common::Log::SetRingCapacity(256);
+        SCOPE_EXIT {
+            Common::Log::SetRingCapacity(0);
+        };
+        const PartitionFilesystem fs{storage};
+        REQUIRE(fs.GetStatus() == Loader::ResultStatus::ErrorIncorrectPFSFileSize);
+        for (const auto& line : Common::Log::ReadRing(0)) {
+            if (line.text.find("Refused the PFS0 header") != std::string::npos) {
+                refusals.push_back(line.text);
+            }
+        }
+    }
+    REQUIRE(refusals.size() == 1);
+    INFO(refusals[0]);
+    // A section of an NCA has no name: the line says so by naming none.
+    CHECK(refusals[0].find("Refused the PFS0 header: it declares") != std::string::npos);
+    CHECK(refusals[0].find(fmt::format("declares {} bytes", 0x10 + 0x18ULL * 0x10000000 + 0x100)) !=
+          std::string::npos);
+    RequireReadsAsDelivered(reads);
+}
+
+TEST_CASE("RomFS in an NCA section that claims more than its file holds reads its tables only as "
+          "far as the bytes arrive",
+          "[core][file_sys]") {
+    // Each table in turn claims 8 GiB, inside the 16 GiB the section claims.
+    for (const size_t size_field : {size_t{0x20}, size_t{0x40}}) {
+        INFO((size_field == 0x20 ? "directory table" : "file table"));
+        auto bytes = MakeSmallRomFS().Build();
+        Put(bytes, size_field, u64{1} << 33);
+        ReadCounter reads;
+        const auto storage = MakeClaimedSha256Nca(bytes).OpenSection(size_t{1} << 41, &reads);
+        REQUIRE(storage != nullptr);
+        reads = {};
+        REQUIRE(ExtractRomFS(storage) == nullptr);
+        RequireReadsAsDelivered(reads);
+    }
+}
+
+TEST_CASE("PFS0 and RomFS in an NCA section that claims more than its file holds read what the "
+          "file holds",
+          "[core][file_sys]") {
+    const auto pfs = MakeClaimedSha256Nca(MakePfs0({"a", "bc"})).OpenSection(size_t{1} << 41);
+    REQUIRE(pfs != nullptr);
+    const PartitionFilesystem fs{pfs};
+    REQUIRE(fs.GetStatus() == Loader::ResultStatus::Success);
+    REQUIRE(fs.GetFiles().size() == 2);
+    const auto romfs = MakeClaimedSha256Nca(MakeSmallRomFS().Build()).OpenSection(size_t{1} << 41);
+    REQUIRE(romfs != nullptr);
+    REQUIRE(ExtractRomFS(romfs) != nullptr);
+}
+
+// A SHA-256 section whose data layer holds `data` in full, with the given encryption. A
+// plaintext NCA opens an AES-CTR section without keys: what it reads is the stored bytes
+// decrypted with the key it derives, which is all a comparison of two ways of reading needs.
+PlaintextNca MakeHeldSha256Nca(const std::vector<u8>& data,
+                               NcaFsHeader::EncryptionType encryption) {
+    auto nca = MakeSha256Nca();
+    nca.fs.encryption_type = encryption;
+    auto& sha = nca.fs.hash_data.hierarchical_sha256_data;
+    sha.hash_block_size = 0x100000;
+    sha.hash_layer_region[1].offset = 0x1000;
+    sha.hash_layer_region[1].size = static_cast<s64>(data.size());
+    nca.section.assign(0x1000, 0);
+    nca.section.insert(nca.section.end(), data.begin(), data.end());
+    nca.header.fs_info[0].end_sector = static_cast<u32>(6 + (nca.section.size() + 0x1FF) / 0x200);
+    return nca;
+}
+
+TEST_CASE("Reading in steps gives what one read gives through an NCA section's layers, at any "
+          "offset",
+          "[core][file_sys]") {
+    std::vector<u8> data(0x50000);
+    for (size_t i = 0; i < data.size(); ++i) {
+        data[i] = static_cast<u8>(i * 7 + (i >> 9));
+    }
+    for (const auto encryption :
+         {NcaFsHeader::EncryptionType::None, NcaFsHeader::EncryptionType::AesCtr}) {
+        for (const size_t claimed : {size_t{0}, size_t{1} << 41}) {
+            INFO("encryption " << static_cast<int>(encryption) << ", claimed " << claimed);
+            const auto storage = MakeHeldSha256Nca(data, encryption).OpenSection(claimed);
+            REQUIRE(storage != nullptr);
+            // Three steps and part of a fourth, from offsets not aligned to an AES block.
+            for (const size_t offset : {size_t{0}, size_t{3}, size_t{0x1003}}) {
+                INFO("offset " << offset);
+                const size_t size = 0x48000 - offset;
+                const auto stepped = ReadDeliveredBytes(*storage, size, offset);
+                REQUIRE(stepped.size() == size);
+                REQUIRE(stepped == storage->ReadBytes(size, offset));
+            }
+        }
+    }
+}
+
+TEST_CASE("PFS0 with more than one step of metadata parses in an NCA section", "[core][file_sys]") {
+    // 3000 entries: 72000 bytes of entries, past the first 64 KiB step.
+    std::vector<std::string> names;
+    for (int i = 0; i < 3000; ++i) {
+        names.push_back(fmt::format("f{}", i));
+    }
+    const auto storage = MakeHeldSha256Nca(MakePfs0(names), NcaFsHeader::EncryptionType::None)
+                             .OpenSection(size_t{1} << 41);
+    REQUIRE(storage != nullptr);
+    const PartitionFilesystem fs{storage};
+    REQUIRE(fs.GetStatus() == Loader::ResultStatus::Success);
+    REQUIRE(fs.GetFiles().size() == names.size());
 }
 
 PlaintextNca MakeIntegrityNca() {

@@ -8,6 +8,7 @@
 
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include "common/container/unordered_map.h"
 #include <utility>
@@ -338,20 +339,33 @@ public:
     // Force input device to update data regardless of the current state
     virtual void ForceUpdate() {}
 
-    // Sets the function to be triggered when input changes
+    // Sets the function to be triggered when input changes. The device may already be delivering
+    // input from another thread (an input engine's polling thread) when this is called.
     void SetCallback(InputCallback callback_) {
-        callback = std::move(callback_);
+        auto next = std::make_shared<const InputCallback>(std::move(callback_));
+        {
+            std::scoped_lock lock{callback_mutex};
+            callback.swap(next);
+        }
+        // The previous callback is released here, outside the lock.
     }
 
     // Triggers the function set in the callback
     void TriggerOnChange(const CallbackStatus& status) {
-        if (callback.on_change) {
-            callback.on_change(status);
+        std::shared_ptr<const InputCallback> current;
+        {
+            std::scoped_lock lock{callback_mutex};
+            current = callback;
+        }
+        // Called outside the lock, so a callback may set callbacks or trigger other devices.
+        if (current && current->on_change) {
+            current->on_change(status);
         }
     }
 
 private:
-    InputCallback callback;
+    std::mutex callback_mutex;
+    std::shared_ptr<const InputCallback> callback;
 };
 
 /// An abstract class template for an output device (rumble, LED pattern, polling mode).

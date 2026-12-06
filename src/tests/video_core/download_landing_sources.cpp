@@ -44,6 +44,16 @@ private:
     std::thread thread;
 };
 
+/// Whether DownloadLanding::Waits() reached `count` within `wait`: the writes waiting on a
+/// landing have reached Await (not merely not run yet).
+bool WaitsReach(u64 count, std::chrono::milliseconds wait) {
+    const auto deadline = std::chrono::steady_clock::now() + wait;
+    while (DownloadLanding::Waits() < count && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    return DownloadLanding::Waits() >= count;
+}
+
 } // Anonymous namespace
 
 TEST_CASE("A texture cache landing holds guest writes to its range", "[download_landing]") {
@@ -52,7 +62,8 @@ TEST_CASE("A texture cache landing holds guest writes to its range", "[download_
     {
         const DownloadLanding landing{0x10000, 0x20000, DownloadLanding::Source::TextureCache};
         write.emplace(0x18000, 0x40);
-        // Still held while the landing is published.
+        // The write waits on the landing, and stays held while it is published.
+        REQUIRE(WaitsReach(waits + 1, std::chrono::seconds{5}));
         REQUIRE_FALSE(write->StoredWithin(std::chrono::milliseconds{50}));
     }
     REQUIRE(write->StoredWithin(std::chrono::seconds{5}));
@@ -70,6 +81,7 @@ TEST_CASE("Guest writes outside a texture cache landing don't wait", "[download_
 }
 
 TEST_CASE("Buffer and texture cache landings are independent", "[download_landing]") {
+    const u64 waits = DownloadLanding::Waits();
     std::optional<GuestWrite> in_texture;
     std::optional<GuestWrite> in_buffer;
     {
@@ -78,6 +90,8 @@ TEST_CASE("Buffer and texture cache landings are independent", "[download_landin
             const DownloadLanding buffer{0x40000, 0x50000};
             in_texture.emplace(0x10000, 0x10);
             in_buffer.emplace(0x4fff0, 0x10);
+            // Both wait, each on its own landing.
+            REQUIRE(WaitsReach(waits + 2, std::chrono::seconds{5}));
             REQUIRE_FALSE(in_buffer->StoredWithin(std::chrono::milliseconds{50}));
         }
         // The buffer cache's landing ended; the texture cache's still holds its write.

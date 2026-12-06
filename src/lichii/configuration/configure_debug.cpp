@@ -28,7 +28,10 @@ ConfigureDebug::ConfigureDebug(const Core::System& system_, QWidget* parent)
     });
 
     connect(ui->toggle_gdbstub, &QCheckBox::toggled,
-            [&]() { ui->gdbport_spinbox->setEnabled(ui->toggle_gdbstub->isChecked()); });
+            [&]() {
+                ui->gdbport_spinbox->setEnabled(!system.IsPoweredOn() &&
+                                                ui->toggle_gdbstub->isChecked());
+            });
 }
 
 ConfigureDebug::~ConfigureDebug() = default;
@@ -36,7 +39,8 @@ ConfigureDebug::~ConfigureDebug() = default;
 void ConfigureDebug::SetConfiguration() {
     const bool runtime_lock = !system.IsPoweredOn();
     ui->toggle_gdbstub->setChecked(Settings::values.use_gdbstub.GetValue());
-    ui->gdbport_spinbox->setEnabled(Settings::values.use_gdbstub.GetValue());
+    ui->toggle_gdbstub->setEnabled(runtime_lock);
+    ui->gdbport_spinbox->setEnabled(runtime_lock && Settings::values.use_gdbstub.GetValue());
     ui->gdbport_spinbox->setValue(Settings::values.gdbstub_port.GetValue());
     ui->log_filter_edit->setText(QString::fromStdString(Settings::values.log_filter.GetValue()));
     ui->flush_line->setChecked(Settings::values.log_flush_line.GetValue());

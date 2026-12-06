@@ -499,6 +499,15 @@ void Scheduler::BeginRenderPassImpl(const Framebuffer* framebuffer, VkRenderPass
     const VkFramebuffer framebuffer_handle = framebuffer->Handle();
     const VkExtent2D render_area = framebuffer->RenderArea();
     ++render_pass_serial;
+    if (hoist_awaits_pass) {
+        hoist_awaits_pass = false;
+        if (record_serial == hoist_record_serial && !uploads_pending) {
+            hoist_pass_serial = render_pass_serial;
+        } else {
+            // Something else was recorded, or an upload batched, between the slot and this pass.
+            hoist_slot.reset();
+        }
+    }
     state.renderpass = renderpass;
     state.dynamic_rendering = false;
     state.framebuffer = framebuffer_handle;
@@ -1426,6 +1435,7 @@ void Scheduler::EndRenderPass()
         if (!state.renderpass) {
             return;
         }
+        hoist_slot.reset();
         ++recording_epoch;
         fragment_barrier.Reset();
         render_pass_has_stores = false;
@@ -1513,6 +1523,7 @@ void Scheduler::EndRenderPass()
 
 void Scheduler::AcquireNewChunk() {
     std::scoped_lock rl{reserve_mutex};
+    ++recording_chunk;
 
     if (chunk_reserve.empty()) {
         // If we don't have anything reserved, we need to make a new chunk.

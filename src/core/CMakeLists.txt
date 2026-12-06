@@ -434,6 +434,8 @@ add_library(core STATIC
     hle/service/am/applet_data_broker.cpp
     hle/service/am/applet_data_broker.h
     hle/service/am/applet_manager.h
+    hle/service/am/applet_system_data.cpp
+    hle/service/am/applet_system_data.h
     hle/service/am/button_poller.cpp
     hle/service/am/button_poller.h
     hle/service/am/display_layer_manager.cpp
@@ -1091,6 +1093,7 @@ add_library(core STATIC
     hle/service/nx2_hdr_notifications.h
     hle/service/nx2_fence_action.h
     hle/service/nx2_frame_interval.h
+    hle/service/nx2_frames_ahead.h
     hle/service/nx2_movie_clock.h
     hle/service/nx2_video_input_queue.h
     hle/service/nx2_image_layout.h

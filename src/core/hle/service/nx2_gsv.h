@@ -89,6 +89,7 @@
 #include "core/hle/service/nx2_stub_interface.h"
 #include "core/hle/service/nx2_fence_action.h"
 #include "core/hle/service/nx2_frame_interval.h"
+#include "core/hle/service/nx2_frames_ahead.h"
 #include "core/hle/service/nx2_hdr_notifications.h"
 #include "core/hle/service/nx2_image_layout.h"
 #include "core/hle/service/nx2_movie_clock.h"
@@ -2159,24 +2160,15 @@ private:
             const char* value = std::getenv("EDEN_NX2_FRAMES_AHEAD");
             return value == nullptr ? -1 : value[0] == '1' ? 1 : 0;
         }();
-        // Donkey Kong Bananza's channels wait on each other every frame, so it always ran a frame
-        // ahead, where it rewrote memory the GPU thread hadn't read yet (misread commands, then
-        // a freeze or crash; rubberbanding while moving). Title 1 runs ahead without either.
-        constexpr u64 DonkeyKongBananzaProgramId = 0x040074A01BF12000ULL;
-        // Ocarina waited ~12 ms a frame on its previous frame's fence here (#161).
-        constexpr u64 OcarinaOfTimeProgramId = 0x0400486024DEC000ULL;
+        // Per-title defaults (Nx2FramesAhead). Title 1 runs ahead without the problems listed
+        // there.
         // Mario Kart World prepares the next frame while this one presents (Lichii #2271). Race at
         // the 60 cap, 4K, RX 7900 XT (oot-bench mkw/, n=2 each): frames whose time differs from
         // the previous one's by over 2 ms 8.6 -> 5.5 %, p95 17.7 -> 17.5 ms, >25 ms unchanged.
         constexpr u64 MarioKartWorldProgramId = 0x0400C3F00006E000ULL;
-        constexpr u64 SplatoonRaidersProgramId = 0x0400380020056000ULL;
-        int frames_ahead = frames_ahead_setting;
         const u64 app_program_id = system.GetApplicationProcessProgramID();
-        if (frames_ahead == -1 &&
-            (app_program_id == DonkeyKongBananzaProgramId || app_program_id == SplatoonRaidersProgramId)) {
-            frames_ahead = 0;
-        } else if (frames_ahead == -1 && (app_program_id == OcarinaOfTimeProgramId ||
-                                          app_program_id == MarioKartWorldProgramId)) {
+        int frames_ahead = Nx2FramesAhead(frames_ahead_setting, app_program_id);
+        if (frames_ahead_setting == -1 && app_program_id == MarioKartWorldProgramId) {
             frames_ahead = 1;
         }
         // pace: in-session A/B of running a frame ahead (Lichii #1419: Bananza near 60 with it):
@@ -2198,12 +2190,7 @@ private:
                                    .count();
             frames_ahead = (now_ms / frames_ahead_ab_ms) % 2 == 1 ? 1 : 0;
         }
-        constexpr u64 DuskbloodsNetworkTestProgramId = 0x0400D1D02399A000ULL;
-        const bool duskbloods_auto_ahead =
-            frames_ahead_setting == -1 && app_program_id == DuskbloodsNetworkTestProgramId;
-        if (duskbloods_auto_ahead) {
-            frames_ahead = 1;
-        }
+        const bool ahead_wait_yields = Nx2AheadWaitYields(frames_ahead_setting, app_program_id);
         const auto entered = std::chrono::steady_clock::now();
         // ft: the vsync timer tick this frame started on (read before the fence wait, which can
         // span the next tick).
@@ -2234,7 +2221,7 @@ private:
                                         m_previous_fence_id, m_previous_fence_value);
             WaitForFrame(m_previous_fence_id, m_previous_fence_value);
             if (gpu_behind) {
-                WaitForFrame(~w[22], w[24], duskbloods_auto_ahead);
+                WaitForFrame(~w[22], w[24], ahead_wait_yields);
             }
         } else if (frames_ahead == 0) {
             WaitForFrame(~w[22], w[24]);
@@ -4334,6 +4321,12 @@ private:
                 value = m_sync_base + m_handed + 1;
                 m_free.push_back({image, value});
                 ++m_handed;
+                // Kirby Air Riders keeps releasing images after Stop, and its GPU work waits on
+                // their fences before it calls Finalize: no frame will fill them, so complete
+                // them now as Stop does for the images already out (else the GPU deadlocks).
+                if (release_fence && !m_ready->IsRunning()) {
+                    CompleteHandedFences();
+                }
             }
             if (Nx2VideoTraceEnabled()) {
                 LOG_INFO(Service,
@@ -4382,6 +4375,7 @@ private:
             std::erase_if(m_free, [image](const FreeImage& entry) { return entry.image == image; });
             m_registered.erase(image);
             m_release_fences.erase(image);
+            m_completed_free.erase(image);
         }
         TipcReplyWords(ctx, {});
     }
@@ -4556,11 +4550,17 @@ private:
         return m_registered.size() > ours ? m_registered.size() - ours : 0;
     }
 
-    // Advances the decoder's syncpoint to the last value handed out (m_mutex held).
+    // Advances the decoder's syncpoint to the last value handed out (m_mutex held). The free
+    // images keep their place, and the image being written finishes, but their fences are
+    // passed, so writing them must not advance the syncpoint again.
     void CompleteHandedFences() {
         if (m_syncpoint == NoSyncpoint) {
             return;
         }
+        for (const FreeImage& entry : m_free) {
+            m_completed_free.insert(entry.image);
+        }
+        m_writing_completed |= m_writing;
         const u32 target = m_sync_base + m_handed;
         if (Nx2VideoTraceEnabled()) {
             const auto current = system.Host1x().GetSyncpointManager().GetGuestSyncpointValue(m_syncpoint);
@@ -4658,6 +4658,9 @@ private:
                 const std::pair<u32, u32> configured_size{m_width, m_height};
                 const auto [image, completion_value] = m_free.front();
                 m_free.pop_front();
+                bool fence_passed = m_completed_free.erase(image) != 0;
+                m_writing = true;
+                m_writing_completed = false;
                 std::optional<Fence> fence;
                 if (const auto it = m_release_fences.find(image); it != m_release_fences.end()) {
                     fence = it->second;
@@ -4680,10 +4683,14 @@ private:
                         m_ready->room.store(false, std::memory_order_relaxed);
                     }
                 }
+                m_writing = false;
+                fence_passed |= m_writing_completed;
                 if (parallel || !current_generation) {
                     // Stop can have completed this handout even before the worker took its image.
                     CompleteThrough(completion_value);
-                } else {
+                } else if (!fence_passed) {
+                    // Not when CompleteHandedFences passed this image's fence already (Kirby Air
+                    // Riders releases images after Stop).
                     system.Host1x().GetSyncpointManager().IncrementGuest(m_syncpoint);
                 }
                 m_last_output = m_outputs.back();
@@ -4845,7 +4852,9 @@ private:
             m_free.pop_front();
             m_release_fences.erase(image);
             m_outputs.push_back({image, m_last_output.width, m_last_output.height, m_last_output.pts, true});
-            syncpoints.IncrementGuest(m_syncpoint);
+            if (m_completed_free.erase(image) == 0) {
+                syncpoints.IncrementGuest(m_syncpoint);
+            }
         }
         return static_cast<u32>(syncpoints.GetGuestSyncpointValue(m_syncpoint));
     }
@@ -5039,6 +5048,9 @@ private:
     Nx2VideoFrameQueue m_decoded;      ///< Waiting for a free output image
     std::deque<FreeImage> m_free;      ///< Each registered/released image and its promised value
     std::map<u32, Fence> m_release_fences;
+    std::set<u32> m_completed_free;    ///< Free images whose fences CompleteHandedFences passed
+    bool m_writing{};                  ///< DecodeLoop is writing an image it took from m_free
+    bool m_writing_completed{};        ///< CompleteHandedFences passed that image's fence
     std::deque<Output> m_outputs;      ///< Finished, for 213
     std::optional<u32> m_acquired_image; ///< The output image the client acquired last
     std::set<u32> m_registered;        ///< Output images the client has registered

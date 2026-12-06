@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <array>
 #include <functional>
 #include <optional>
 #include <span>
@@ -40,10 +41,14 @@ public:
                          vk::Span<VkDescriptorUpdateTemplateEntry> templates,
                          const DescriptorBankInfo& bank_info,
                          vk::Span<VkPushConstantRange> push_constants, std::span<const u32> code,
-                         std::optional<u32> optional_subgroup_size = std::nullopt);
+                         std::optional<u32> optional_subgroup_size = std::nullopt,
+                         bool defer_pipeline = false);
     ~ComputePass();
 
 protected:
+    vk::Pipeline CreatePipeline(const VkSpecializationInfo* specialization,
+                                std::optional<u32> subgroup_size = std::nullopt);
+
     const Device& device;
     vk::DescriptorUpdateTemplate descriptor_template;
     vk::PipelineLayout layout;
@@ -149,7 +154,7 @@ public:
                                    ComputePassDescriptorQueue& compute_pass_descriptor_queue_);
 
     void Run(VkBuffer accumulation_buffer, VkBuffer dst_buffer, VkBuffer src_buffer,
-             size_t number_of_sums, size_t min_accumulation_limit, size_t max_accumulation_limit);
+             size_t first_slot, size_t slot_count, bool read_carry);
 
 private:
     Scheduler& scheduler;
@@ -218,16 +223,35 @@ private:
     ComputePassDescriptorQueue& compute_pass_descriptor_queue;
 };
 
+class AstcBcPass final : public ComputePass {
+public:
+    explicit AstcBcPass(const Device& device, Scheduler& scheduler, DescriptorPool& descriptor_pool,
+                        ComputePassDescriptorQueue& descriptor_queue);
+
+    void Transcode(const VideoCommon::ImageInfo& info, size_t input_size,
+                   const StagingBufferRef& input, const StagingBufferRef& output,
+                   size_t output_size, std::span<const VideoCommon::SwizzleParameters> swizzles,
+                   std::span<const VideoCommon::BufferImageCopy> copies, bool bc3);
+
+private:
+    Scheduler& scheduler;
+    ComputePassDescriptorQueue& descriptor_queue;
+    std::array<vk::Pipeline, 2> pipelines;
+};
+
 /// Decodes the ASTC array `info` in `map` into `decode` (RGBA8 with `batch` layers, one storage
 /// view per level) and encodes it into `output`, `batch` layers at a time. Each level's blocks
 /// start at `level_offsets` and take `layer_bytes` a layer. The last batch's decode submits.
+/// `decode_in_use`: `decode` may still be read by an earlier transcode's encode in flight, so the
+/// first batch's decode waits for it too.
 void TranscodeAstcBatches(ASTCDecoderPass& decoder, BcEncoderPass& encoder,
                           const VideoCommon::ImageInfo& info, size_t guest_size_bytes,
                           const StagingBufferRef& map,
                           std::span<const VideoCommon::SwizzleParameters> swizzles, VkImage decode,
                           std::span<const vk::ImageView> level_views, u32 batch, bool bc3,
                           VkBuffer output, VkDeviceSize output_offset, VkDeviceSize output_size,
-                          std::span<const u64> level_offsets, std::span<const u64> layer_bytes);
+                          std::span<const u64> level_offsets, std::span<const u64> layer_bytes,
+                          bool decode_in_use = false);
 
 class BlockLinearUnswizzle3DPass final : public ComputePass {
 public:

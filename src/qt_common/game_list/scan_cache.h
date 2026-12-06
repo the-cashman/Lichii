@@ -256,7 +256,7 @@ struct Cache {
 
 private:
     static constexpr quint32 MAGIC = 0x4c58474c;
-    static constexpr quint32 VERSION = 3;
+    static constexpr quint32 VERSION = 4;
     static constexpr qint64 MAX_SIZE = 128 * 1024 * 1024;
 };
 

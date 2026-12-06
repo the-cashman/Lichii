@@ -16,6 +16,7 @@
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QPainter>
+#include <QPointer>
 #include <QPushButton>
 #include <QUrl>
 #include <QVBoxLayout>
@@ -253,7 +254,10 @@ void DataWidget::download() {
     std::optional<std::string> user_id = selectProfile();
     if (!user_id)
         return;
-    QtCommon::Content::ImportDataDir(m_dir, user_id.value(), std::bind(&DataWidget::scan, this));
+    QtCommon::Content::ImportDataDir(m_dir, user_id.value(), [self = QPointer(this)] {
+        if (self)
+            self->scan();
+    });
 }
 
 void DataWidget::scan() {
@@ -272,7 +276,7 @@ void DataWidget::scan() {
     });
 
     watcher->setFuture(
-        QtConcurrent::run([this]() { return FrontendCommon::DataManager::DataDirSize(m_dir); }));
+        QtConcurrent::run([dir = m_dir] { return FrontendCommon::DataManager::DataDirSize(dir); }));
 }
 
 std::optional<std::string> DataWidget::selectProfile() {

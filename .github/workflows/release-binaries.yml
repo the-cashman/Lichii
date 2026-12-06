@@ -15,6 +15,10 @@ on:
         description: Build Windows with Nsight Aftermath GPU crash dumps (test builds only, no NVIDIA files shipped)
         type: boolean
         default: false
+      pgo_train:
+        description: Build only the PGO entries, instrumented for training a profile (test builds only, see docs/CI.md)
+        type: boolean
+        default: false
   push:
     branches:
       - nx2-experimental
@@ -45,21 +49,17 @@ permissions:
 # eglantine.profdata (LLVM 23); bump it when a refreshed profile needs a newer LLVM.
 env:
   PGO_LLVM_VERSION: "23"
-  # The Linux PGO summary warns when the build gives more missing-profile warnings than
+  # Both PGO summaries warn when the build gives more missing-profile warnings than
   # PGO_MISSING_MAX (one per function and translation unit the profile has no entry for), and
   # when more functions than PGO_MISMATCH_MAX lost profile data that had counts (hash
-  # mismatches, template and inline functions included). Empty, it only counts. Both are limits
-  # for a profile trained on this tree: one trained in one checkout and built in another gave
-  # 1,282 missing-profile warnings and one function with counts lost (lichii-cmd's main, which
-  # shares the name of lichii's), for which 3000 and 10 leave room for later code and still flag
-  # a profile that no longer fits. eglantine.profdata was trained on Eglantine's tree, with its
-  # author's paths and a newer libstdc++: upstream's nightly of 30 November (unpinned, without
-  # the template-mismatch flag below) logged 848 hash mismatches with counts with it (847 distinct
-  # names), and no run has reported its missing-profile count yet. Limits fitted to a profile trained
-  # here would warn on every run with it, so they are left unset until one is committed
-  # (docs/CI.md).
-  PGO_MISSING_MAX: ""
-  PGO_MISMATCH_MAX: ""
+  # mismatches, template and inline functions included). They warn only; empty, they only count.
+  # A profile trained in one checkout and built in another gave 1,282 missing-profile warnings and
+  # one function with counts lost, and the Windows profile had lost 336 functions with counts and
+  # about half its gain a week after training (#2526): 3000 and 100 flag a profile well before
+  # that. Both committed profiles are past them, so every run warns until they are retrained
+  # (docs/CI.md, "Training a PGO profile").
+  PGO_MISSING_MAX: "3000"
+  PGO_MISMATCH_MAX: "100"
   # The GCC whose C++ standard library headers the Linux PGO build compiles against, and the clang
   # build that trained the profile. A profile hashes each function's control flow with the std::
   # code inlined into it, so training and the job must use the same headers. The runner image
@@ -106,6 +106,12 @@ jobs:
           echo "nsight_aftermath builds are test builds; run them with publish_release=false"
           exit 1
 
+      - name: Refuse to publish an instrumented build
+        if: inputs.pgo_train && inputs.publish_release
+        run: |
+          echo "pgo_train builds are instrumented for profile training; run them with publish_release=false"
+          exit 1
+
       - name: Prepare release tag
         if: github.event_name == 'push' || inputs.publish_release
         shell: bash
@@ -128,7 +134,7 @@ jobs:
     name: ${{ matrix.platform }} binary
     needs: prepare-release
     if: needs.prepare-release.outputs.build == 'true'
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ fromJSON('{"linux-x86_64":"ubuntu-24.04","linux-x86_64-pgo":"ubuntu-24.04","windows-x86_64":"windows-2022","windows-x86_64-pgo":"windows-2022","linux-aarch64":"ubuntu-24.04-arm","macos-arm64":"macos-15"}')[matrix.platform] }}
     permissions:
       contents: read
       actions: write
@@ -139,10 +145,11 @@ jobs:
       CCACHE_COMPILERCHECK: content
     strategy:
       fail-fast: false
+      # A pgo_train run builds only the PGO entries. The runner is looked up from the platform
+      # above, because an include entry for a platform the list leaves out would add it back.
       matrix:
+        platform: ${{ fromJSON(inputs.pgo_train && '["linux-x86_64-pgo","windows-x86_64-pgo"]' || '["linux-x86_64","linux-x86_64-pgo","windows-x86_64","windows-x86_64-pgo","linux-aarch64","macos-arm64"]') }}
         include:
-          - platform: linux-x86_64
-            runner: ubuntu-24.04
           # Linux x86-64 PGO builds the same programs with clang against eglantine.profdata (see
           # docs/CI.md). Eden's profile (Eden-CI/PGO) comes from Switch 1 games: with it Mario
           # Kart World ran at about half the speed of the normal build, with eglantine.profdata at
@@ -150,19 +157,11 @@ jobs:
           # adds lichii-windows.profdata, an MSVC-ABI profile trained on Ocarina of Time (see
           # docs/CI.md). MSVC still builds for development.
           - platform: linux-x86_64-pgo
-            runner: ubuntu-24.04
             pgo: true
             profile: eglantine.profdata
-          - platform: windows-x86_64
-            runner: windows-2022
           - platform: windows-x86_64-pgo
-            runner: windows-2022
             pgo: true
             profile: lichii-windows.profdata
-          - platform: linux-aarch64
-            runner: ubuntu-24.04-arm
-          - platform: macos-arm64
-            runner: macos-15
 
     steps:
       - name: Check out source
@@ -262,10 +261,14 @@ jobs:
           echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-$PGO_LLVM_VERSION main" |
             sudo tee /etc/apt/sources.list.d/llvm.list > /dev/null
           sudo apt-get update
+          # An instrumented build links the profile runtime, which is in its own package.
+          runtime=()
+          if [ '${{ inputs.pgo_train }}' = true ]; then runtime=("libclang-rt-$PGO_LLVM_VERSION-dev"); fi
           sudo apt-get install -y --no-install-recommends \
-            "clang-$PGO_LLVM_VERSION" "lld-$PGO_LLVM_VERSION" "g++-$PGO_GCC_MAJOR"
+            "clang-$PGO_LLVM_VERSION" "lld-$PGO_LLVM_VERSION" "g++-$PGO_GCC_MAJOR" "${runtime[@]}"
           "clang-$PGO_LLVM_VERSION" --version
           installed=$(dpkg-query -W -f '${Version}' "clang-$PGO_LLVM_VERSION" | sed 's/^[0-9]*://')
+          echo "clang-$PGO_LLVM_VERSION package build: $installed"
           if [ -n "${PGO_CLANG_BUILD:-}" ] && [ "$installed" != "$PGO_CLANG_BUILD" ]; then
             echo "::warning::clang-$PGO_LLVM_VERSION is $installed, not the $PGO_CLANG_BUILD that trained ${{ matrix.profile }}; a different build can change function hashes (see the mismatch summary and docs/CI.md)"
           fi
@@ -428,22 +431,27 @@ jobs:
             -DUSE_CCACHE=ON
           )
           if [ '${{ matrix.pgo }}' = 'true' ]; then
-            # Eden's CI flags for its clang PGO build, plus two LLVM options. A profile names a
+            # Eden's CI flags for its clang PGO build, plus LLVM options. A profile names a
             # file-local (static or anonymous-namespace) function by its file's path, so
-            # static-func-strip-dirname-prefix drops the directories down to the source root, which
-            # makes a profile trained in another checkout with the same option match
-            # (eglantine.profdata's file-local names keep its author's path and match nothing
-            # either way; docs/CI.md). pgo-warn-missing-function warns for each function the profile has no entry
-            # for, which the summary below counts.
+            # static-func-strip-dirname-prefix drops the directories down to the source root, and
+            # a profile trained with the same option in any checkout matches (docs/CI.md).
+            # pgo-warn-missing-function warns for each function the profile has no entry for,
+            # which the summary below counts. A pgo_train run builds the same code instrumented
+            # instead; atomic counters keep the emulator's threads from losing counts.
             strip_n=$(( $(printf '%s' "$PWD" | tr -cd / | wc -c) + 1 ))
-            # no-pgo-warn-mismatch-comdat-weak=false also reports the hash mismatches of template and
-            # inline functions, which clang otherwise keeps silent; it changes only diagnostics.
             gcc_dir="/usr/lib/gcc/$(gcc -dumpmachine)/$PGO_GCC_MAJOR"
-            profile="-fprofile-use=$PWD/${{ matrix.profile }} -mllvm -static-func-strip-dirname-prefix=$strip_n \
-              -mllvm -pgo-warn-missing-function -mllvm -no-pgo-warn-mismatch-comdat-weak=false \
-              -Wbackend-plugin -Wno-error=backend-plugin \
-              -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date \
-              --gcc-install-dir=$gcc_dir"
+            profile="-mllvm -static-func-strip-dirname-prefix=$strip_n --gcc-install-dir=$gcc_dir"
+            if [ '${{ inputs.pgo_train }}' = true ]; then
+              profile+=" -fprofile-generate -fprofile-update=atomic"
+            else
+              # no-pgo-warn-mismatch-comdat-weak=false also reports the hash mismatches of template
+              # and inline functions, which clang otherwise keeps silent; it changes only
+              # diagnostics.
+              profile+=" -fprofile-use=$PWD/${{ matrix.profile }} \
+                -mllvm -pgo-warn-missing-function -mllvm -no-pgo-warn-mismatch-comdat-weak=false \
+                -Wbackend-plugin -Wno-error=backend-plugin \
+                -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date"
+            fi
             # CMake passes CMAKE_CXX_FLAGS to the link step too, so that GCC's crt files and libgcc
             # are linked; libstdc++.so.6 is the system's single copy either way.
             flags+=(
@@ -472,16 +480,29 @@ jobs:
       # A profile older than the source only warns: functions changed since training lose their
       # profile data and are optimized as in the ThinLTO build. clang-cl 22 reads LLVM's indexed
       # profile format 13, so the profile must come from the LLVM that tools/windows installs.
+      # File-local function names drop the checkout as on Linux: the strip option for the
+      # profile's file prefix, and the macro prefix map for the source path that clang-cl hashes
+      # into anonymous namespace names (?A0x<hash>@). clang-cl 22 still hashes the unmapped path,
+      # D:\a\Lichii\Lichii on every runner and pgo_train build; LLVM 23 hashes the mapped one.
+      # The warning flags are Linux's, so the summary counts the same things (docs/CI.md).
       - name: Configure Windows
         if: startsWith(matrix.platform, 'windows')
         shell: bash
         run: |
           set -euo pipefail
           flags="-DWIN32 -D_WINDOWS -DNOMINMAX -flto=thin"
-          if [ -n '${{ matrix.profile }}' ]; then
-            flags+=" -fprofile-use=$(cygpath -m "$PWD/${{ matrix.profile }}")"
-            flags+=" -Wno-error=profile-instr-out-of-date -Wno-error=profile-instr-unprofiled"
-            flags+=" -Wno-error=backend-plugin"
+          if [ '${{ matrix.pgo }}' = true ]; then
+            root=$(cygpath -m "$PWD")
+            strip_n=$(( $(printf '%s' "$root" | tr -cd / | wc -c) + 1 ))
+            flags+=" -fmacro-prefix-map=$root/= -mllvm -static-func-strip-dirname-prefix=$strip_n"
+            if [ '${{ inputs.pgo_train }}' = true ]; then
+              flags+=" -fprofile-generate -fprofile-update=atomic"
+            else
+              flags+=" -fprofile-use=$(cygpath -m "$PWD/${{ matrix.profile }}")"
+              flags+=" -mllvm -pgo-warn-missing-function -mllvm -no-pgo-warn-mismatch-comdat-weak=false"
+              flags+=" -Wno-error=profile-instr-out-of-date -Wno-error=profile-instr-unprofiled"
+              flags+=" -Wno-error=backend-plugin"
+            fi
           fi
           # The ThinLTO backend runs at link time, which ccache doesn't cover; lld caches each
           # module's native code, so a link only recompiles the modules that changed. One build's
@@ -561,7 +582,7 @@ jobs:
           start=$(date +%s)
           targets="lichii lichii-cmd"
           if [[ "${{ matrix.platform }}" == windows* ]]; then targets="$targets lichii-updater"; fi
-          if [[ '${{ matrix.pgo }}' == 'true' ]]; then
+          if [[ '${{ matrix.pgo }}' == 'true' && '${{ inputs.pgo_train }}' != 'true' ]]; then
             if cmake --build build/release --target $targets --parallel 2>&1 |
                 tee --output-error=warn "$RUNNER_TEMP/pgo-build.log"; then
               # The summary only reports: the binaries are built by now, so nothing in it may fail
@@ -572,13 +593,15 @@ jobs:
                 # linkage names one function wherever it is compiled; any other name (a C
                 # function, a static or anonymous-namespace one, main in each executable) may be a
                 # different function in each file, so it is kept apart by the source path clang
-                # prints before the message. The same count goes to lost_file for the check below,
-                # removed first so that a summary that did not finish leaves no number behind. Its
-                # path goes through the environment: awk -v would read a Windows path's
-                # backslashes as escapes ("D:\a\_temp" has a "\a").
-                rm -f "$RUNNER_TEMP/pgo-lost"
-                PGO_LOST="$RUNNER_TEMP/pgo-lost" awk -v platform='${{ matrix.platform }}' '
-                  BEGIN { lost_file = ENVIRON["PGO_LOST"] }
+                # prints before the message. Missing-profile warnings are counted as lines, one
+                # per function and translation unit. The counts go to counts_file for the checks
+                # below, removed first so that a summary that did not finish leaves no numbers
+                # behind. Its path goes through the environment: awk -v would read a Windows
+                # path's backslashes as escapes ("D:\a\_temp" has a "\a").
+                counts="$RUNNER_TEMP/pgo-counts"
+                rm -f "$counts"
+                PGO_COUNTS="$counts" awk -v platform='${{ matrix.platform }}' '
+                  BEGIN { counts_file = ENVIRON["PGO_COUNTS"] }
                   function mismatch_key(line,    name, at, from, path) {
                     name = match(line, /\(hash mismatch\) [^ ]+/) ? substr(line, RSTART + 16, RLENGTH - 16) : line
                     if ((name ~ /^_Z/ && name !~ /^_ZL/ && name !~ /_GLOBAL__N_/) ||
@@ -603,29 +626,28 @@ jobs:
                     printf "### PGO profile mismatches: %s\n\n", platform
                     printf "- Functions whose profile data was discarded: %d\n", total
                     printf "- Of them, with nonzero counts: %d\n", nonzero
-                    if (platform ~ /^linux/) printf "- Missing-profile warnings (one per function and translation unit): %d\n", missing
-                    printf "%d\n", nonzero > lost_file
+                    printf "- Missing-profile warnings (one per function and translation unit): %d\n", missing
+                    printf "%d %d %d\n", total, nonzero, missing > counts_file
                   }
                 ' "$RUNNER_TEMP/pgo-build.log" >> "$GITHUB_STEP_SUMMARY" ||
                   echo "::warning::Could not write PGO mismatch summary"
-                if [[ "${{ matrix.platform }}" == linux* ]]; then
-                  missing=$(grep -c 'no profile data available for function' "$RUNNER_TEMP/pgo-build.log" || true)
-                  if [ -n "$PGO_MISSING_MAX" ] && (( missing > PGO_MISSING_MAX )); then
-                    echo "::warning::$missing missing-profile warnings (more than $PGO_MISSING_MAX): the profile no longer matches this tree or its paths, see docs/CI.md"
-                  fi
-                  # None at all is not a perfect profile: the flags that report them were dropped,
-                  # or the warnings were silenced. The summary could not see a lost profile then.
-                  if (( missing == 0 )); then
-                    echo "::warning::No missing-profile warnings: the PGO build's warning flags did not reach it, so the summary cannot show a profile that no longer fits (docs/CI.md)"
-                  fi
-                  # The summary's count, so both agree on what one function is. Without it, the
-                  # check says so instead of reading it as none.
-                  lost=$(cat "$RUNNER_TEMP/pgo-lost" 2>/dev/null || true)
-                  if [[ ! "$lost" =~ ^[0-9]+$ ]]; then
-                    echo "::warning::Could not count the functions that lost profile data with counts (the PGO summary did not finish)${PGO_MISMATCH_MAX:+, so the check against PGO_MISMATCH_MAX did not run}"
-                  elif [ -n "$PGO_MISMATCH_MAX" ] && (( lost > PGO_MISMATCH_MAX )); then
-                    echo "::warning::$lost functions lost profile data that had counts (more than $PGO_MISMATCH_MAX): the profile no longer fits this tree or its toolchain, retrain (docs/CI.md)"
-                  fi
+                # The summary's counts, so both agree on what one function is. Without them, the
+                # checks say so instead of reading them as none.
+                read -r total lost missing < "$counts" || true
+                if [[ ! "${lost:-}" =~ ^[0-9]+$ || ! "${missing:-}" =~ ^[0-9]+$ ]]; then
+                  echo "::warning::Could not count the PGO warnings (the summary did not finish), so the checks against PGO_MISMATCH_MAX and PGO_MISSING_MAX did not run"
+                  exit 0
+                fi
+                echo "::notice title=PGO profile ${{ matrix.profile }}::$total functions lost profile data, $lost of them with counts (limit ${PGO_MISMATCH_MAX:-unset}); $missing missing-profile warnings (limit ${PGO_MISSING_MAX:-unset})"
+                if [ -n "$PGO_MISMATCH_MAX" ] && (( lost > PGO_MISMATCH_MAX )); then
+                  echo "::warning::$lost functions lost profile data that had counts (more than $PGO_MISMATCH_MAX): the profile no longer fits this tree or its toolchain, retrain (docs/CI.md)"
+                fi
+                # None at all is not a perfect profile: the flags that report them were dropped,
+                # or the warnings were silenced. The summary could not see a lost profile then.
+                if (( missing == 0 )); then
+                  echo "::warning::No missing-profile warnings: the PGO build's warning flags did not reach it, so the summary cannot show a profile that no longer fits (docs/CI.md)"
+                elif [ -n "$PGO_MISSING_MAX" ] && (( missing > PGO_MISSING_MAX )); then
+                  echo "::warning::$missing missing-profile warnings (more than $PGO_MISSING_MAX): the profile no longer matches this tree or its paths, retrain (docs/CI.md)"
                 fi
               ) || echo "::warning::PGO mismatch summary failed; the build itself succeeded"
             else
@@ -640,8 +662,9 @@ jobs:
           ccache --evict-older-than "$(( $(date +%s) - start + 60 ))s"
           du -sh .ccache .lto-cache 2> /dev/null || true
 
+      # An instrumented build's objects would replace the ones the next release build restores.
       - name: Save compiler objects
-        if: github.ref == 'refs/heads/nx2' && !cancelled() && steps.compiler-cache.outcome == 'success'
+        if: github.ref == 'refs/heads/nx2' && !inputs.pgo_train && !cancelled() && steps.compiler-cache.outcome == 'success'
         uses: actions/cache/save@v5
         with:
           path: |
@@ -650,7 +673,7 @@ jobs:
           key: ${{ steps.compiler-cache.outputs.cache-primary-key }}
 
       - name: Delete superseded caches
-        if: github.ref == 'refs/heads/nx2' && !cancelled()
+        if: github.ref == 'refs/heads/nx2' && !inputs.pgo_train && !cancelled()
         continue-on-error: true
         shell: bash
         # The platform is spelled out rather than passed as PLATFORM: Windows variable names ignore
@@ -868,7 +891,7 @@ jobs:
         if: startsWith(matrix.platform, 'windows')
         uses: actions/upload-artifact@v7
         with:
-          name: lichii-${{ matrix.platform }}${{ inputs.nsight_aftermath && '-aftermath' || '' }}-${{ github.sha }}
+          name: lichii-${{ matrix.platform }}${{ inputs.nsight_aftermath && '-aftermath' || '' }}${{ inputs.pgo_train && '-instrumented' || '' }}-${{ github.sha }}
           path: build/release/bin/
           if-no-files-found: error
           retention-days: 7
@@ -877,7 +900,7 @@ jobs:
         if: startsWith(matrix.platform, 'windows')
         uses: actions/upload-artifact@v7
         with:
-          name: symbols-${{ matrix.platform }}${{ inputs.nsight_aftermath && '-aftermath' || '' }}-${{ github.sha }}
+          name: symbols-${{ matrix.platform }}${{ inputs.nsight_aftermath && '-aftermath' || '' }}${{ inputs.pgo_train && '-instrumented' || '' }}-${{ github.sha }}
           path: build/release/symbols/
           if-no-files-found: error
           retention-days: 90
@@ -887,7 +910,7 @@ jobs:
         if: startsWith(matrix.platform, 'linux')
         uses: actions/upload-artifact@v7
         with:
-          name: lichii-${{ matrix.platform }}-${{ github.sha }}
+          name: lichii-${{ matrix.platform }}${{ inputs.pgo_train && '-instrumented' || '' }}-${{ github.sha }}
           path: |
             lichii-${{ github.sha }}-${{ matrix.platform }}.tar.gz
             lichii-${{ github.sha }}-${{ matrix.platform }}.AppImage

@@ -263,7 +263,9 @@ void ReadInArgument(bool is_domain, CallArguments& args, const u8* raw_data, HLE
             constexpr size_t ArgOffset = Common::AlignUp(DataOffset, ArgAlign);
             constexpr size_t ArgEnd = ArgOffset + ArgSize;
 
-            if constexpr (ArgumentTraits<ArgType>::Type == ArgumentType::InProcessId) {
+            if constexpr (std::is_same_v<ArgType, CallerAppletResourceUserId>) {
+                std::get<ArgIndex>(args).pid = ctx.GetCallerProcessId();
+            } else if constexpr (ArgumentTraits<ArgType>::Type == ArgumentType::InProcessId) {
                 // TODO: abort parsing if PID is not provided?
                 // TODO: validate against raw data value?
                 std::get<ArgIndex>(args).pid = ctx.GetPID();

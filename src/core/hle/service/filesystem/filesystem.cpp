@@ -722,6 +722,8 @@ void FileSystemController::CreateFactories(FileSys::VfsFilesystem& vfs, bool ove
         bis_factory = nullptr;
         sdmc_factory = nullptr;
         external_provider = nullptr;
+        std::scoped_lock lk{missing_system_data_lock};
+        missing_system_data.clear();
     }
 
     using EdenPath = Common::FS::EdenPath;
@@ -791,6 +793,20 @@ void FileSystemController::InitTempStorage() {
     if (save_directory != nullptr) {
         save_directory->DeleteSubdirectoryRecursive("temp");
     }
+}
+
+void FileSystemController::NoteMissingSystemData(ProgramId program_id, u64 data_id) {
+    std::scoped_lock lk{missing_system_data_lock};
+    missing_system_data.try_emplace(program_id, data_id);
+}
+
+std::optional<u64> FileSystemController::GetMissingSystemData(ProgramId program_id) const {
+    std::scoped_lock lk{missing_system_data_lock};
+    const auto it = missing_system_data.find(program_id);
+    if (it == missing_system_data.end()) {
+        return std::nullopt;
+    }
+    return it->second;
 }
 
 void FileSystemController::Reset() {

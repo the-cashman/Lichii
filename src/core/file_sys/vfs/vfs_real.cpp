@@ -198,6 +198,30 @@ VirtualFile RealVfsFilesystem::MoveFile(std::string_view old_path_, std::string_
     return OpenFileLocked(new_path, {}, OpenMode::ReadWrite);
 }
 
+std::error_code RealVfsFilesystem::ReplaceFileContents(const std::filesystem::path& staging,
+                                                       const std::filesystem::path& destination) {
+    const auto path = FS::SanitizePath(FS::PathToUTF8String(destination),
+                                       FS::DirectorySeparator::PlatformDefault);
+    std::scoped_lock lk{list_lock};
+    const auto entry = cache.find(path);
+    if (entry != cache.end()) {
+        CloseReferenceLocked(*entry->second.reference);
+    }
+
+    std::error_code ec;
+#ifdef _WIN32
+    if (!MoveFileExW(staging.c_str(), destination.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        ec = std::error_code{static_cast<int>(GetLastError()), std::system_category()};
+    }
+#else
+    std::filesystem::rename(staging, destination, ec);
+#endif
+    if (!ec && entry != cache.end()) {
+        entry->second.reference->size.reset();
+    }
+    return ec;
+}
+
 bool RealVfsFilesystem::RenameFileLocked(const std::string& old_path, const std::string& new_path) {
     if (old_path == new_path) {
         return false;

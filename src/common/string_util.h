@@ -61,6 +61,15 @@ bool SplitPath(const std::string& full_path, std::string* _pPath, std::string* _
 [[nodiscard]] std::string ReplaceAll(std::string result, const std::string& src,
                                      const std::string& dest);
 
+/// Whether `input` is well formed: UTF-8 with no overlong form, no encoded surrogate, nothing past
+/// U+10FFFF and no sequence cut short; UTF-16 with every surrogate in a high-low pair.
+[[nodiscard]] bool IsValidUTF8(std::string_view input);
+[[nodiscard]] bool IsValidUTF16(std::u16string_view input);
+
+/// Input that is not well formed (see IsValidUTF8 and IsValidUTF16), including text cut short at
+/// its end, makes the whole result a single U+FFFD, with every standard library: valid text
+/// around it is dropped.
+/// UTF8ToUTF32 still throws std::range_error on such input.
 [[nodiscard]] std::string UTF16ToUTF8(std::u16string_view input);
 [[nodiscard]] std::u16string UTF8ToUTF16(std::string_view input);
 [[nodiscard]] std::u32string UTF8ToUTF32(std::string_view input);
@@ -97,6 +106,14 @@ template <typename InIt>
 /// null-terminated, then the string ends at the greatest multiple of two less then or equal to
 /// max_len_bytes.
 [[nodiscard]] std::u16string UTF16StringFromFixedZeroTerminatedBuffer(std::u16string_view buffer,
+                                                                      std::size_t max_len);
+
+/// The same for a fixed-size field at `buffer` holding max_len characters, which need not hold a
+/// NUL: no character past max_len is read. Without these, a pointer would make a view through
+/// the C string constructor, which reads up to a NUL wherever it is, past the field's end.
+[[nodiscard]] std::string StringFromFixedZeroTerminatedBuffer(const char* buffer,
+                                                              std::size_t max_len);
+[[nodiscard]] std::u16string UTF16StringFromFixedZeroTerminatedBuffer(const char16_t* buffer,
                                                                       std::size_t max_len);
 
 } // namespace Common

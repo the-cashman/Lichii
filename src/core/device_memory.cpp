@@ -45,7 +45,7 @@ u64 DeviceMemory::PrepareNativeExecution(bool has_39bit_address_space) {
     if (requested && (!Settings::values.use_multi_core.GetValue() ||
                       Settings::GuestCpuClock() != Settings::CpuClock::Normal ||
                       Settings::SyncCoreSpeedEnabled() ||
-                      Settings::values.use_gdbstub.GetValue())) {
+                      Settings::IsGdbStubEnabled())) {
         Settings::SetNceEnabled(false);
         LOG_WARNING(Core, "NCE requires multicore, the normal CPU clock, independent speed "
                           "control, and no debugger; falling back to Dynarmic");

@@ -39,7 +39,6 @@ DRIVER_BUILD_TIMES = re.compile(
     r"(\d+) 10-100 ms, (\d+) over 100 ms \(([\d.]+) s in all, longest ([\d.]+) ms\)")
 
 FRAME_MS_60 = 1000.0 / 60.0
-STUTTER_MS = 33.0
 CATEGORIES = ("gfx_miss", "compute_miss", "pipeline_wait", "shader_capture", "texture", "buffer",
               "query_fence", "present", "other")
 # What the phase 0 question needs: is a stutter a shader stutter or not.
@@ -372,7 +371,8 @@ def analyze(lines, start_s=None, end_s=None):
     # Every frame over 33 ms has its own line: exact counts and causes in the window.
     if summaries or stutters:
         in_window = [s for s in stutters if window_start <= s["t"] <= window_end]
-        result["frames_over_33ms"] = sum(1 for s in in_window if float(s["ms"]) > STUTTER_MS)
+        # Each line is a frame over 33 ms; its ms is rounded, so 33.04 ms reads as 33.0.
+        result["frames_over_33ms"] = len(in_window)
         result["frames_over_100ms"] = sum(1 for s in in_window if float(s["ms"]) > 100.0)
         sources["frames_over_33ms"] = "Nx2Stutter lines in the window"
         by_cause = {}

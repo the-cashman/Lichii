@@ -53,6 +53,7 @@ WidgetsProgressDialog::WidgetsProgressDialog(const QString& labelText,
                                              int maximum, QWidget* parent, Qt::WindowFlags f)
     : QtProgressDialog(labelText, cancelButtonText, minimum, maximum, parent, f),
       m_dialog(new QProgressDialog(labelText, cancelButtonText, minimum, maximum, parent, f)) {
+    connect(m_dialog, &QProgressDialog::canceled, this, &QtProgressDialog::canceled);
     m_dialog->setAutoClose(false);
     m_dialog->setAutoReset(false);
     m_dialog->setMinimumDuration(100);

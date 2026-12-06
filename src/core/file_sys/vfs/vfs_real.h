@@ -5,10 +5,12 @@
 
 #pragma once
 
+#include <filesystem>
 #include <map>
 #include <mutex>
 #include <optional>
 #include <string_view>
+#include <system_error>
 #include "common/intrusive_list.h"
 #include "core/file_sys/fs_filesystem.h"
 #include "core/file_sys/vfs/vfs.h"
@@ -45,6 +47,9 @@ public:
     VirtualFile CreateFile(std::string_view path, OpenMode perms = OpenMode::ReadWrite) override;
     VirtualFile CopyFile(std::string_view old_path, std::string_view new_path) override;
     VirtualFile MoveFile(std::string_view old_path, std::string_view new_path) override;
+    // Publishes a closed staging file. Existing VFS readers reopen the destination on next use.
+    std::error_code ReplaceFileContents(const std::filesystem::path& staging,
+                                        const std::filesystem::path& destination);
     bool DeleteFile(std::string_view path) override;
     VirtualDir OpenDirectory(std::string_view path, OpenMode perms = OpenMode::Read) override;
     VirtualDir CreateDirectory(std::string_view path,

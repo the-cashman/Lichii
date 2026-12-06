@@ -89,6 +89,10 @@ struct ProcessId {
 using ClientAppletResourceUserId = ClientProcessId;
 using AppletResourceUserId = ProcessId;
 
+struct CallerAppletResourceUserId {
+    u64 pid;
+};
+
 template <typename T>
 class InCopyHandle {
 public:

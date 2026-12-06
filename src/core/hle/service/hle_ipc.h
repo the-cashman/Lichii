@@ -252,6 +252,8 @@ public:
         return pid;
     }
 
+    [[nodiscard]] u64 GetCallerProcessId() const;
+
     [[nodiscard]] u32 GetDataPayloadOffset() const {
         return data_payload_offset;
     }

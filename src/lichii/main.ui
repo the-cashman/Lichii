@@ -287,6 +287,9 @@
    <property name="text">
     <string>E&amp;xit</string>
    </property>
+   <property name="menuRole">
+    <enum>QAction::MenuRole::QuitRole</enum>
+   </property>
   </action>
   <action name="action_Pause">
    <property name="enabled">
@@ -322,6 +325,9 @@
   <action name="action_About">
    <property name="text">
     <string>&amp;About Lichii</string>
+   </property>
+   <property name="menuRole">
+    <enum>QAction::MenuRole::AboutRole</enum>
    </property>
   </action>
   <action name="action_Single_Window_Mode">

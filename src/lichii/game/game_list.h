@@ -187,7 +187,8 @@ private:
 
     void RetranslateUI();
 
-    /// Queues a SteamGridDB lookup for every game without artwork, once per game per session.
+    /// Queues a SteamGridDB lookup for every game without artwork and a banner prefetch for every
+    /// game, once per game per session, while automatic artwork is on.
     void QueueArtworkLookups();
     /// Queues one game; forced lookups run again and replace existing custom artwork.
     void QueueArtworkLookup(u64 program_id, const QString& title, bool forced);

@@ -55,7 +55,7 @@ QString FirmwareVersion(Core::System& system) {
         return {};
     }
     const auto [firmware, result] = FirmwareManager::GetFirmwareVersion(system);
-    return result.IsError() ? QString{} : QString::fromUtf8(firmware.display_version.data());
+    return result.IsError() ? QString{} : QString::fromStdString(firmware.DisplayVersion());
 }
 
 bool IsKeyboardFocus(const QFocusEvent* event) {
@@ -406,7 +406,7 @@ GetStarted::GetStarted(QWidget* parent, Core::System& system_, Setup setup_)
     setWindowTitle(tr("Get Started"));
     setStyleSheet(
         QStringLiteral("QWidget[spotlightTransparent=true] { background: transparent; }"));
-    setWindowFlag(Qt::FramelessWindowHint, ClientFrame());
+    UseClientFrame(this);
     setGeometry(parent->geometry());
     FadeInOnShow(this);
 
@@ -817,5 +817,20 @@ void GetStarted::keyPressEvent(QKeyEvent* event) {
     }
     QDialog::keyPressEvent(event);
 }
+
+#ifdef Q_OS_WIN
+bool GetStarted::event(QEvent* event) {
+    WindowsWindowFrame::HandleEvent(*this, event);
+    return QDialog::event(event);
+}
+
+bool GetStarted::nativeEvent(const QByteArray& event_type, void* message, qintptr* result) {
+    if (event_type == QByteArrayLiteral("windows_generic_MSG") && ClientFrame() &&
+        window_frame.HandleMessage(*this, message, result)) {
+        return true;
+    }
+    return QDialog::nativeEvent(event_type, message, result);
+}
+#endif
 
 } // namespace Spotlight

@@ -432,6 +432,27 @@ u32 NumDescriptors(const Descriptors& descriptors) {
     return num;
 }
 
+/// Vulkan graphics programs (Profile::separate_texture_arrays) keep sampled texture arrays of
+/// this size in descriptor set 1, numbered from 0 in program order across the stages, apart from
+/// every other binding in set 0. A large array is usually a title's whole texture table, the same
+/// for many draws (Kirby Air Riders binds four 1,024-element tables to most draws): its set is
+/// written once and bound again instead of being written into every draw's set.
+inline constexpr u32 SEPARATE_TEXTURE_ARRAY_MIN = 64;
+inline constexpr u32 SEPARATE_TEXTURE_ARRAY_MAX = 4096;
+
+[[nodiscard]] inline bool IsSeparateTextureArray(const TextureDescriptor& desc) noexcept {
+    return desc.count >= SEPARATE_TEXTURE_ARRAY_MIN && desc.count <= SEPARATE_TEXTURE_ARRAY_MAX;
+}
+
+/// Texture elements a program keeps in set 1 (zero when it keeps none there).
+[[nodiscard]] inline u32 NumSeparateTextureElements(const Info& info) noexcept {
+    u32 num{};
+    for (const auto& desc : info.texture_descriptors) {
+        num += IsSeparateTextureArray(desc) ? desc.count : 0;
+    }
+    return num;
+}
+
 
 /// Operations of a handle program, a stack machine over 32-bit words. Operands follow the
 /// operation code in the program; values are popped right operand first.

@@ -48,7 +48,7 @@ Q_DECLARE_METATYPE(GameListItemType);
  * @return QPixmap default icon
  */
 static QPixmap GetDefaultIcon(u32 size) {
-    if (size == 0 || !UISettings::IsLichiiTheme()) {
+    if (size == 0) {
         QPixmap icon(size, size);
         icon.fill(Qt::transparent);
         return icon;
@@ -71,25 +71,17 @@ static QPixmap GetDefaultIcon(u32 size) {
 }
 
 static QPixmap ThemeIcon(const char* name) {
-    if (UISettings::IsLichiiTheme()) {
-        // Spotlight keeps folder rows compact with the 16 px line icons from its set.
-        const std::string_view icon{name};
-        const char* lichii_name = icon == "sd_card"    ? "sd"
-                                  : icon == "chip"     ? "cpu"
-                                  : icon == "list-add" ? "plus"
-                                  : icon == "star"     ? "star"
-                                                       : "folder";
-        QPixmap pixmap(
-            QStringLiteral(":/lichii/icons/menu_%1@2x.png").arg(QLatin1String(lichii_name)));
-        pixmap.setDevicePixelRatio(2.0);
-        return pixmap;
-    }
-
-    const int size = UISettings::values.folder_icon_size.GetValue();
-
-    return QIcon::fromTheme(QLatin1String(name))
-        .pixmap(size, size)
-        .scaled(size, size, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+    // Spotlight keeps folder rows compact with the 16 px line icons from its set.
+    const std::string_view icon{name};
+    const char* lichii_name = icon == "sd_card"    ? "sd"
+                              : icon == "chip"     ? "cpu"
+                              : icon == "list-add" ? "plus"
+                              : icon == "star"     ? "star"
+                                                   : "folder";
+    QPixmap pixmap(
+        QStringLiteral(":/lichii/icons/menu_%1@2x.png").arg(QLatin1String(lichii_name)));
+    pixmap.setDevicePixelRatio(2.0);
+    return pixmap;
 }
 
 class GameListItem : public QStandardItem {

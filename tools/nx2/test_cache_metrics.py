@@ -139,6 +139,12 @@ class CacheMetricsTest(unittest.TestCase):
         self.assertEqual(stutter["by_group"]["other"]["frames"], 1)
         self.assertEqual(stutter["by_cause"]["gfx_miss"]["excess_ms"], round(120.0 - 1000 / 60, 1))
 
+    def test_stutter_logged_at_33_ms_counts(self):
+        # The emulator logs a frame of 33.04 ms as ms=33.0; it still took over 33 ms.
+        result = cache_metrics.parse_log(self.write("trace.txt", TRACE_LOG + stutter(230.0, 1100, 33.04, "other")))
+        self.assertEqual(result["stutter"]["frames"], 5)
+        self.assertEqual(result["frames_over_33ms"], 5)
+
     def test_percentile_in_the_overflow_bin_is_unknown(self):
         histogram = {16: 97, 40: 1, cache_metrics.OVERFLOW_BIN_MS: 2}
         self.assertEqual(cache_metrics.percentile_from_histogram(histogram, 0.50), 16.5)

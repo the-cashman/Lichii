@@ -5,6 +5,8 @@
 
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QMouseEvent>
+#include <QPainter>
 #include <QVBoxLayout>
 
 #include "lichii/spotlight/hero.h"
@@ -14,22 +16,94 @@
 
 namespace Spotlight {
 
+namespace {
+
+// Hero content with every row shown: metadata 24, title 50, online 20, gap 8, buttons 44 and five
+// 12 px spacings. A shorter banner drops the metadata row and tightens the spacing.
+constexpr int FullContent = 206;
+
+class BannerGrip final : public QWidget {
+public:
+    explicit BannerGrip(Hero* hero_) : QWidget(hero_), hero(hero_) {
+        setCursor(Qt::SizeVerCursor);
+        setAttribute(Qt::WA_Hover);
+        setStyleSheet(QStringLiteral("background: transparent;"));
+    }
+
+protected:
+    void mousePressEvent(QMouseEvent* event) override {
+        if (event->button() != Qt::LeftButton) {
+            return;
+        }
+        dragging = true;
+        start_y = event->globalPosition().y();
+        start_height = hero->height();
+        update();
+    }
+
+    void mouseMoveEvent(QMouseEvent* event) override {
+        if (dragging) {
+            emit hero->HeightDragged(start_height + qRound(event->globalPosition().y() - start_y));
+        }
+    }
+
+    void mouseReleaseEvent(QMouseEvent*) override {
+        dragging = false;
+        update();
+    }
+
+    void mouseDoubleClickEvent(QMouseEvent* event) override {
+        if (event->button() == Qt::LeftButton) {
+            emit hero->HeightReset();
+        }
+    }
+
+    bool event(QEvent* event) override {
+        if (event->type() == QEvent::HoverEnter || event->type() == QEvent::HoverLeave) {
+            update();
+        }
+        return QWidget::event(event);
+    }
+
+    void paintEvent(QPaintEvent*) override {
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing);
+        painter.setPen(Qt::NoPen);
+        const bool active = dragging || underMouse();
+        painter.setBrush(active ? Color::Ink(0x8c, 0x80) : Color::Ink(0x2e, 0x30));
+        const QRectF pill(width() / 2.0 - 20, height() / 2.0 - 2, 40, 4);
+        painter.drawRoundedRect(pill, 2, 2);
+    }
+
+private:
+    Hero* hero;
+    bool dragging = false;
+    qreal start_y = 0;
+    int start_height = 0;
+};
+
+} // namespace
+
 Hero::Hero(QWidget* parent)
-    : QWidget(parent), platform(new QLabel(this)), playtime(new QLabel(this)),
-      online(new NextendoGameLine(this)), title(new QLabel(this)),
+    : QWidget(parent), details(new QWidget(this)), platform(new QLabel(this)),
+      playtime(new QLabel(this)), online(new NextendoGameLine(this)), title(new QLabel(this)),
       play(new PillButton(tr("Play"), QStringLiteral("play-fill"), PillButton::Kind::Accent, 44,
                           this)),
       menu(new CircleButton(QStringLiteral("dots-three"), 44, this)),
       add(new PillButton(tr("Add game folder"), QStringLiteral("folder-open"),
-                         PillButton::Kind::Accent, 44, this)) {
+                         PillButton::Kind::Accent, 44, this)),
+      grip(new BannerGrip(this)) {
     setObjectName(QStringLiteral("spotlightHero"));
     setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Ignored);
-    setMaximumHeight(290);
+    setMaximumHeight(MaximumHeight);
     auto* column = new QVBoxLayout(this);
-    column->setContentsMargins(40, 12, 40, 0);
+    column->setContentsMargins(40, 8, 40, 0);
     column->setSpacing(12);
 
-    auto* metadata = new QHBoxLayout;
+    details->setObjectName(QStringLiteral("spotlightHeroDetails"));
+    details->setStyleSheet(QStringLiteral("#spotlightHeroDetails { background: transparent; }"));
+    auto* metadata = new QHBoxLayout(details);
+    metadata->setContentsMargins(0, 0, 0, 0);
     metadata->setSpacing(12);
     platform->setFont(Font(12, 600));
     platform->setAlignment(Qt::AlignCenter);
@@ -40,7 +114,7 @@ Hero::Hero(QWidget* parent)
     playtime->setProperty("spotlightInk", QStringLiteral("soft"));
     metadata->addWidget(playtime);
     metadata->addStretch();
-    column->addLayout(metadata);
+    column->addWidget(details);
 
     title->setFont(DisplayFont(42));
     title->setFixedHeight(50);
@@ -66,6 +140,8 @@ Hero::Hero(QWidget* parent)
     connect(menu, &QAbstractButton::clicked, this,
             [this] { emit MenuRequested(menu->mapToGlobal(QPoint(0, menu->height() + 5))); });
     connect(add, &QAbstractButton::clicked, this, &Hero::AddDirectoryRequested);
+    grip->setAccessibleName(tr("Resize banner"));
+    grip->setToolTip(tr("Drag to resize the banner. Double-click to reset it."));
     SetEmpty(false, false);
 }
 
@@ -86,6 +162,8 @@ void Hero::SetGame(const QString& name, Lichii::LibraryPlatform console, u64 sec
     play->show();
     menu->show();
     add->hide();
+    has_game = true;
+    UpdateDetails();
     SetTitle(name);
 }
 
@@ -96,6 +174,8 @@ void Hero::SetEmpty(bool has_library, bool filtered) {
     play->hide();
     menu->hide();
     add->setVisible(!has_library);
+    has_game = false;
+    UpdateDetails();
     SetTitle(!has_library ? tr("Add your games")
              : filtered   ? tr("No games found")
                           : tr("Select a game"));
@@ -113,9 +193,21 @@ void Hero::UpdateTitle() {
     title->setToolTip(elided == title_text ? QString{} : title_text.toHtmlEscaped());
 }
 
+void Hero::UpdateDetails() {
+    details->setVisible(has_game && !compact);
+}
+
 void Hero::resizeEvent(QResizeEvent* event) {
-    const int top_margin = std::clamp((height() - 180) / 3, 12, 60);
-    layout()->setContentsMargins(40, top_margin, 40, 0);
+    constexpr int min_margin = 8;
+    compact = height() < FullContent + min_margin;
+    const int top_margin = std::clamp((height() - FullContent - min_margin) / 3, min_margin, 24);
+    auto* column = static_cast<QVBoxLayout*>(layout());
+    column->setContentsMargins(40, top_margin, 40, 0);
+    column->setSpacing(compact ? 8 : 12);
+    UpdateDetails();
+    constexpr int grip_height = 10;
+    grip->setGeometry(0, height() - grip_height, width(), grip_height);
+    grip->raise();
     QWidget::resizeEvent(event);
     UpdateTitle();
 }

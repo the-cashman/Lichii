@@ -526,6 +526,9 @@ Result FSP_SRV::OpenDataStorageByDataId(OutInterface<IStorage> out_interface,
         LOG_ERROR(Service_FS,
                   "Could not open data storage with title_id={:016X}, storage_id={:02X}", title_id,
                   storage_id);
+        if (FileSys::SystemArchive::GetSystemArchiveName(title_id) != nullptr) {
+            fsc.NoteMissingSystemData(program_id, title_id);
+        }
         R_RETURN(ResultUnknown);
     }
 

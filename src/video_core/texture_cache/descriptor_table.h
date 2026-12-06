@@ -23,6 +23,61 @@ namespace VideoCommon {
 template <typename T, typename Id = u32>
 class DescriptorTable {
 public:
+    struct Snapshot {
+        std::vector<std::pair<u32, u32>> runs;
+        std::vector<T> entries;
+        bool valid{};
+    };
+
+    void CaptureSnapshot(std::span<u32> indices, Snapshot& snapshot) const {
+        std::ranges::sort(indices);
+        const auto duplicates = std::ranges::unique(indices);
+        snapshot.runs.clear();
+        snapshot.entries.clear();
+        snapshot.valid = !invalidated;
+        for (const u32 index : std::span{indices.begin(), duplicates.begin()}) {
+            if (!ContainsIndex(index)) {
+                continue;
+            }
+            if (!HasRead(index)) {
+                snapshot.valid = false;
+                return;
+            }
+            if (!snapshot.runs.empty() &&
+                snapshot.runs.back().first + snapshot.runs.back().second == index) {
+                ++snapshot.runs.back().second;
+            } else {
+                snapshot.runs.emplace_back(index, 1);
+            }
+            snapshot.entries.push_back(descriptors[index]);
+        }
+    }
+
+    template <class MemoryManager>
+    [[nodiscard]] bool MatchesSnapshot(const MemoryManager& gpu_memory,
+                                       const Snapshot& snapshot) const noexcept {
+        if (!snapshot.valid) {
+            return false;
+        }
+        const auto* expected = reinterpret_cast<const u8*>(snapshot.entries.data());
+        for (const auto& [first, count] : snapshot.runs) {
+            GPUVAddr addr = current_gpu_addr + size_t{first} * sizeof(T);
+            for (size_t left = size_t{count} * sizeof(T); left != 0;) {
+                const size_t bytes =
+                    (std::min<size_t>)(left, Core::Memory::LICHII_PAGESIZE -
+                                                 (addr & Core::Memory::LICHII_PAGEMASK));
+                const u8* host = gpu_memory.GetPointer(addr);
+                if (!host || std::memcmp(host, expected, bytes) != 0) {
+                    return false;
+                }
+                addr += bytes;
+                expected += bytes;
+                left -= bytes;
+            }
+        }
+        return true;
+    }
+
     [[nodiscard]] bool Synchronize(GPUVAddr gpu_addr, u32 limit) noexcept {
         bool ret = !(current_gpu_addr == gpu_addr && current_limit == limit);
         if (ret) {
@@ -69,7 +124,7 @@ public:
         } else {
             gpu_memory.ReadBlockUnsafe(gpu_addr, std::addressof(result.first), sizeof(T));
         }
-        if ((read_descriptors[index / 64] & (1ULL << (index % 64))) != 0) {
+        if (HasRead(index)) {
             result.second = result.first != descriptors[index];
         } else {
             read_descriptors[index / 64] |= 1ULL << (index % 64);
@@ -107,6 +162,10 @@ public:
     u64 changes{};
 
 private:
+    [[nodiscard]] bool HasRead(u32 index) const noexcept {
+        return (read_descriptors[index / 64] & (1ULL << (index % 64))) != 0;
+    }
+
     void ClearReadDescriptors() noexcept {
         // Reserved capacity is not addressable. A later limit increase clears its new range.
         const size_t words = (std::min)(read_descriptors.size(), size_t{current_limit} / 64 + 1);

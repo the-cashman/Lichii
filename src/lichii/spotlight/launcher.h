@@ -66,6 +66,9 @@ protected:
 
 private:
     void UpdateChrome();
+    void LayoutHero();
+    int BannerLimit() const;
+    void SetBannerHeight(int height);
     void UpdateSelection(const QModelIndex& game, int count);
     void ShowArt(const QImage& image, const QColor& color);
     struct BackdropScene;

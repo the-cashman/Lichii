@@ -4,11 +4,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "common/common_types.h"
+#include "common/logging.h"
 #include "core/core_timing.h"
 #include "hid_core/frontend/emulated_controller.h"
 #include "hid_core/hid_core.h"
 #include "hid_core/hid_result.h"
 #include "hid_core/hid_util.h"
+#include "hid_core/resources/mouse/jcms.h"
 #include "hid_core/resources/npad/npad.h"
 #include "hid_core/resources/shared_memory_format.h"
 #include "hid_core/resources/six_axis/six_axis.h"
@@ -130,6 +132,21 @@ void SixAxis::OnUpdate(const Core::Timing::CoreTiming& core_timing) {
             case Core::HID::NpadStyleIndex::JoyconDual:
                 set_motion_state(sixaxis_dual_left_state, motion_state[0]);
                 set_motion_state(sixaxis_dual_right_state, motion_state[1]);
+                if (i == 0) {
+                    const u8 placed = hid_core.GetJoycon2SensorsPlaced();
+                    if (placed & 1) {
+                        ApplyJcmsPlacedPose(sixaxis_dual_left_state, JcmsHand::Left);
+                    }
+                    if (placed & 2) {
+                        ApplyJcmsPlacedPose(sixaxis_dual_right_state, JcmsHand::Right);
+                    }
+                    if ((placed & ~logged_placed_pose) != 0) {
+                        LOG_INFO(Service_HID,
+                                 "Six-axis first placed Joy-Con 2 pose: left={}, right={}",
+                                 (placed & 1) != 0, (placed & 2) != 0);
+                        logged_placed_pose |= placed;
+                    }
+                }
                 break;
             case Core::HID::NpadStyleIndex::JoyconLeft:
                 set_motion_state(sixaxis_left_lifo_state, motion_state[0]);

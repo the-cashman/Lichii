@@ -29,9 +29,11 @@ void* SDLGLGetProcAddress(const char* proc_name) {
 
 class SDLGLContext : public Core::Frontend::GraphicsContext {
 public:
-    explicit SDLGLContext(SDL_Window* window_) : window{window_} {
-        context = SDL_GL_CreateContext(window);
-    }
+    /// Takes ownership of a context that SDL_GL_CreateContext created for the window. Makes it
+    /// current and done under make_current_mutex_, which the window owns.
+    explicit SDLGLContext(SDL_Window* window_, SDL_GLContext context_,
+                          std::mutex& make_current_mutex_)
+        : window{window_}, context{context_}, make_current_mutex{make_current_mutex_} {}
 
     ~SDLGLContext() {
         DoneCurrent();
@@ -46,20 +48,34 @@ public:
         if (is_current) {
             return;
         }
-        is_current = SDL_GL_MakeCurrent(window, context) == 0;
+        {
+            std::scoped_lock lock{make_current_mutex};
+            // SDL3 returns true on success, unlike SDL2's 0.
+            is_current = SDL_GL_MakeCurrent(window, context);
+        }
+        // Exit on failure, like CreateSharedContext: callers go on to issue GL calls, and a shader
+        // worker gets its context only here, since CreateSharedContext made it on another thread.
+        if (!is_current) {
+            LOG_CRITICAL(Frontend, "Failed to make an SDL3 GL context current: {}", SDL_GetError());
+            exit(1);
+        }
     }
 
     void DoneCurrent() override {
         if (!is_current) {
             return;
         }
-        SDL_GL_MakeCurrent(window, nullptr);
+        {
+            std::scoped_lock lock{make_current_mutex};
+            SDL_GL_MakeCurrent(window, nullptr);
+        }
         is_current = false;
     }
 
 private:
     SDL_Window* window;
     SDL_GLContext context;
+    std::mutex& make_current_mutex;
     bool is_current = false;
 };
 
@@ -78,7 +94,7 @@ bool EmuWindow_SDL3_GL::SupportsRequiredGLExtensions() {
 }
 
 EmuWindow_SDL3_GL::EmuWindow_SDL3_GL(InputCommon::InputSubsystem* input_subsystem_,
-                                     Core::System& system_, bool fullscreen)
+                                     Core::System& system_, bool fullscreen, int display_index)
     : EmuWindow_SDL3{input_subsystem_, system_} {
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 4);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 6);
@@ -97,10 +113,12 @@ EmuWindow_SDL3_GL::EmuWindow_SDL3_GL(InputCommon::InputSubsystem* input_subsyste
     std::string window_title = fmt::format("{} | {}-{}", Common::g_build_fullname,
                                            Common::g_scm_branch, Common::g_scm_desc);
     render_window =
-        SDL_CreateWindow(window_title.c_str(), Layout::ScreenUndocked::Width,
-                         Layout::ScreenUndocked::Height,
-                         SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE |
-                             SDL_WINDOW_HIGH_PIXEL_DENSITY | Nx2HiddenWindowFlags());
+        CreateRenderWindow(window_title.c_str(),
+                           SDL_WINDOW_OPENGL |
+                               SDL_WINDOW_RESIZABLE |
+                               SDL_WINDOW_HIGH_PIXEL_DENSITY |
+                               Nx2HiddenWindowFlags(),
+                           display_index, fullscreen);
 
     if (render_window == nullptr) {
         LOG_CRITICAL(Frontend, "Failed to create SDL3 window! {}", SDL_GetError());
@@ -117,16 +135,12 @@ EmuWindow_SDL3_GL::EmuWindow_SDL3_GL(InputCommon::InputSubsystem* input_subsyste
     }
 
     window_context = SDL_GL_CreateContext(render_window);
-    core_context = CreateSharedContext();
-
     if (window_context == nullptr) {
         LOG_CRITICAL(Frontend, "Failed to create SDL3 GL context: {}", SDL_GetError());
         exit(1);
     }
-    if (core_context == nullptr) {
-        LOG_CRITICAL(Frontend, "Failed to create shared SDL3 GL context: {}", SDL_GetError());
-        exit(1);
-    }
+
+    core_context = CreateSharedContext();
 
     if (!gladLoadGLLoader(static_cast<GLADloadproc>(SDLGLGetProcAddress))) {
         LOG_CRITICAL(Frontend, "Failed to initialize GL functions! {}", SDL_GetError());
@@ -152,5 +166,28 @@ EmuWindow_SDL3_GL::~EmuWindow_SDL3_GL() {
 }
 
 std::unique_ptr<Core::Frontend::GraphicsContext> EmuWindow_SDL3_GL::CreateSharedContext() const {
-    return std::make_unique<SDLGLContext>(render_window);
+    // With SDL_GL_SHARE_WITH_CURRENT_CONTEXT, SDL shares a new context with the context current on
+    // the calling thread. Make the window's context current for the creation so every shared
+    // context joins its share group, then give the calling thread back the context it had: the
+    // OpenGL renderer creates its shader workers' contexts in the middle of its own setup.
+    // Any failure exits, like the constructor's checks: callers use the returned context without a
+    // null check, and the renderer must not go on in the wrong context or start a worker without
+    // one.
+    std::scoped_lock lock{make_current_mutex};
+    const SDL_GLContext previous_context = SDL_GL_GetCurrentContext();
+    if (!SDL_GL_MakeCurrent(render_window, window_context)) {
+        LOG_CRITICAL(Frontend, "Failed to make the window's GL context current: {}",
+                     SDL_GetError());
+        exit(1);
+    }
+    const SDL_GLContext context = SDL_GL_CreateContext(render_window);
+    if (context == nullptr) {
+        LOG_CRITICAL(Frontend, "Failed to create shared SDL3 GL context: {}", SDL_GetError());
+        exit(1);
+    }
+    if (!SDL_GL_MakeCurrent(render_window, previous_context)) {
+        LOG_CRITICAL(Frontend, "Failed to restore the GL context: {}", SDL_GetError());
+        exit(1);
+    }
+    return std::make_unique<SDLGLContext>(render_window, context, make_current_mutex);
 }

@@ -7,6 +7,8 @@
 #include <QKeyEvent>
 #include <QLabel>
 #include <QPainter>
+#include <QResizeEvent>
+#include <QTimer>
 #include <QVBoxLayout>
 
 #include "lichii/spotlight/theme.h"
@@ -54,14 +56,52 @@ ConfirmDialog::ConfirmDialog(QWidget* parent, const QString& title, const QStrin
 
     auto* center = new QVBoxLayout(this);
     center->addWidget(card, 0, Qt::AlignCenter);
+
+    // Sized before its native window exists: created at Qt's default 100x30 and grown later, a
+    // compositor that keeps the first size shows the card squashed into a strip.
+    if (auto* window = parent ? parent->window() : nullptr) {
+        window->installEventFilter(this);
+    }
+    FitParent();
+}
+
+void ConfirmDialog::FitParent() {
+    auto* window = parentWidget() ? parentWidget()->window() : nullptr;
+    QRect target = window ? window->geometry() : geometry();
+    target.setSize(target.size().expandedTo(minimumSizeHint()));
+    if (geometry() != target) {
+        setGeometry(target);
+    }
+}
+
+bool ConfirmDialog::eventFilter(QObject* watched, QEvent* event) {
+    switch (event->type()) {
+    case QEvent::Move:
+    case QEvent::Resize:
+    case QEvent::Show:
+        if (isVisible()) {
+            FitParent();
+        }
+        break;
+    default:
+        break;
+    }
+    return QDialog::eventFilter(watched, event);
 }
 
 void ConfirmDialog::showEvent(QShowEvent* event) {
-    if (auto* window = parentWidget() ? parentWidget()->window() : nullptr) {
-        setGeometry(window->geometry());
-    }
+    FitParent();
     QDialog::showEvent(event);
     action_button->setFocus(Qt::TabFocusReason);
+}
+
+void ConfirmDialog::resizeEvent(QResizeEvent* event) {
+    QDialog::resizeEvent(event);
+    const QSize minimum = minimumSizeHint();
+    if (event->spontaneous() &&
+        (event->size().width() < minimum.width() || event->size().height() < minimum.height())) {
+        QTimer::singleShot(0, this, &ConfirmDialog::FitParent);
+    }
 }
 
 void ConfirmDialog::paintEvent(QPaintEvent*) {

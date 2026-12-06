@@ -27,9 +27,12 @@ def table_key(index, offset, indirect):
     return (1 << 63) | (indirect << 40) | cbuf_key(index, offset)
 
 
-def environment(stage, cbuf_values=(), pointer_types=()):
+def environment(stage, cbuf_values=(), pointer_types=(), native=True):
     """An environment laid out as GenericEnvironment::Serialize writes it."""
     code = struct.pack("<2Q", 0x123456789ABCDEF0, 0xFEDCBA9876543210)
+    if native:
+        # Shader::Ampere::AppendNativeAddressMap with one offset
+        code += struct.pack("<3Q", 0x50, 1, 0x50414D4E4544454E)
     values = list(cbuf_values) + [(cache_records.READ_PROPERTIES_KEY, READ_PROPERTIES),
                                   (cache_records.NULL_TEXTURE_2D_KEY, 1)]
     out = struct.pack("<6Q", len(code), 1, 0, len(values), len(pointer_types), 0)
@@ -45,8 +48,8 @@ def environment(stage, cbuf_values=(), pointer_types=()):
     return out
 
 
-def compute_payload(shader, cbuf_values=(), pointer_types=()):
-    env = environment(cache_records.STAGE_COMPUTE, cbuf_values, pointer_types)
+def compute_payload(shader, cbuf_values=(), pointer_types=(), native=True):
+    env = environment(cache_records.STAGE_COMPUTE, cbuf_values, pointer_types, native)
     return struct.pack("<I", 1) + env + struct.pack("<QI3I", shader, 0, 64, 1, 1)
 
 
@@ -120,6 +123,17 @@ class CacheRecordsTest(unittest.TestCase):
                           for slot in graphics["unbound"]], [("fragment", "null", False)])
         self.assertEqual(len(self.run_tool("dump", path, "--shader", f"{FOLIAGE:016X}")), 1)
         self.assertEqual(len(self.run_tool("dump", path, "--unbound")), 4)
+
+    def test_maxwell_compute_null_slots_are_not_rebuilt(self):
+        null = [(cbuf_key(0, 0x20), 0), (cbuf_key(0, 0x24), 0)]
+        path = self.write("switch1.bin", log(
+            record(3, 1, compute_payload(TERRAIN, null, [(cbuf_key(0, 0x20), 0)], native=False)),
+            record(3, 2, compute_payload(TERRAIN + 1, null, [(cbuf_key(0, 0x20), 0)])),
+        ))
+        records = {record["shaders"][0]: record for record in self.run_tool("dump", path)}
+        rebuilt = {shader: [(slot["kind"], slot["rebuilt"]) for slot in record["unbound"]]
+                   for shader, record in records.items()}
+        self.assertEqual(rebuilt, {f"{TERRAIN:016x}": [("null", False)], f"{TERRAIN + 1:016x}": [("null", True)]})
 
     def test_later_records_and_tombstones_win(self):
         path = self.write("log.bin", log(

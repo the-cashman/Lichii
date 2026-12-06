@@ -352,7 +352,7 @@ def run_steps(emulator, steps, run_dir, measure_s=60, sleep=time.sleep):
 def port_open(address):
     host, _, port = address.rpartition(":")
     try:
-        with socket.create_connection((host or "127.0.0.1", int(port)), timeout=1):
+        with socket.create_connection((host.strip("[]") or "127.0.0.1", int(port)), timeout=1):
             return True
     except OSError:
         return False

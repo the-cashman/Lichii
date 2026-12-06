@@ -20,13 +20,22 @@ namespace AudioCore::Sink {
 
 namespace {
 
-/// Takes one reference on SDL's audio subsystem. SDL counts them: audio stays up until every
-/// SDL_InitSubSystem(SDL_INIT_AUDIO) has had its SDL_QuitSubSystem. Taken even when audio is up
-/// already: another user that started it first (RenHDrum's DualSense audio) quits its own
-/// reference when its pad goes away, which must not shut down the sink's streams. Returns whether
-/// the reference was taken; the caller gives it back with ReleaseAudio().
+/// Takes the sink's reference on SDL's audio subsystem the first time it is called, and returns
+/// whether the sink holds it. SDL counts references: audio stays up until every
+/// SDL_InitSubSystem(SDL_INIT_AUDIO) has had its SDL_QuitSubSystem. The reference is taken even
+/// when audio is up already: another user that started it first (RenHDrum's DualSense audio) quits
+/// its own reference when its pad goes away, which must not shut down the sink's streams.
+/// It is held for the rest of the process and never given back: the last SDL_QuitSubSystem runs
+/// SDL_QuitAudio, which frees state that SDL_PumpEvents (SDL_UpdateAudio) reads on the thread that
+/// pumps SDL events, without a lock this code could take. Sinks come and go on the emulation
+/// thread with every game, so a reference given back with the sink could end SDL audio under that
+/// thread.
 [[nodiscard]] bool AcquireAudio() {
     std::scoped_lock lock{Common::SdlAudioMutex()};
+    static bool held = false;
+    if (held) {
+        return true;
+    }
     const bool first = !SDL_WasInit(SDL_INIT_AUDIO);
     if (first) {
         // See https://github.com/PCSX2/pcsx2/pull/12312
@@ -52,13 +61,8 @@ namespace {
         return false;
     }
     LOG_INFO(Audio_Sink, "SDL audio driver: {}", SDL_GetCurrentAudioDriver());
+    held = true;
     return true;
-}
-
-/// Gives back a reference taken by AcquireAudio().
-void ReleaseAudio() {
-    std::scoped_lock lock{Common::SdlAudioMutex()};
-    SDL_QuitSubSystem(SDL_INIT_AUDIO);
 }
 
 SDL_AudioDeviceID FindAudioDeviceByName(const std::string& device_name, bool capture) {
@@ -257,8 +261,8 @@ private:
 };
 
 /// Configure the selected device name for both playback and capture streams.
-SDLSink::SDLSink(std::string_view target_device_name) : audio_reference{AcquireAudio()} {
-    if (audio_reference) {
+SDLSink::SDLSink(std::string_view target_device_name) {
+    if (AcquireAudio()) {
         if (target_device_name != auto_device_name && !target_device_name.empty()) {
             output_device = target_device_name;
             input_device = target_device_name;
@@ -269,13 +273,7 @@ SDLSink::SDLSink(std::string_view target_device_name) : audio_reference{AcquireA
     }
 }
 
-SDLSink::~SDLSink() {
-    // The streams go before the reference that keeps SDL audio up for them.
-    sink_streams.clear();
-    if (audio_reference) {
-        ReleaseAudio();
-    }
-}
+SDLSink::~SDLSink() = default;
 
 SinkStream* SDLSink::AcquireSinkStream(Core::System& system, u32 system_channels_,
                                        const std::string&, StreamType type) {
@@ -321,9 +319,6 @@ std::vector<std::string> ListSDLSinkDevices(bool capture) {
     if (!AcquireAudio()) {
         return {}; // no devices
     }
-    SCOPE_EXIT {
-        ReleaseAudio();
-    };
 
     std::vector<std::string> device_list;
     int device_count = 0;

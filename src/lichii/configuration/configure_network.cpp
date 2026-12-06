@@ -66,9 +66,8 @@ QString ConfigureNetwork::OnlineRefusal(const std::string& reason) {
         .arg(QString::fromStdString(reason));
 }
 
-ConfigureNetwork::ConfigureNetwork(const Core::System& system_, QWidget* parent, bool per_game_)
-    : QWidget(parent), ui(std::make_unique<Ui::ConfigureNetwork>()), system{system_},
-      per_game{per_game_} {
+ConfigureNetwork::ConfigureNetwork(const Core::System& system_, QWidget* parent)
+    : QWidget(parent), ui(std::make_unique<Ui::ConfigureNetwork>()), system{system_} {
     ui->setupUi(this);
     ui->nextendo_status->setTextFormat(Qt::PlainText);
     ui->nextendo_status->setTextInteractionFlags(Qt::TextSelectableByMouse);
@@ -80,14 +79,9 @@ ConfigureNetwork::ConfigureNetwork(const Core::System& system_, QWidget* parent,
         network_interface_missing.clear();
     });
 
-    ui->nextendo_group->setVisible(!per_game);
-    // Global settings: per-game configuration doesn't offer them.
-    ui->redirect_group->setVisible(!per_game);
-    if (!per_game) {
-        RenewNextendoToken();
-        if (!ui->nextendo_friends->isHidden()) {
-            RunFriendsRequest(Common::Nextendo::RefreshFriends);
-        }
+    RenewNextendoToken();
+    if (!ui->nextendo_friends->isHidden()) {
+        RunFriendsRequest(Common::Nextendo::RefreshFriends);
     }
 
     connect(ui->nextendo_profile, &QComboBox::currentIndexChanged, this,
@@ -149,28 +143,29 @@ void ConfigureNetwork::ApplyConfiguration() {
     }
     Settings::values.airplane_mode = ui->airplane_mode->isChecked();
     Settings::values.lan_play = ui->lan_play->isChecked();
-    if (!per_game) {
-        if (!system.IsPoweredOn()) {
-            Settings::values.nextendo_enabled = ui->nextendo_enabled->isChecked();
-        }
-        Settings::values.nextendo_sync_profile = ui->nextendo_sync_profile->isChecked();
-        Settings::values.nextendo_client_id = NextendoClientId(ui->nextendo_client_id->text());
-        Settings::values.online_service_redirect = ui->online_service_redirect->isChecked();
-        Settings::values.online_redirect_hosts = ui->redirect_hosts->text().trimmed().toStdString();
-        Settings::values.online_redirect_server =
-            ui->redirect_server->text().trimmed().toStdString();
-        Settings::values.online_redirect_ca = ui->redirect_ca->text().trimmed().toStdString();
-        Settings::values.online_redirect_loopback_only = ui->redirect_loopback_only->isChecked();
+    if (!system.IsPoweredOn()) {
+        Settings::values.nextendo_enabled = ui->nextendo_enabled->isChecked();
     }
+    Settings::values.nextendo_sync_profile = ui->nextendo_sync_profile->isChecked();
+    Settings::values.nextendo_client_id = NextendoClientId(ui->nextendo_client_id->text());
+    Settings::values.online_service_redirect = ui->online_service_redirect->isChecked();
+    Settings::values.online_redirect_hosts = ui->redirect_hosts->text().trimmed().toStdString();
+    Settings::values.online_redirect_server = ui->redirect_server->text().trimmed().toStdString();
+    Settings::values.online_redirect_ca = ui->redirect_ca->text().trimmed().toStdString();
+    Settings::values.online_redirect_loopback_only = ui->redirect_loopback_only->isChecked();
 }
 
 void ConfigureNetwork::showEvent(QShowEvent* event) {
+    RefreshNextendoProfiles();
+    QWidget::showEvent(event);
+}
+
+void ConfigureNetwork::RefreshNextendoProfiles() {
     const Common::UUID shown = NextendoProfile();
     ShowNextendoProfiles();
-    if (!per_game && NextendoProfile() != shown) {
+    if (NextendoProfile() != shown) {
         SwitchNextendoProfile();
     }
-    QWidget::showEvent(event);
 }
 
 void ConfigureNetwork::changeEvent(QEvent* event) {
@@ -427,7 +422,6 @@ void ConfigureNetwork::UpdateNextendoStatus(const QString& error, bool signed_in
                account->social_unavailable || !Common::Nextendo::HasSocialScopes(*account)) {
         tone = NextendoTone::Warning;
     }
-    SetNextendoStatus(status, tone);
     ui->nextendo_sync_profile->setEnabled(account && ui->nextendo_enabled->isChecked());
     const bool friends =
         account && Common::Nextendo::HasSocialScopes(*account) && ui->nextendo_enabled->isChecked();
@@ -435,6 +429,7 @@ void ConfigureNetwork::UpdateNextendoStatus(const QString& error, bool signed_in
     if (friends) {
         ShowNextendoFriends();
     }
+    SetNextendoStatus(status, tone);
 }
 
 void ConfigureNetwork::ShowNextendoFriends() {

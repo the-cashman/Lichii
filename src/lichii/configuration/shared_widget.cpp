@@ -7,6 +7,9 @@
 
 #include <functional>
 #include <limits>
+#include <memory>
+#include <optional>
+#include <string>
 #include <typeindex>
 #include <typeinfo>
 #include <utility>
@@ -196,13 +199,27 @@ QWidget* Widget::CreateCombobox(std::function<std::string()>& serializer,
     };
 
     const u32 setting_value = std::strtoul(setting.ToString().c_str(), nullptr, 0);
-    combobox->setCurrentIndex(find_index(setting_value));
+    int index = find_index(setting_value);
+    // A value no longer offered (CPU accuracy Debugging, the Null renderer) shows the default and
+    // is saved as it was until the player picks or restores another.
+    auto kept_value = std::make_shared<std::optional<std::string>>();
+    if (index == -1) {
+        index = find_index(std::strtoul(setting.DefaultToString().c_str(), nullptr, 0));
+        *kept_value = setting.ToString();
+        combobox->connect(combobox, QOverload<int>::of(&QComboBox::activated),
+                          [kept_value] { kept_value->reset(); });
+    }
+    combobox->setCurrentIndex(index);
 
-    serializer = [this]() {
+    serializer = [this, kept_value]() {
+        if (kept_value->has_value()) {
+            return **kept_value;
+        }
         return std::to_string(combobox->currentData().toUInt());
     };
 
-    restore_func = [this, find_index]() {
+    restore_func = [this, find_index, kept_value]() {
+        kept_value->reset();
         const u32 global_value = std::strtoul(RelevantDefault(setting).c_str(), nullptr, 0);
         combobox->setCurrentIndex(find_index(global_value));
     };

@@ -18,6 +18,7 @@
 #include <openssl/evp.h>
 
 #include "common/cpu_features.h"
+#include "common/fs/file.h"
 #include "common/scope_exit.h"
 #include "core/core.h"
 #include "core/file_sys/common_funcs.h"
@@ -1069,6 +1070,66 @@ TEST_CASE("NUP extract refuses to overwrite", "[nup]") {
             FileSys::Nup::ExtractResult::IoError);
     REQUIRE(!error.empty());
 }
+
+TEST_CASE("NUP saves metadata with a library DLC entry still open", "[nup][nup-save]") {
+    TempDir t;
+    const auto root = t.path / "Game";
+    MakeDump(root);
+    const auto archive = t.path / "Game.nup";
+    FileSys::Nup::PackOptions options;
+    options.raw_threshold = 0;
+    options.metadata.title_name = "Before";
+    REQUIRE(FileSys::Nup::PackDump(root, archive, options) == FileSys::Nup::PackResult::Success);
+
+    const auto path = Common::FS::PathToUTF8String(archive);
+    FileSys::RealVfsFilesystem vfs;
+    FileSys::ManualContentProvider provider;
+    REQUIRE(provider.AddEntriesFromContainer(vfs.OpenFile(path), true, TitleId));
+    const auto addon = provider.GetEntry(TitleId + 0x1001, FileSys::ContentRecordType::Data);
+    REQUIRE(addon != nullptr);
+    const auto romfs = FileSys::ExtractRomFS(addon->GetRomFS());
+    REQUIRE(romfs != nullptr);
+    const auto member = romfs->GetFile("addon.bin");
+    REQUIRE(member != nullptr);
+    CHECK(Read(member) == "addon data");
+
+    FileSys::Nup::MetadataEdit edit;
+    edit.title_name = "After, with more metadata than before";
+    std::string error;
+    const auto result = FileSys::Nup::EditNupMetadata(archive, edit, &error, nullptr, {}, &vfs);
+    INFO(error);
+    REQUIRE(result == FileSys::Nup::EditResult::Success);
+
+    const NupContainer edited{vfs.OpenFile(path)};
+    REQUIRE(edited.GetStatus() == Loader::ResultStatus::Success);
+    CHECK(edited.GetPackages().front().title_name == *edit.title_name);
+    CHECK(Read(member) == "addon data");
+    CHECK(std::distance(fs::directory_iterator(t.path), fs::directory_iterator{}) == 2);
+}
+
+#ifdef _WIN32
+TEST_CASE("NUP leaves the original intact when an external reader denies replacement",
+          "[nup][nup-save]") {
+    TempDir t;
+    const auto root = t.path / "Game";
+    MakeDump(root);
+    const auto archive = t.path / "Game.nup";
+    REQUIRE(FileSys::Nup::PackDump(root, archive, {}) == FileSys::Nup::PackResult::Success);
+    const auto before = ReadAll(archive);
+    const Common::FS::IOFile lock{archive, Common::FS::FileAccessMode::Read,
+                                  Common::FS::FileType::BinaryFile,
+                                  Common::FS::FileShareFlag::ShareReadOnly};
+    REQUIRE(lock.IsOpen());
+
+    FileSys::Nup::MetadataEdit edit;
+    edit.title_name = "After";
+    std::string error;
+    CHECK(FileSys::Nup::EditNupMetadata(archive, edit, &error) == FileSys::Nup::EditResult::IoError);
+    CHECK(error.starts_with("cannot replace archive: "));
+    CHECK(ReadAll(archive) == before);
+    CHECK(std::distance(fs::directory_iterator(t.path), fs::directory_iterator{}) == 2);
+}
+#endif
 
 TEST_CASE("NUP edits default-language metadata in place", "[nup]") {
     TempDir t;

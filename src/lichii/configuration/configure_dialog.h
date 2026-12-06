@@ -14,6 +14,10 @@
 #include "qt_common/config/uisettings.h"
 #include "qt_common/util/vk.h"
 
+#ifdef Q_OS_WIN
+#include "lichii/spotlight/top_bar.h"
+#endif
+
 namespace Core {
 class System;
 }
@@ -103,6 +107,12 @@ signals:
 private:
     void changeEvent(QEvent* event) override;
     void reject() override;
+#ifdef Q_OS_WIN
+    bool event(QEvent* event) override;
+    bool nativeEvent(const QByteArray& event_type, void* message, qintptr* result) override;
+
+    Spotlight::WindowsWindowFrame window_frame;
+#endif
     struct PresetSources {
         QComboBox* resolution = nullptr;
         QComboBox* filter = nullptr;
@@ -114,13 +124,13 @@ private:
     };
 
     void BuildSettings();
-    void BuildGeneral(int general, int library, int controls);
-    void BuildLibrary(int library);
+    void SetupGraphics(int graphics);
+    void SetupControls(int controls);
+    void BuildGeneral(int general, int controls);
     void BuildGraphics(int graphics);
-    void BuildControls(int category, int shortcuts);
-    void BuildShortcuts(int shortcuts);
+    void BuildControls(int category);
+    void BuildShortcuts(int general);
     void BuildSystem(int system_page);
-    void BuildProfiles(int profiles);
     void RebuildProfiles();
     void EnsureInput();
     void AddSettingRow(QVBoxLayout* group, QWidget* page, const Settings::BasicSetting& setting,
@@ -150,6 +160,9 @@ private:
     QAbstractButton* add_profile = nullptr;
     bool input_initialized = false;
     QList<int> vibration_strength;
+    /// Sliders moved (by the player, or by the Vibration dialog's changes) since the page was
+    /// built or last applied: only these are written.
+    QList<bool> vibration_touched;
     std::unique_ptr<ConfigurationShared::Builder> builder;
 
     template <typename T>
@@ -160,6 +173,7 @@ private:
         T* get() {
             if (!tab) {
                 tab = std::exchange(make, {})();
+                tab->hide();
             }
             return tab.get();
         }
@@ -198,6 +212,7 @@ private:
     Spotlight::ToggleSwitch* start_fullscreen = nullptr;
     QSlider* background_tone = nullptr;
     QVector<UISettings::GameDir> game_dirs;
+    Spotlight::ToggleSwitch* scan_game_folders = nullptr;
     QVBoxLayout* folders_layout = nullptr;
     QLabel* folder_summary = nullptr;
     bool game_dirs_changed = false;

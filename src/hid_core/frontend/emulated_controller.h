@@ -37,7 +37,11 @@ using ButtonDevices =
     std::array<std::unique_ptr<Common::Input::InputDevice>, Settings::NativeButton::NumButtons>;
 using StickDevices =
     std::array<std::unique_ptr<Common::Input::InputDevice>, Settings::NativeAnalog::NumAnalogs>;
+// Motion and output devices are also called from HID service and core timing threads while the
+// frontend replaces them (EmulatedController::LoadDevices), so they are shared (device_mutex).
 using ControllerMotionDevices =
+    std::array<std::shared_ptr<Common::Input::InputDevice>, Settings::NativeMotion::NumMotions>;
+using VirtualMotionDevices =
     std::array<std::unique_ptr<Common::Input::InputDevice>, Settings::NativeMotion::NumMotions>;
 using TriggerDevices =
     std::array<std::unique_ptr<Common::Input::InputDevice>, Settings::NativeTrigger::NumTriggers>;
@@ -51,7 +55,7 @@ using RingAnalogDevices =
     std::array<std::unique_ptr<Common::Input::InputDevice>, max_emulated_controllers>;
 using NfcDevices =
     std::array<std::unique_ptr<Common::Input::InputDevice>, max_emulated_controllers>;
-using OutputDevices = std::array<std::unique_ptr<Common::Input::OutputDevice>, output_devices_size>;
+using OutputDevices = std::array<std::shared_ptr<Common::Input::OutputDevice>, output_devices_size>;
 
 using ButtonParams = std::array<Common::ParamPackage, Settings::NativeButton::NumButtons>;
 using StickParams = std::array<Common::ParamPackage, Settings::NativeAnalog::NumAnalogs>;
@@ -491,8 +495,23 @@ public:
     void StatusUpdate();
 
 private:
+    /// ReloadInput with load_mutex already held
+    void ReloadInputLocked();
+
     /// creates input devices from params
     void LoadDevices();
+
+    /// The motion device at `index` and the output devices, for a call from any thread. The call
+    /// is made outside device_mutex: the callbacks it can reach take other locks.
+    std::shared_ptr<Common::Input::InputDevice> LoadMotionDevice(std::size_t index) const;
+    OutputDevices LoadOutputDevices() const;
+    /// Whether a copy from LoadOutputDevices holds loaded devices (not an unloaded controller's).
+    static bool AllLoaded(const OutputDevices& outputs);
+
+    /// Swaps in new motion and output devices (empty ones to unload) under device_mutex, then
+    /// destroys the old ones on this thread once no other thread is still calling them. Only
+    /// with load_mutex held.
+    void ReplaceSharedDevices(ControllerMotionDevices&& motion, OutputDevices&& output);
 
     /// Set the params for TAS devices
     void LoadTASParams();
@@ -630,6 +649,14 @@ private:
 
     ButtonDevices button_devices;
     StickDevices stick_devices;
+    /// Serialises the threads that load or unload devices (the UI thread, the HID service at
+    /// start, Android's input thread), which use the device and param arrays directly. Taken
+    /// before any other lock of the controller or of an input engine. A controller callback must
+    /// not load input: it would wait on this lock while its own loader holds it.
+    std::mutex load_mutex;
+    /// Guards which devices motion_devices and output_devices hold (not the devices' state), for
+    /// the threads that call them. Never held while a device is called or destroyed.
+    mutable std::mutex device_mutex;
     ControllerMotionDevices motion_devices;
     TriggerDevices trigger_devices;
     BatteryDevices battery_devices;
@@ -651,7 +678,7 @@ private:
     ControllerMotionParams virtual_motion_params;
     ButtonDevices virtual_button_devices;
     StickDevices virtual_stick_devices;
-    ControllerMotionDevices virtual_motion_devices;
+    VirtualMotionDevices virtual_motion_devices;
 
     std::optional<InjectedInput> Injected() const;
 

@@ -8,6 +8,8 @@ add_executable(nup_dialog_tests
     ../../lichii/nup_dialogs.h
     ../../lichii/util/icon_search.cpp
     ../../lichii/util/icon_search.h
+    ../../lichii/util/steamgriddb.cpp
+    ../../lichii/util/steamgriddb.h
     ../../lichii/spotlight/dialog.cpp
     ../../lichii/spotlight/menu.cpp
     ../../lichii/spotlight/notice.cpp

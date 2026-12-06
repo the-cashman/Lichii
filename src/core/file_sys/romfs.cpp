@@ -161,9 +161,13 @@ VirtualDir ExtractRomFS(VirtualFile file) {
     }
 
     ctx.file = file;
+    // The directory and file tables are read into memory whole. A RomFS inside an NCA is a range
+    // whose size comes from the NCA's header and can claim more than the NCA holds, so the tables
+    // are read only as far as the bytes arrive.
     ctx.directory_meta =
-        file->ReadBytes(ctx.header.directory_meta.size, ctx.header.directory_meta.offset);
-    ctx.file_meta = file->ReadBytes(ctx.header.file_meta.size, ctx.header.file_meta.offset);
+        ReadDeliveredBytes(*file, ctx.header.directory_meta.size, ctx.header.directory_meta.offset);
+    ctx.file_meta =
+        ReadDeliveredBytes(*file, ctx.header.file_meta.size, ctx.header.file_meta.offset);
     if (ctx.directory_meta.size() != ctx.header.directory_meta.size ||
         ctx.file_meta.size() != ctx.header.file_meta.size) {
         LOG_ERROR(Loader, "RomFS directory or file table runs past the end of the file");

@@ -28,6 +28,7 @@
 #include "lichii/spotlight/widgets.h"
 
 #ifdef _WIN32
+#include <QAbstractNativeEventFilter>
 #include <QOperatingSystemVersion>
 #include <qt_windows.h>
 #endif
@@ -758,12 +759,35 @@ private:
 // square. A per-pixel translucent window would smooth the edge, but the main window hosts the
 // game's Vulkan surface and would repaint through UpdateLayeredWindow, so this sets a window
 // region, in window coordinates, which also holds for the main window's native frame. A region has
-// hard edges; FrameEdges' antialiased outline runs along it.
-class NativeWindowCorners final : public QObject {
+// hard edges; FrameEdges' antialiased outline runs along it. The region follows the native window
+// rect, which changes without a Qt resize when the caption is removed after creation or when a
+// maximized window is restored.
+class NativeWindowCorners final : public QObject, public QAbstractNativeEventFilter {
 public:
     explicit NativeWindowCorners(QWidget* window_) : QObject(window_), window(window_) {
         window->installEventFilter(this);
+        qApp->installNativeEventFilter(this);
         Update();
+    }
+
+    ~NativeWindowCorners() override {
+        qApp->removeNativeEventFilter(this);
+    }
+
+    bool nativeEventFilter(const QByteArray& event_type, void* message, qintptr*) override {
+        if (event_type != QByteArrayLiteral("windows_generic_MSG")) {
+            return false;
+        }
+        const auto& msg = *static_cast<const MSG*>(message);
+        if (msg.message != WM_WINDOWPOSCHANGED || msg.hwnd == nullptr ||
+            msg.hwnd != reinterpret_cast<HWND>(window->internalWinId())) {
+            return false;
+        }
+        const auto flags = reinterpret_cast<const WINDOWPOS*>(msg.lParam)->flags;
+        if (!(flags & SWP_NOSIZE) || (flags & (SWP_FRAMECHANGED | SWP_SHOWWINDOW))) {
+            Update();
+        }
+        return false;
     }
 
 protected:
@@ -805,7 +829,7 @@ private:
     void Update() {
         const auto hwnd = reinterpret_cast<HWND>(window->internalWinId());
         RECT bounds{};
-        if (hwnd == nullptr || IsIconic(hwnd) || !GetWindowRect(hwnd, &bounds)) {
+        if (updating || hwnd == nullptr || IsIconic(hwnd) || !GetWindowRect(hwnd, &bounds)) {
             return;
         }
         const bool square = IsZoomed(hwnd) || window->isFullScreen() ||
@@ -826,8 +850,12 @@ private:
         if (!square && region == nullptr) {
             return;
         }
-        // The system owns the region once it is set.
-        if (!SetWindowRgn(hwnd, region, TRUE)) {
+        // The system owns the region once it is set. Setting it repositions the window, which
+        // comes back here through WM_WINDOWPOSCHANGED.
+        updating = true;
+        const bool set = SetWindowRgn(hwnd, region, TRUE);
+        updating = false;
+        if (!set) {
             if (region != nullptr) {
                 DeleteObject(region);
             }
@@ -843,6 +871,7 @@ private:
     HWND shaped_window = nullptr;
     QSize shaped_size;
     int shaped_diameter = -1;
+    bool updating = false;
 };
 #endif
 

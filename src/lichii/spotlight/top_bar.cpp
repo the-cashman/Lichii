@@ -40,14 +40,35 @@ bool ClientFrame() {
 #endif
 }
 
+void UseClientFrame(QWidget* window) {
+#ifdef Q_OS_WIN
+    if (ClientFrame()) {
+        window->setWindowFlags(window->windowFlags() | Qt::WindowMinMaxButtonsHint);
+        RoundWindowCorners(window);
+    }
+#else
+    window->setWindowFlag(Qt::FramelessWindowHint, ClientFrame());
+#endif
+}
+
 namespace {
 
+// The states showNormal() and showMaximized() set, without showing the window again: a visible
+// QDialog runs the whole show path again, which puts the native window back at its old normal size
+// in the maximized position and replays the fade-in.
 void ToggleMaximized(QWidget* window) {
-    if (window->isMaximized()) {
-        window->showNormal();
-    } else {
-        window->showMaximized();
+    const auto state = window->windowState() & ~(Qt::WindowMinimized | Qt::WindowFullScreen);
+    window->setWindowState(window->isMaximized() ? state & ~Qt::WindowMaximized
+                                                 : state | Qt::WindowMaximized);
+}
+
+// A modal window has no taskbar button of its own to come back from, so it minimizes the window
+// it blocks, which hides it along with that window and shows both again on restore.
+void Minimize(QWidget* window) {
+    while (window->isModal() && window->parentWidget() != nullptr) {
+        window = window->parentWidget()->window();
     }
+    window->setWindowState(window->windowState() | Qt::WindowMinimized);
 }
 
 } // namespace
@@ -65,7 +86,7 @@ public:
         connect(this, &QAbstractButton::clicked, this, [this] {
             switch (kind) {
             case Kind::Minimize:
-                window()->showMinimized();
+                Minimize(window());
                 break;
             case Kind::Maximize:
                 ToggleMaximized(window());
@@ -374,6 +395,14 @@ bool WindowsWindowFrame::HandleMessage(QWidget& window, void* message, qintptr* 
         break;
     }
     return false;
+}
+
+void WindowsWindowFrame::HandleEvent(QWidget& window, QEvent* event) {
+    if (event->type() == QEvent::WinIdChange && window.internalWinId() &&
+        !window.windowFlags().testFlag(Qt::FramelessWindowHint)) {
+        SetWindowPos(reinterpret_cast<HWND>(window.internalWinId()), nullptr, 0, 0, 0, 0,
+                     SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
 }
 
 void WindowsWindowFrame::ScheduleGeometrySync(QWidget& window) {

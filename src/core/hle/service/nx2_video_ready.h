@@ -26,6 +26,11 @@ struct Nx2VideoReadyState {
         }
     }
 
+    bool IsRunning() {
+        std::scoped_lock lk{mutex};
+        return running;
+    }
+
     std::mutex mutex;
     Kernel::KEvent* event{};
     std::atomic<bool> room{true};

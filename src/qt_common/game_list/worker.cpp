@@ -222,6 +222,11 @@ Scan::Row MakeRow(const QString& path, const std::string& name, u64 size,
             return FormatPatchNameVersions(patch, loader, loader.IsRomFSUpdatable());
         });
 
+    auto switch2 = loader.ReadSwitch2ProgramId(program_id);
+    if (loader.BootsInstalledUpdate()) {
+        switch2 = patch.GetSwitch2ProgramId(switch2);
+    }
+
     std::string version;
     // An NX tree snapshot, like a NUP, is already the updated game: no patch manager update.
     if ((file_type == Loader::FileType::NUP ||
@@ -241,7 +246,7 @@ Scan::Row MakeRow(const QString& path, const std::string& name, u64 size,
         .icon = QByteArray{reinterpret_cast<const char*>(icon.data()), qsizetype(icon.size())},
         .program_id = program_id,
         .size = size,
-        .switch2 = loader.ReadSwitch2ProgramId(program_id).has_value(),
+        .switch2 = switch2.has_value(),
     };
 }
 

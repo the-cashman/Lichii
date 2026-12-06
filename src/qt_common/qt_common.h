@@ -42,9 +42,6 @@ void Init(QWidget* root);
 void SetupContentProviders();
 void SetupHID();
 
-const QString tr(const char* str);
-const QString tr(const std::string& str);
-
 // TODO: Find a better place for these
 
 /// Convert a size in bytes into a readable format (KiB, MiB, etc.)

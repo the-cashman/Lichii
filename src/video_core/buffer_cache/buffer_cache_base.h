@@ -61,6 +61,21 @@ namespace VideoCommon {
 
 using BufferId = Common::SlotId;
 
+struct Nx2ListCopyStamp {
+    u64 chunk{};
+    bool* superseded{};
+};
+
+template <typename Handle>
+struct Nx2ListPageCopy {
+    Handle src;
+    Handle dst;
+    BufferCopy region;
+    Nx2ListCopyStamp* stamp;
+    bool replaces;
+    bool superseded{};
+};
+
 using VideoCore::Surface::PixelFormat;
 using namespace Common::Literals;
 
@@ -477,7 +492,7 @@ public:
         }
     }
     /// True when it recorded copies, which the GPU completes at `tick` (the caller submits).
-    bool Nx2CopyListPages(u64 tick);
+    bool Nx2CopyListPages(u64 tick, bool batch_compute = false);
     /// The same for the command list pages draws wrote, once a submission passed without a
     /// new write to them (a culling pass's draws each write one record): their lists then wait
     /// for the copy's tick instead of everything the GPU was given since.
@@ -1605,6 +1620,7 @@ private:
         /// write (Nx2ReadListCopy).
         bool draw_written{};
         std::optional<Nx2Staging> copy;
+        Nx2ListCopyStamp record;
     };
     std::mutex nx2_list_mutex; ///< nx2_list_pages: the split's front reads the copies
     std::unordered_map<DAddr, Nx2ListPage> nx2_list_pages;

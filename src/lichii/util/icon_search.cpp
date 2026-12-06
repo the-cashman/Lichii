@@ -42,11 +42,13 @@
 #include "common/httplib.h"
 #include "common/logging.h"
 #include "common/net/ca_store.h"
+#include "common/scm_rev.h"
 #include "common/string_util.h"
 #include "lichii/game/artwork_image.h"
 #include "lichii/spotlight/dialog.h"
 #include "lichii/spotlight/theme.h"
 #include "lichii/spotlight/widgets.h"
+#include "lichii/util/steamgriddb.h"
 #include "qt_common/config/uisettings.h"
 
 namespace {
@@ -160,7 +162,6 @@ constexpr std::chrono::seconds PrimarySourceDeadline{5};
 constexpr std::chrono::milliseconds ConnectTimeout{5000};
 constexpr std::chrono::milliseconds ReadTimeout{8000};
 constexpr std::string_view IconSiteHost = "https://switchiconshowdown.com";
-constexpr std::string_view SgdbApiBase = "https://www.steamgriddb.com/api/v2";
 
 bool IsAllowedIconHost(std::string_view host) {
     return host == "switchiconshowdown.com" || host == "steamgriddb.com" ||
@@ -177,7 +178,7 @@ struct HttpResult {
 
 // Every request shares one deadline and cancel flag, so a whole search can never run past it.
 HttpResult HttpGet(const std::string& full_url, std::chrono::steady_clock::time_point deadline,
-                   const std::atomic_bool& cancel, const std::string& bearer_token = {}) {
+                   const std::atomic_bool& cancel) {
     using namespace std::chrono;
     HttpResult result;
     if (cancel) {
@@ -211,10 +212,8 @@ HttpResult HttpGet(const std::string& full_url, std::chrono::steady_clock::time_
         client.set_max_timeout(remaining);
         client.set_follow_location(true);
         Common::Net::ConfigureCaStore(client);
-        httplib::Headers headers{{"User-Agent", "Lichii"}};
-        if (!bearer_token.empty()) {
-            headers.emplace("Authorization", "Bearer " + bearer_token);
-        }
+        const httplib::Headers headers{
+            {"User-Agent", fmt::format("Lichii/{}", Common::g_build_version)}};
         // Stops a download in progress as soon as cancel is set, not only at the deadline.
         auto res = client.Get(path, headers, [&cancel](size_t, size_t) { return !cancel.load(); });
         if (!res) {
@@ -295,14 +294,6 @@ std::vector<IconCandidate> ParseSearchResults(const std::string& html) {
         pos = title_end;
     }
     return out;
-}
-
-std::string UrlEncodePathSegment(std::string value) {
-    std::ranges::replace(value, '/', ' ');
-    std::ranges::replace(value, '\\', ' ');
-    auto encoded = UrlEncode(value);
-    boost::replace_all(encoded, "+", "%20");
-    return encoded;
 }
 
 std::vector<std::string> ParseSgdbIconUrls(const std::string& body, bool prefer_resolution = false) {
@@ -488,38 +479,43 @@ IconSearchResult RunIconSearch(const std::string& raw_query, u64 tid, const std:
             return out;
         }
 
-        // Fallback: SteamGridDB, which needs the user's API key.
-        if (api_key.empty()) {
-            out.status = primary == IconSearchStatus::NotFound ? IconSearchStatus::NeedsApiKey
-                                                               : primary;
-            out.error = primary_error;
-            return out;
-        }
+        // Fallback: SteamGridDB, with the user's API key or through the proxy.
         const auto sgdb_get = [&](const std::string& path) {
-            return HttpGet(std::string{SgdbApiBase} + path, deadline, cancel, api_key);
+            return SteamGridDb::Get(path, api_key, deadline, cancel);
         };
-        const auto search = sgdb_get("/search/autocomplete/" + UrlEncodePathSegment(search_name));
-        if (search.status != HttpStatus::Ok) {
-            out.status = to_status(search);
+        const auto sgdb_status = [](const SteamGridDb::Response& res) {
+            switch (res.status) {
+            case SteamGridDb::Status::NotFound:
+                return IconSearchStatus::NotFound;
+            case SteamGridDb::Status::BadApiKey:
+                return IconSearchStatus::BadApiKey;
+            case SteamGridDb::Status::Cancelled:
+                return IconSearchStatus::Cancelled;
+            case SteamGridDb::Status::Timeout:
+            case SteamGridDb::Status::RateLimited:
+                return IconSearchStatus::Timeout;
+            default:
+                return IconSearchStatus::NetworkError;
+            }
+        };
+        const auto search = sgdb_get(SteamGridDb::AutocompletePath(SteamGridDb::SearchTerm(search_name)));
+        if (search.status != SteamGridDb::Status::Ok) {
+            out.status = sgdb_status(search);
             out.error = search.detail;
             return out;
         }
-        const auto parsed = nlohmann::json::parse(search.body, nullptr, false);
-        int game_id = 0;
-        if (!parsed.is_discarded() && parsed.is_object() && parsed.contains("data") &&
-            parsed["data"].is_array() && !parsed["data"].empty() &&
-            parsed["data"][0].is_object() && parsed["data"][0].contains("id") &&
-            parsed["data"][0]["id"].is_number_integer()) {
-            game_id = parsed["data"][0]["id"].get<int>();
-        }
+        const auto matches = SteamGridDb::ParseSearch(search.body);
+        // Switch 2 program IDs start with 04; their titles are often remakes of an older game.
+        const int best = SteamGridDb::BestMatch(matches, search_name, (tid >> 56) == 0x04);
+        const int game_id = best < 0 ? 0 : matches[best].id;
         if (game_id <= 0) {
             out.status = IconSearchStatus::NotFound;
             return out;
         }
         const auto icons =
             sgdb_get(fmt::format("/icons/game/{}?dimensions=256,512&mimes=image/png", game_id));
-        if (icons.status != HttpStatus::Ok) {
-            out.status = to_status(icons);
+        if (icons.status != SteamGridDb::Status::Ok) {
+            out.status = sgdb_status(icons);
             out.error = icons.detail;
             return out;
         }
@@ -561,121 +557,51 @@ IconSearchResult RunIconSearch(const std::string& raw_query, u64 tid, const std:
 
 ArtworkLookupResult LookUpSteamGridDbArtwork(const std::string& title, const std::string& api_key,
                                              const std::atomic_bool& cancel, bool prefer_newest,
-                                             SteamGridDbArt art) {
+                                             SteamGridDbArt art, int game_id) {
     ArtworkLookupResult out;
-    // A trailing "(2026)" is not part of the name SteamGridDB knows; it says which release.
-    std::string search_title = title;
-    int wanted_year = 0;
-    if (const auto open = search_title.rfind('(');
-        open != std::string::npos && open > 0 && search_title.ends_with(')')) {
-        const std::string inner = search_title.substr(open + 1, search_title.size() - open - 2);
-        if (inner.size() == 4 && std::ranges::all_of(inner, [](unsigned char c) {
-                return std::isdigit(c) != 0;
-            })) {
-            wanted_year = std::stoi(inner);
-            search_title.erase(open);
-            while (!search_title.empty() &&
-                   std::isspace(static_cast<unsigned char>(search_title.back()))) {
-                search_title.pop_back();
-            }
-        }
-    }
-    if (title.empty() || search_title.empty() || api_key.empty()) {
+    const std::string search_term = SteamGridDb::SearchTerm(title);
+    if (game_id <= 0 && search_term.empty()) {
         out.status = ArtworkLookupStatus::NotFound;
         return out;
     }
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{30};
-    const auto failed = [&out](const HttpResult& res) {
-        out.status = res.status == HttpStatus::Unauthorized ? ArtworkLookupStatus::BadApiKey
-                     : res.status == HttpStatus::Cancelled  ? ArtworkLookupStatus::Cancelled
-                                                            : ArtworkLookupStatus::NetworkError;
-        out.detail = res.detail;
+    // API answers wait out a rate limit hold; only the image downloads have a deadline.
+    const auto no_deadline = std::chrono::steady_clock::time_point::max();
+    const auto failed = [&out](SteamGridDb::Status status, std::string detail) {
+        switch (status) {
+        case SteamGridDb::Status::BadApiKey:
+            out.status = ArtworkLookupStatus::BadApiKey;
+            break;
+        case SteamGridDb::Status::Cancelled:
+            out.status = ArtworkLookupStatus::Cancelled;
+            break;
+        case SteamGridDb::Status::ProxyUnavailable:
+            out.status = ArtworkLookupStatus::ProxyUnavailable;
+            break;
+        default:
+            out.status = ArtworkLookupStatus::NetworkError;
+            break;
+        }
+        out.detail = std::move(detail);
         return out;
     };
-    const auto sgdb_get = [&](const std::string& path) {
-        return HttpGet(std::string{SgdbApiBase} + path, deadline, cancel, api_key);
-    };
     try {
-        const auto search =
-            sgdb_get("/search/autocomplete/" + UrlEncodePathSegment(search_title));
-        if (search.status != HttpStatus::Ok) {
-            return failed(search);
-        }
-        // The first autocomplete entry is SteamGridDB's best match. Entries with the same name
-        // are other releases of it (an original and its remake); the year picks between them.
-        struct Entry {
-            int id{};
-            std::string name;
-            int year{};
-            s64 release{};
-        };
-        std::vector<Entry> entries;
-        const auto parsed = nlohmann::json::parse(search.body, nullptr, false);
-        if (!parsed.is_discarded() && parsed.is_object() && parsed.contains("data") &&
-            parsed["data"].is_array()) {
-            for (const auto& item : parsed["data"]) {
-                if (!item.is_object() || !item.contains("id") || !item["id"].is_number_integer()) {
-                    continue;
-                }
-                Entry entry{.id = item["id"].get<int>()};
-                if (item.contains("name") && item["name"].is_string()) {
-                    entry.name = item["name"].get<std::string>();
-                }
-                if (item.contains("release_date") && item["release_date"].is_number_integer()) {
-                    entry.release = item["release_date"].get<s64>();
-                    entry.year =
-                        QDateTime::fromSecsSinceEpoch(entry.release).toUTC().date().year();
-                }
-                entries.push_back(std::move(entry));
-            }
-        }
-        const auto simple_name = [](const std::string& name) {
-            std::string out_name;
-            for (const unsigned char c : name) {
-                if (std::isalnum(c)) {
-                    out_name += static_cast<char>(std::tolower(c));
-                }
-            }
-            return out_name;
-        };
-        int game_id = 0;
-        if (!entries.empty()) {
-            const Entry* chosen = &entries.front();
-            const std::string best_name = simple_name(chosen->name);
-            const std::string searched_name = simple_name(search_title);
-            // The year only picks between releases of the game: an entry of that year with
-            // another name is a different game.
-            const Entry* same_name_in_year = nullptr;
-            const Entry* searched_name_in_year = nullptr;
-            if (wanted_year != 0) {
-                for (const auto& entry : entries) {
-                    const std::string name = simple_name(entry.name);
-                    // Names with no ASCII letters or digits (Japanese-only) all match each other.
-                    if (entry.year != wanted_year || name.empty()) {
-                        continue;
-                    }
-                    if (!same_name_in_year && name == best_name) {
-                        same_name_in_year = &entry;
-                    }
-                    if (!searched_name_in_year && name == searched_name) {
-                        searched_name_in_year = &entry;
-                    }
-                }
-            }
-            if (same_name_in_year || searched_name_in_year) {
-                chosen = same_name_in_year ? same_name_in_year : searched_name_in_year;
-            } else if (prefer_newest && !best_name.empty()) {
-                for (const auto& entry : entries) {
-                    if (simple_name(entry.name) == best_name && entry.release > chosen->release) {
-                        chosen = &entry;
-                    }
-                }
-            }
-            game_id = chosen->id;
-        }
         if (game_id <= 0) {
-            out.status = ArtworkLookupStatus::NotFound;
-            return out;
+            const auto search =
+                SteamGridDb::Get(SteamGridDb::AutocompletePath(search_term), api_key, no_deadline, cancel);
+            if (search.status == SteamGridDb::Status::NotFound) {
+                out.status = ArtworkLookupStatus::NotFound;
+                return out;
+            }
+            if (search.status != SteamGridDb::Status::Ok) {
+                return failed(search.status, search.detail);
+            }
+            const auto matches = SteamGridDb::ParseSearch(search.body);
+            const int best = SteamGridDb::BestMatch(matches, title, prefer_newest);
+            if (best < 0) {
+                out.status = ArtworkLookupStatus::NotFound;
+                return out;
+            }
+            game_id = matches[best].id;
         }
         const std::vector<std::string> list_paths =
             art == SteamGridDbArt::Hero
@@ -686,14 +612,21 @@ ArtworkLookupResult LookUpSteamGridDbArtwork(const std::string& title, const std
                                           game_id),
                               fmt::format("/icons/game/{}", game_id)};
         for (const auto& list_path : list_paths) {
-            const auto list = sgdb_get(list_path);
-            if (list.status != HttpStatus::Ok) {
-                return failed(list);
+            const auto list = SteamGridDb::Get(list_path, api_key, no_deadline, cancel);
+            if (list.status == SteamGridDb::Status::NotFound) {
+                continue;
             }
+            if (list.status != SteamGridDb::Status::Ok) {
+                return failed(list.status, list.detail);
+            }
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{30};
             for (const auto& url : ParseSgdbIconUrls(list.body, true)) {
                 const auto image = HttpGet(url, deadline, cancel);
                 if (image.status == HttpStatus::Cancelled || image.status == HttpStatus::Timeout) {
-                    return failed(image);
+                    return failed(image.status == HttpStatus::Cancelled
+                                      ? SteamGridDb::Status::Cancelled
+                                      : SteamGridDb::Status::Timeout,
+                                  image.detail);
                 }
                 QImage decoded;
                 if (image.status == HttpStatus::Ok &&
@@ -860,7 +793,7 @@ int IconSearch::ChooseIcon(const std::vector<std::vector<u8>>& choices) {
     return list->currentItem()->data(Qt::UserRole).toInt();
 }
 
-bool IconSearch::AskForApiKey(bool missing) {
+bool IconSearch::AskForApiKey() {
     Spotlight::Dialog dialog(parent_widget);
     dialog.setWindowTitle(tr("SteamGridDB API Key"));
     dialog.SetIcon(u"key", Spotlight::Color::Accent());
@@ -868,37 +801,14 @@ bool IconSearch::AskForApiKey(bool missing) {
     layout->setContentsMargins(0, 0, 0, 0);
     layout->setSpacing(14);
     layout->addWidget(SecondaryLabel(
-        missing ? tr("No matching icon was found on switchiconshowdown.com. A "
-                     "SteamGridDB API key enables a fallback search.")
-                : tr("SteamGridDB rejected the saved API key."),
-        &dialog));
-    if (UISettings::values.steamgriddb_api_key.GetValue().empty()) {
-        auto* link = new QLabel(
-            QStringLiteral("<a href=\"%1\" style=\"color: #8fb5ff; text-decoration: none\">%2</a>")
-                .arg(QStringLiteral("https://www.steamgriddb.com/profile/preferences/api"),
-                     tr("SteamGridDB API preferences").toHtmlEscaped()),
-            &dialog);
-        link->setFont(Spotlight::Font(13, 600));
-        link->setOpenExternalLinks(true);
-        link->setTextInteractionFlags(Qt::TextBrowserInteraction);
-        link->setToolTip(tr("Create a free key on the SteamGridDB API preferences page."));
-        auto* icon = new QLabel(&dialog);
-        icon->setPixmap(Spotlight::IconPixmap(u"arrow-square-out", 14, Spotlight::Color::Info(),
-                                              dialog.devicePixelRatioF()));
-        auto* row = new QHBoxLayout;
-        row->setSpacing(6);
-        row->addWidget(link);
-        row->addWidget(icon);
-        row->addStretch(1);
-        layout->addLayout(row);
-    }
+        tr("SteamGridDB rejected the saved API key. Clear it to search without a key."), &dialog));
     auto* field = new QVBoxLayout;
     field->setSpacing(8);
     auto* label = SecondaryLabel(tr("API key"), &dialog, 600);
     auto* key_edit = new QLineEdit(
         QString::fromStdString(UISettings::values.steamgriddb_api_key.GetValue()), &dialog);
     key_edit->setEchoMode(QLineEdit::Password);
-    key_edit->setPlaceholderText(tr("API key"));
+    key_edit->setPlaceholderText(tr("Empty: search without a key"));
     key_edit->setFixedHeight(40);
     QFont mono = QFontDatabase::systemFont(QFontDatabase::FixedFont);
     mono.setPixelSize(14);
@@ -908,16 +818,12 @@ bool IconSearch::AskForApiKey(bool missing) {
     field->addWidget(key_edit);
     layout->addLayout(field);
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
-    auto* ok = buttons->button(QDialogButtonBox::Ok);
-    const auto update_ok = [ok, key_edit] { ok->setEnabled(!key_edit->text().trimmed().isEmpty()); };
-    connect(key_edit, &QLineEdit::textChanged, &dialog, update_ok);
-    update_ok();
     connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
     connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
     layout->addSpacing(6);
     layout->addWidget(buttons);
     dialog.setFixedWidth(518);
-    if (dialog.exec() != QDialog::Accepted || key_edit->text().trimmed().isEmpty()) {
+    if (dialog.exec() != QDialog::Accepted) {
         return false;
     }
     UISettings::values.steamgriddb_api_key.SetValue(key_edit->text().trimmed().toStdString());
@@ -959,9 +865,8 @@ void IconSearch::OnFinished() {
         message = tr("No matching icon was found on switchiconshowdown.com or SteamGridDB. Try a "
                      "different game name or choose an icon file.");
         break;
-    case IconSearchStatus::NeedsApiKey:
     case IconSearchStatus::BadApiKey:
-        if (AskForApiKey(result.status == IconSearchStatus::NeedsApiKey)) {
+        if (AskForApiKey()) {
             Start(last_name, last_title_id);
         }
         return;
