@@ -217,7 +217,6 @@ private:
     /// Remembers render target 0 of a draw that can hold Ocarina of Time's tonemapped image.
     void TrackOotTonemappedImage();
     bool TryNx2IndirectReset(bool is_indexed, u32 instance_count);
-    bool MayRunNx2IndirectReset(bool is_indexed, u32 instance_count, bool on_back);
 
     void FlushWork(bool ends_pass = false);
 

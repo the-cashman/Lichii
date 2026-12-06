@@ -974,7 +974,9 @@ void RasterizerVulkan::TickDrawReuse() {
     probe.window_start = now;
 }
 
-bool RasterizerVulkan::MayRunNx2IndirectReset(bool is_indexed, u32 instance_count, bool on_back) {
+// Experimental adaptation of PokeDinner commit 76df4591a747: execute the reset shader's
+// indirect record writes on the host until general GPU-address translation is available.
+bool RasterizerVulkan::TryNx2IndirectReset(bool is_indexed, u32 instance_count) {
     static const bool enabled = [] {
         const char* value = std::getenv("EDEN_NX2_RESETFIX");
         return !value || std::string_view{value} != "0";
@@ -989,34 +991,13 @@ bool RasterizerVulkan::MayRunNx2IndirectReset(bool is_indexed, u32 instance_coun
     const GPUVAddr program =
         (u64{regs.pipelines[1].reserved[0] & 0xff} << 32) | regs.pipelines[1].reserved[1];
     std::array<u32, VideoCommon::NativeIndirectReset::Program.size()> code{};
-    const GPUVAddr address = program + 128;
-    if (!gpu_memory->IsFullyMappedRange(address, sizeof(code))) {
+    if (!gpu_memory->IsFullyMappedRange(program + 128, sizeof(code))) {
         return false;
     }
-    if (on_back) {
-        const auto device_addr = gpu_memory->GpuToCpuAddress(address);
-        if (VideoCommon::GpuSplit::BackHasPendingRender() || !device_addr ||
-            !gpu_memory->IsContinuousRange(address, sizeof(code)) ||
-            Tegra::Nx2MayBeGpuWritten(*device_addr, sizeof(code)) ||
-            buffer_cache_runtime.Nx2Slots().Owes(*device_addr, sizeof(code)) ||
-            texture_cache.page_filter.Any(*device_addr, sizeof(code)) ||
-            query_cache.page_filter.Any(*device_addr, sizeof(code))) {
-            return true;
-        }
-        gpu_memory->ReadBlockUnsafe(address, code.data(), sizeof(code));
-    } else {
-        gpu_memory->ReadBlock(address, code.data(), sizeof(code));
-    }
-    return VideoCommon::NativeIndirectReset::Matches(code);
-}
-
-// Experimental adaptation of PokeDinner commit 76df4591a747: execute the reset shader's
-// indirect record writes on the host until general GPU-address translation is available.
-bool RasterizerVulkan::TryNx2IndirectReset(bool is_indexed, u32 instance_count) {
-    if (!MayRunNx2IndirectReset(is_indexed, instance_count, false)) {
+    gpu_memory->ReadBlock(program + 128, code.data(), sizeof(code));
+    if (!VideoCommon::NativeIndirectReset::Matches(code)) {
         return false;
     }
-    const auto& draw = maxwell3d->draw_manager.draw_state;
     VideoCommon::Nx2FastDraw::Break(VideoCommon::Nx2FastDraw::Reason::IndirectReset);
     FlushWork();
     gpu_memory->FlushCaching();
