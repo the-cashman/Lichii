@@ -29,7 +29,6 @@
 #include "video_core/buffer_cache/nx2_async_untrack.h"
 #include "video_core/renderer_vulkan/renderer_vulkan.h"
 
-#include "common/alignment.h"
 #include "common/assert.h"
 #include "common/dkb_frame_trace.h"
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
@@ -55,7 +54,6 @@
 #include "video_core/renderer_vulkan/fixed_pipeline_state.h"
 #include "video_core/renderer_vulkan/framebuffer_clear_layers.h"
 #include "video_core/renderer_vulkan/maxwell_to_vk.h"
-#include "video_core/renderer_vulkan/mesh_fallback.h"
 #include "video_core/renderer_vulkan/vk_ocarina_camera_motion.h"
 #include "video_core/renderer_vulkan/vk_fsr3_upscaler.h"
 #ifdef EGLANTINE_STREAMLINE
@@ -469,8 +467,7 @@ const RasterizerVulkan::MeshArena& RasterizerVulkan::AcquireMeshArena() {
     }
     // A finished submission's counter holds the words its draws asked for, including those
     // that did not fit: grow later arenas to hold them.
-    const u64 max_size{MeshFallbackBufferLimit(device.GetMaxStorageBufferRange())};
-    mesh_arena_size = (std::min)(mesh_arena_size, max_size);
+    const u64 max_size{(std::min)(u64{1} << 30, u64{device.GetMaxStorageBufferRange()})};
     for (MeshArena& arena : mesh_arenas) {
         if (arena.counted || !scheduler.IsFree(arena.tick)) {
             continue;
@@ -537,146 +534,6 @@ void RasterizerVulkan::ReleaseMeshEmulationBuffers() {
         mesh_arena_used = false;
         mesh_arenas[mesh_arena_current].tick = scheduler.CurrentTick();
     }
-}
-
-bool RasterizerVulkan::PrepareMeshEmulation(GraphicsPipeline& pipeline, bool is_indexed) {
-    namespace SPIRV = Shader::Backend::SPIRV;
-    const auto& draw_state{maxwell3d->draw_manager.draw_state};
-    const u32 groups{(std::min)(MakeDrawParams(draw_state, 1, is_indexed).num_vertices,
-                                device.GetMaxComputeWorkGroupCount()[0])};
-    {
-        static u64 draws{}, empty{}, total_groups{}, frames{}, frames_drawn{};
-        static u64 last_frame{~0ULL};
-        static bool frame_drawn{};
-        if (render_trace_frame != last_frame) {
-            if (last_frame != ~0ULL) {
-                ++frames;
-                frames_drawn += frame_drawn;
-            }
-            last_frame = render_trace_frame;
-            frame_drawn = false;
-        }
-        ++draws;
-        empty += groups == 0;
-        total_groups += groups;
-        frame_drawn |= groups != 0;
-        if (draws % 2000 == 0) {
-            LOG_INFO(Render_Vulkan,
-                     "Mesh emulation draws: {} ({} with no groups), {} groups; frames with "
-                     "emulated draws: {} of {}",
-                     draws, empty, total_groups, frames_drawn, frames);
-        }
-    }
-    if (groups == 0) {
-        pipeline.SetMeshEmulationChunks({});
-        return true;
-    }
-    const bool has_task{pipeline.MeshEmulationHasTask()};
-    const u64 limit{MeshFallbackBufferLimit(device.GetMaxStorageBufferRange())};
-    const u64 block_bytes{pipeline.MeshEmulationBlockBytes()};
-    const u64 payload_bytes{u64{pipeline.MeshEmulationPayloadStride()} * sizeof(u32)};
-    const u32 groups_per_chunk{
-        MeshFallbackGroupsPerChunk(limit, has_task ? payload_bytes : block_bytes)};
-    constexpr u64 args_bytes{SPIRV::MESH_EMULATION_ARGS_WORDS * sizeof(u32)};
-    if (groups_per_chunk == 0 || (has_task && limit < args_bytes)) {
-        return false;
-    }
-    const u64 args_stride{Common::AlignUp(
-        args_bytes, (std::max)(device.GetStorageBufferAlignment(), VkDeviceSize{sizeof(u32)}))};
-    const u64 args_size{u64{(groups - 1) / groups_per_chunk} * args_stride + args_bytes};
-    if (has_task && args_size > limit) {
-        return false;
-    }
-    if (groups > groups_per_chunk && !mesh_chunking_logged) {
-        mesh_chunking_logged = true;
-        LOG_INFO(Render_Vulkan,
-                 "Mesh emulation: splitting {} {} workgroups into chunks of at most {} "
-                 "(buffer limit {} bytes)",
-                 groups, has_task ? "task" : "mesh", groups_per_chunk, limit);
-    }
-
-    if (mesh_probe.pending && scheduler.IsFree(mesh_probe.tick)) {
-        ReadMeshEmulationProbe();
-    }
-    if (mesh_task_probe.pending && scheduler.IsFree(mesh_task_probe.tick)) {
-        mesh_task_probe.pending = false;
-        std::array<u32, SPIRV::MESH_EMULATION_ARGS_WORDS> words{};
-        std::memcpy(words.data(), mesh_task_probe.args.data(), sizeof(words));
-        LOG_INFO(Render_Vulkan,
-                 "Mesh emulation task probe: {} tasks asked for {} mesh workgroups, {} "
-                 "dispatched at arena word {} (arena {} words)",
-                 mesh_task_probe.tasks, words[SPIRV::MESH_EMULATION_ARGS_REQUESTED], words[0],
-                 words[SPIRV::MESH_EMULATION_ARGS_BASE], mesh_task_probe.capacity);
-    }
-    static const bool probe{std::getenv("EDEN_NX2_MESH_EMULATION_PROBE") != nullptr};
-    const bool probe_frame{probe && render_trace_frame % 60 == 0};
-    const MeshArena* const arena{has_task ? &AcquireMeshArena() : nullptr};
-    mesh_arena_used = has_task;
-
-    const auto request = [&](u64 size, bool download = false) {
-        const auto usage = download ? MemoryUsage::Download : MemoryUsage::DeviceLocal;
-        const auto& ref = mesh_draw_buffers.emplace_back(staging_pool.Request(size, usage, true));
-        return std::pair{VkDescriptorBufferInfo{ref.buffer, ref.offset, size},
-                         ref.mapped_span.subspan(
-                             (std::min)(ref.offset, u64{ref.mapped_span.size()}))};
-    };
-    GraphicsPipeline::MeshEmulationChunks chunks;
-    const bool probe_task{arena && probe_frame && !mesh_task_probe.pending};
-    const auto [args, args_span] =
-        arena ? request(args_size, probe_task) : std::pair<VkDescriptorBufferInfo, std::span<u8>>{};
-    for (u32 first = 0; first < groups;) {
-        const u32 count{(std::min)(groups - first, groups_per_chunk)};
-        auto& chunk = chunks.emplace_back();
-        chunk.first_group = first;
-        chunk.groups = count;
-        if (arena) {
-            chunk.output = {*arena->buffer, 0, arena->size};
-            chunk.task_buffers = {request(u64{count} * payload_bytes).first,
-                                  request(u64{count} * sizeof(u32)).first,
-                                  {args.buffer, args.offset + (chunks.size() - 1) * args_stride,
-                                   args_bytes},
-                                  {*arena->counter, 0, sizeof(u32)}};
-            if (probe_task && first == 0 && args_span.size() >= args_bytes) {
-                mesh_task_probe = {
-                    .args = args_span,
-                    .tick = scheduler.CurrentTick(),
-                    .tasks = count,
-                    .capacity = static_cast<u32>(arena->size / sizeof(u32)),
-                    .pending = true,
-                };
-            }
-        } else {
-            const bool probe_draw{probe_frame && first == 0 && !mesh_probe.pending};
-            const u64 bytes{u64{count} * block_bytes};
-            const auto [output, data] = request(bytes, probe_draw);
-            chunk.output = output;
-            if (probe_draw && data.size() >= bytes) {
-                const MeshEmulationSetup& setup{*pipeline.MeshEmulation()};
-                mesh_probe = {
-                    .data = data.first(bytes),
-                    .tick = scheduler.CurrentTick(),
-                    .frame = render_trace_frame,
-                    .groups = count,
-                    .block_words = setup.block_words,
-                    .vertex_lines = setup.vertex_lines,
-                    .max_vertices = setup.max_vertices,
-                    .max_primitives = setup.max_primitives,
-                    .primitive_vertices = setup.primitive_vertices,
-                    .position_lines = setup.position_lines,
-                    .pending = true,
-                };
-            } else if (probe_draw && data.empty()) {
-                static bool warned{};
-                if (!warned) {
-                    warned = true;
-                    LOG_WARNING(Render_Vulkan, "Mesh emulation probe: output buffer is not mapped");
-                }
-            }
-        }
-        first += count;
-    }
-    pipeline.SetMeshEmulationChunks(std::move(chunks));
-    return true;
 }
 
 RasterizerVulkan::RasterizerVulkan(Core::Frontend::EmuWindow& emu_window_, Tegra::GPU& gpu_,
@@ -1364,9 +1221,139 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool is_in
         TraceRenderState(is_indexed, "mesh-skipped", nullptr);
         return;
     }
-    if (emulated_mesh && !PrepareMeshEmulation(*pipeline, is_indexed)) {
-        report_failure("mesh emulation buffer limit");
-        return;
+    // Mesh emulation: one output block per mesh workgroup, written by the pipeline's compute
+    // dispatch and drawn as groups * vertices-per-group triangle list vertices.
+    mesh_emulation_groups = 0;
+    mesh_emulation_vertices_per_group = 0;
+    if (emulated_mesh) {
+        // The same group count the native path hands vkCmdDrawMeshTasksEXT (MakeDrawParams:
+        // the index count for indexed draws), within the device's dispatch limit.
+        const auto& draw_state{maxwell3d->draw_manager.draw_state};
+        const u32 groups{(std::min)(MakeDrawParams(draw_state, 1, is_indexed).num_vertices,
+                                    device.GetMaxComputeWorkGroupCount()[0])};
+        // Mesh emulation statistics: draws with and without groups, and the frames with any
+        // groups (the game culls on the GPU and sets the counts itself).
+        {
+            static u64 draws{}, empty{}, total_groups{}, frames{}, frames_drawn{};
+            static u64 last_frame{~0ULL};
+            static bool frame_drawn{};
+            if (render_trace_frame != last_frame) {
+                if (last_frame != ~0ULL) {
+                    ++frames;
+                    frames_drawn += frame_drawn;
+                }
+                last_frame = render_trace_frame;
+                frame_drawn = false;
+            }
+            ++draws;
+            empty += groups == 0;
+            total_groups += groups;
+            frame_drawn |= groups != 0;
+            if (draws % 2000 == 0) {
+                LOG_INFO(Render_Vulkan,
+                         "Mesh emulation draws: {} ({} with no groups), {} groups; frames with "
+                         "emulated draws: {} of {}",
+                         draws, empty, total_groups, frames_drawn, frames);
+            }
+        }
+        // Read the pending probe before Request can hand its buffer out again.
+        if (mesh_probe.pending && scheduler.IsFree(mesh_probe.tick)) {
+            ReadMeshEmulationProbe();
+        }
+        // EDEN_NX2_MESH_EMULATION_PROBE=1: every 60 frames, read one draw's output back (from a
+        // host-visible download buffer, as device-local ones are not mapped on every GPU).
+        static const bool probe{std::getenv("EDEN_NX2_MESH_EMULATION_PROBE") != nullptr};
+        const bool has_task{pipeline->MeshEmulationHasTask()};
+        const bool probe_draw{probe && !has_task && !mesh_probe.pending && groups != 0 &&
+                              render_trace_frame % 60 == 0};
+        // With a task program the draw's groups are task workgroups. The mesh workgroups they ask
+        // for are only known on the GPU, so their output goes to the submission's arena.
+        const u64 block_bytes{pipeline->MeshEmulationBlockBytes()};
+        StagingBufferRef output{};
+        u64 bytes{};
+        if (has_task) {
+            const MeshArena& arena{AcquireMeshArena()};
+            mesh_arena_used = true;
+            bytes = arena.size;
+            pipeline->SetMeshEmulationOutput(*arena.buffer, 0, bytes, groups);
+        } else {
+            bytes = (std::max)(u64{groups} * block_bytes, u64{4});
+            output = staging_pool.Request(
+                bytes, probe_draw ? MemoryUsage::Download : MemoryUsage::DeviceLocal, true);
+            mesh_draw_buffers.push_back(output);
+            pipeline->SetMeshEmulationOutput(output.buffer, output.offset, bytes, groups);
+        }
+        mesh_emulation_indirect = {};
+        if (mesh_task_probe.pending && scheduler.IsFree(mesh_task_probe.tick)) {
+            mesh_task_probe.pending = false;
+            std::array<u32, Shader::Backend::SPIRV::MESH_EMULATION_ARGS_WORDS> words{};
+            std::memcpy(words.data(), mesh_task_probe.args.data(), sizeof(words));
+            LOG_INFO(Render_Vulkan,
+                     "Mesh emulation task probe: {} tasks asked for {} mesh workgroups, {} "
+                     "dispatched at arena word {} (arena {} words)",
+                     mesh_task_probe.tasks,
+                     words[Shader::Backend::SPIRV::MESH_EMULATION_ARGS_REQUESTED], words[0],
+                     words[Shader::Backend::SPIRV::MESH_EMULATION_ARGS_BASE],
+                     mesh_task_probe.capacity);
+        }
+        if (has_task && groups != 0) {
+            const bool task_probe{probe && !mesh_task_probe.pending &&
+                                  render_trace_frame % 60 == 0};
+            const auto request = [&](u64 size, MemoryUsage usage = MemoryUsage::DeviceLocal) {
+                size = (std::max)(size, u64{16});
+                const StagingBufferRef ref{staging_pool.Request(size, usage, true)};
+                mesh_draw_buffers.push_back(ref);
+                return std::make_pair(GraphicsPipeline::MeshEmulationBuffer{ref.buffer, ref.offset,
+                                                                            size},
+                                      ref.mapped_span.subspan(
+                                          (std::min)(ref.offset, u64{ref.mapped_span.size()})));
+            };
+            const auto payload{
+                request(u64{groups} * pipeline->MeshEmulationPayloadStride() * 4).first};
+            const auto offsets{request(u64{groups} * 4).first};
+            constexpr u64 args_bytes{Shader::Backend::SPIRV::MESH_EMULATION_ARGS_WORDS * 4};
+            const auto [args, args_span] =
+                request(args_bytes, task_probe ? MemoryUsage::Download : MemoryUsage::DeviceLocal);
+            const u32 capacity_words{static_cast<u32>(
+                (std::min)(bytes / 4, u64{(std::numeric_limits<u32>::max)()}))};
+            if (task_probe && args_span.size() >= args_bytes) {
+                mesh_task_probe = {
+                    .args = args_span,
+                    .tick = scheduler.CurrentTick(),
+                    .tasks = groups,
+                    .capacity = capacity_words,
+                    .pending = true,
+                };
+            }
+            const MeshArena& arena{mesh_arenas[mesh_arena_current]};
+            pipeline->SetMeshEmulationTaskBuffers(
+                payload, offsets, args, {*arena.counter, 0, sizeof(u32)}, capacity_words);
+            mesh_emulation_indirect = {args.buffer, args.offset};
+        }
+        if (probe_draw && output.mapped_span.size() >= output.offset + bytes) {
+            const MeshEmulationSetup& setup{*pipeline->MeshEmulation()};
+            mesh_probe = {
+                .data = output.mapped_span.subspan(output.offset, bytes),
+                .tick = scheduler.CurrentTick(),
+                .frame = render_trace_frame,
+                .groups = groups,
+                .block_words = setup.block_words,
+                .vertex_lines = setup.vertex_lines,
+                .max_vertices = setup.max_vertices,
+                .max_primitives = setup.max_primitives,
+                .primitive_vertices = setup.primitive_vertices,
+                .position_lines = setup.position_lines,
+                .pending = true,
+            };
+        } else if (probe_draw && output.mapped_span.empty()) {
+            static bool warned{};
+            if (!warned) {
+                warned = true;
+                LOG_WARNING(Render_Vulkan, "Mesh emulation probe: output buffer is not mapped");
+            }
+        }
+        mesh_emulation_groups = groups;
+        mesh_emulation_vertices_per_group = pipeline->MeshEmulationVerticesPerGroup();
     }
     std::scoped_lock lock{buffer_cache.mutex, texture_cache.mutex};
     // What the next draw's TakeReusableDraw compares with, read once the caches are locked: a
@@ -1535,7 +1522,7 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool is_in
         Profile::Scope scope{Profile::Zone::DrawRecord};
         scheduler.TraceGraphicsPipeline(pipeline->ShaderHashes());
         trace_draw_hashes = {pipeline->ShaderHashes()[1], pipeline->ShaderHashes()[5]};
-        draw_func(*pipeline);
+        draw_func();
     }
     submitted = true;
     buffer_cache.NoteWorkRecorded(false);
@@ -1871,7 +1858,7 @@ void RasterizerVulkan::Draw(bool is_indexed, u32 instance_count) {
         gpu.TickWork();
         return;
     }
-    PrepareDraw(is_indexed, [this, is_indexed, instance_count](GraphicsPipeline& pipeline) {
+    PrepareDraw(is_indexed, [this, is_indexed, instance_count] {
         const auto& draw_state = maxwell3d->draw_manager.draw_state;
         const u32 num_instances{instance_count};
         const DrawParams draw_params{MakeDrawParams(draw_state, num_instances, is_indexed)};
@@ -1889,8 +1876,30 @@ void RasterizerVulkan::Draw(bool is_indexed, u32 instance_count) {
             ++trace_zero_direct;
         }
 
-        if (pipeline.IsEmulatedMesh()) {
-            pipeline.RecordMeshEmulationDraw();
+        if (mesh_draw && mesh_emulation_vertices_per_group != 0) {
+            const u32 vertices{mesh_emulation_groups * mesh_emulation_vertices_per_group};
+            if (vertices == 0) {
+                return;
+            }
+            if (mesh_emulation_indirect.buffer) {
+                // With a task program the distribution pass wrote the vertex count.
+                scheduler.Record([this, indirect = mesh_emulation_indirect](vk::CommandBuffer cmdbuf) {
+                    if (scheduler.GraphicsPipelineMissing()) {
+                        return;
+                    }
+                    cmdbuf.DrawIndirect(indirect.buffer,
+                                        indirect.offset +
+                                            Shader::Backend::SPIRV::MESH_EMULATION_DRAW_ARGS_OFFSET,
+                                        1, 0);
+                });
+                return;
+            }
+            scheduler.Record([this, vertices](vk::CommandBuffer cmdbuf) {
+                if (scheduler.GraphicsPipelineMissing()) {
+                    return;
+                }
+                cmdbuf.Draw(vertices, 1, 0, 0);
+            });
             return;
         }
         if (mesh_draw) {
@@ -1947,7 +1956,7 @@ void RasterizerVulkan::DrawIndirect() {
         ++trace_indirect;
     }
     buffer_cache.SetDrawIndirect(&params);
-    PrepareDraw(params.is_indexed, [this, &params](GraphicsPipeline&) {
+    PrepareDraw(params.is_indexed, [this, &params] {
         if (VideoCommon::RenderTrace::SampleFrame(render_trace_frame) && render_trace_draws <= 2048) {
             LOG_DEBUG(Render_Vulkan,
                       "Render trace indirect: frame={} draw={} address={:#x} count_address={:#x} "
