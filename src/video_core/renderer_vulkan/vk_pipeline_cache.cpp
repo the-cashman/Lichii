@@ -666,7 +666,9 @@ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
     profile = Shader::Profile{
         .supported_spirv = device.SupportedSpirvVersion(),
         .unified_descriptor_binding = true,
-        .separate_texture_arrays = UsesSeparateTextureArrays(device),
+        // Off: our graphics pipelines lay out every texture in one set (vk_graphics_pipeline.cpp,
+        // pipeline_helper.h), without upstream's set 1 arrays (#2971).
+        .separate_texture_arrays = false,
         .support_descriptor_aliasing = device.IsDescriptorAliasingSupported(),
         .support_int8 = device.IsInt8Supported(),
         .support_uniform_and_storage_buffer_8bit =

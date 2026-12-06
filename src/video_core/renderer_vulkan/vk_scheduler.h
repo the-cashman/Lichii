@@ -182,7 +182,6 @@ public:
 
     /// Drops the slot: what is recorded next may write what a hoisted command would read.
     void CloseHoistSlot() {
-        JoinRecorders();
         hoist_slot.reset();
     }
 
@@ -198,7 +197,6 @@ public:
 
     /// Whether a slot is open at all (cheap; CanHoist decides for a given draw).
     [[nodiscard]] bool HasHoistSlot() const {
-        JoinRecorders();
         return hoist_slot != nullptr;
     }
 

@@ -981,8 +981,8 @@ void BufferCacheRuntime::PreCopyBarrier() {
 }
 
 bool BufferCacheRuntime::CanBatchListPageCopies() const noexcept {
-    return VideoCommon::GpuSplit::OnBackThread() && !scheduler.RenderRecordersEnabled() &&
-           !scheduler.BufferArenaEnabled();
+    // Our SubmitNx2ListCopies doesn't batch (#2889's batch_compute stays false): off.
+    return false;
 }
 
 void BufferCacheRuntime::CopyListPageBatch(std::vector<VideoCommon::Nx2ListPageCopy<VkBuffer>> copies,

@@ -2098,9 +2098,7 @@ void EmitContext::DefineTextures(const Info& info, u32& binding, u32& separate_b
         if (profile.supported_spirv >= 0x00010400) {
             interfaces.push_back(id);
         }
-        if (!separate) {
-            ++binding;
-        }
+        ++binding;
         ++scaling_index;
     }
     if (info.uses_atomic_image_u32) {
