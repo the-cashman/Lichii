@@ -307,10 +307,13 @@ public:
         resolve_buffers.push_back(resolve_buffer_index);
         const VkBuffer resolve_buffer = *buffers[resolve_buffer_index];
         // AMD's drivers wait on each query of a WAIT_BIT copy separately (3.8 us per query, ~5 ms
-        // a frame in Ocarina). Queries complete in order on the queue, so waiting for the newest
-        // one is enough before copying the range without the wait.
+        // a frame in Ocarina), and Intel Windows' by about the same (3.1 us each: 220 us a copy,
+        // 17-18 copies a frame, 2.7 ms measured on an Arc Xe3). Queries complete in order on the
+        // queue, so waiting for the newest one is enough before copying the range without the wait.
+        // Intel's Mesa drivers are left out: nothing measured them, and it needs its own check.
         const bool wait_on_last =
-            driver_id == VK_DRIVER_ID_AMD_PROPRIETARY || driver_id == VK_DRIVER_ID_AMD_OPEN_SOURCE;
+            driver_id == VK_DRIVER_ID_AMD_PROPRIETARY || driver_id == VK_DRIVER_ID_AMD_OPEN_SOURCE ||
+            driver_id == VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS;
 
         struct QueryCopyRange {
             VkQueryPool query_pool;
@@ -375,7 +378,7 @@ public:
         scan_ranges.clear();
         VideoCommon::ResolveSamplesQueryRanges(
             pending_sync, reset_boundaries, current_query, has_gpu_carry,
-            [this](size_t id) -> const auto& { return *GetQuery(id); },
+            [this](size_t query_id) -> const auto& { return *GetQuery(query_id); },
             [&](std::span<const size_t> reports, const VideoCommon::HostQueryBase& coverage,
                 size_t packed_offset, bool read_carry, bool scan) {
                 size_t copy_offset = packed_offset * SamplesQueryBank::QUERY_SIZE;
@@ -401,8 +404,8 @@ public:
                     scan_ranges.push_back({packed_offset, coverage.size_slots, read_carry});
                 }
                 auto& sync_values = sync_values_stash[scan ? 1 : 0];
-                for (const auto id : reports) {
-                    auto* query = GetQuery(id);
+                for (const auto report_id : reports) {
+                    auto* query = GetQuery(report_id);
                     if (True(query->flags & (VideoCommon::QueryFlagBits::IsRewritten |
                                              VideoCommon::QueryFlagBits::IsInvalidated))) {
                         continue;

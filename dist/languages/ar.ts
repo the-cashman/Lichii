@@ -10000,7 +10000,7 @@ Most mods are RomFS mods, but patches (.pchtxt) are typically ExeFS mods.</sourc
     <message>
         <location filename="../../src/qt_common/util/mod.cpp" line="141"/>
         <source>Zip file %1 is empty</source>
-        <translation>الملف المضغوط 1% فارغ</translation>
+        <translation>الملف المضغوط %1 فارغ</translation>
     </message>
 </context>
 <context>

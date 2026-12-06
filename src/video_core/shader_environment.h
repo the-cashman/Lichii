@@ -21,6 +21,7 @@
 #include "common/polyfill_thread.h"
 #include "common/unique_function.h"
 #include "shader_recompiler/environment.h"
+#include "shader_recompiler/exception.h"
 #include "shader_recompiler/frontend/ampere/instruction.h"
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/native_lowering.h"
@@ -47,6 +48,8 @@ public:
     [[nodiscard]] u32 TextureBoundBuffer() const final;
 
     [[nodiscard]] u32 LocalMemorySize() const final;
+
+    [[nodiscard]] u32 LocalMemoryHighSize() override { return local_memory_high_size; }
 
     [[nodiscard]] u32 SharedMemorySize() const final;
 
@@ -147,6 +150,7 @@ protected:
     ::Common::unordered_map<u64, Shader::ReplaceConstant> cbuf_replacements;
 
     u32 local_memory_size{};
+    u32 local_memory_high_size{};
     u32 texture_bound{};
     u32 shared_memory_size{};
     std::array<u32, 3> workgroup_size{};
@@ -228,6 +232,14 @@ private:
 std::optional<u32> ReadNativeGuardConstant(Tegra::Engines::KeplerCompute& compute,
                                          Tegra::MemoryManager& memory, u32 bank, u32 offset);
 
+/// A cache record lacks the native compute local memory layout its translation reads: made before
+/// the layout was recorded, or a precache file entry, which records no reads. The game's dispatch
+/// translates the program from live state.
+class MissingLocalMemoryLayout final : public Shader::LogicError {
+public:
+    MissingLocalMemoryLayout() : Shader::LogicError{"Uncached native local memory layout"} {}
+};
+
 /// Answers for reads a FileEnvironment has no record of (shader precache: programs from the game
 /// files, never run, converted only to fill the driver's cache). Without it a missing read is an
 /// error.
@@ -289,6 +301,12 @@ public:
 
     [[nodiscard]] u32 LocalMemorySize() const override;
 
+    [[nodiscard]] u32 LocalMemoryHighSize() override;
+    /// The recorded high allocation, which records from before it was recorded lack.
+    [[nodiscard]] std::optional<u32> RecordedLocalMemoryHighSize() const noexcept {
+        return local_memory_high_size;
+    }
+
     [[nodiscard]] u32 SharedMemorySize() const override;
 
     [[nodiscard]] u32 TextureBoundBuffer() const override;
@@ -305,6 +323,11 @@ public:
 
     void Dump(u64 pipeline_hash, u64 shader_hash) override;
 
+    /// Whether a native compute translation asked for the local memory layout the record lacks
+    [[nodiscard]] bool LacksLocalMemoryLayout() const noexcept {
+        return lacks_local_memory_layout;
+    }
+
     /// Whether the translator asked for a constant buffer value, texture or pointer classification
     /// the record lacks, while the record was made where translation reads the same values (with
     /// these `read_properties`, see Shader::HostTranslateInfo::EnvironmentReadProperties) or by a
@@ -312,7 +335,7 @@ public:
     /// record made where they differ can lack it and hold all that translation reads there. A
     /// texture classification the load dropped as stale counts wherever the record was made.
     [[nodiscard]] bool LacksRecordedValue(u32 read_properties) const noexcept {
-        return lacks_dropped_value ||
+        return lacks_dropped_value || lacks_local_memory_layout ||
                (lacks_recorded_value &&
                 (!recorded_read_properties || *recorded_read_properties == read_properties));
     }
@@ -326,6 +349,7 @@ private:
     ::Common::unordered_map<u64, Shader::ReplaceConstant> cbuf_replacements;
     std::array<u32, 3> workgroup_size{};
     u32 local_memory_size{};
+    std::optional<u32> local_memory_high_size;
     u32 shared_memory_size{};
     u32 texture_bound{};
     u32 read_lowest{};
@@ -339,6 +363,7 @@ private:
     std::vector<u32> dropped_texture_handles;
     bool lacks_recorded_value{};
     bool lacks_dropped_value{};
+    bool lacks_local_memory_layout{};
 };
 
 /// Where a pipeline is in a cache file, from its environment count to the end of its key, and a

@@ -53,12 +53,13 @@ void UseClientFrame(QWidget* window) {
 
 namespace {
 
+// The states showNormal() and showMaximized() set, without showing the window again: a visible
+// QDialog runs the whole show path again, which puts the native window back at its old normal size
+// in the maximized position and replays the fade-in.
 void ToggleMaximized(QWidget* window) {
-    if (window->isMaximized()) {
-        window->showNormal();
-    } else {
-        window->showMaximized();
-    }
+    const auto state = window->windowState() & ~(Qt::WindowMinimized | Qt::WindowFullScreen);
+    window->setWindowState(window->isMaximized() ? state & ~Qt::WindowMaximized
+                                                 : state | Qt::WindowMaximized);
 }
 
 // A modal window has no taskbar button of its own to come back from, so it minimizes the window
@@ -67,7 +68,7 @@ void Minimize(QWidget* window) {
     while (window->isModal() && window->parentWidget() != nullptr) {
         window = window->parentWidget()->window();
     }
-    window->showMinimized();
+    window->setWindowState(window->windowState() | Qt::WindowMinimized);
 }
 
 } // namespace

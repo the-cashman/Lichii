@@ -2560,14 +2560,47 @@
                   </widget>
                 </item>
                 <item row="1" column="1" colspan="2">
-                  <widget class="QCheckBox" name="joycon2_mouse_left">
-                    <property name="toolTip">
-                      <string>Restart the game after changing hands. Hold middle-click to place and move the other Joy-Con 2 while the first stays down.</string>
-                    </property>
-                    <property name="text">
-                      <string>Use left Joy-Con 2 for mouse mode</string>
-                    </property>
-                  </widget>
+                  <layout class="QHBoxLayout" name="joycon2_mouse_layout">
+                    <item>
+                      <widget class="QCheckBox" name="joycon2_mouse_left">
+                        <property name="toolTip">
+                          <string>Restart the game after changing hands. Hold middle-click to place and move the other Joy-Con 2 while the first stays down.</string>
+                        </property>
+                        <property name="text">
+                          <string>Use left Joy-Con 2 for mouse mode</string>
+                        </property>
+                      </widget>
+                    </item>
+                    <item>
+                      <widget class="QLabel" name="joycon2_mouse_both_hands_label">
+                        <property name="text">
+                          <string>Both hands:</string>
+                        </property>
+                      </widget>
+                    </item>
+                    <item>
+                      <widget class="QComboBox" name="joycon2_mouse_both_hands_button">
+                        <property name="toolTip">
+                          <string>Hold this button to put both Joy-Con 2 mice down: moving forward or back drives both, moving sideways turns by moving one further. This approximates two-handed control with one mouse. The right mouse button stops sending ZR while it is chosen.</string>
+                        </property>
+                        <item>
+                          <property name="text">
+                            <string>Mouse back button</string>
+                          </property>
+                        </item>
+                        <item>
+                          <property name="text">
+                            <string>Mouse forward button</string>
+                          </property>
+                        </item>
+                        <item>
+                          <property name="text">
+                            <string>Right mouse button</string>
+                          </property>
+                        </item>
+                      </widget>
+                    </item>
+                  </layout>
                 </item>
                 <item row="2" column="0">
                   <widget class="QCheckBox" name="touchscreen_enabled">

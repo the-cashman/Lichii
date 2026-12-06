@@ -8,6 +8,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <utility>
 
 #include <QByteArray>
@@ -186,6 +187,7 @@ private:
 #endif
 
     QTimer mouse_constrain_timer;
+    std::optional<QPoint> joycon2_last_cursor;
     QTimer mouse_update_timer;
 
 protected:

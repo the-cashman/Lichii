@@ -139,14 +139,6 @@ Core::Frontend::EmuWindow::WindowSystemInfo GetWindowSystemInfo(QWindow* window)
     return wsi;
 }
 
-const QString tr(const char* str) {
-    return rootObject->tr(str);
-}
-
-const QString tr(const std::string& str) {
-    return rootObject->tr(str.c_str());
-}
-
 static void LogRuntimes() {
 #ifdef _MSC_VER
     // It is possible that the name of the dll will change.

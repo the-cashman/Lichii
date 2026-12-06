@@ -1419,6 +1419,7 @@ void Scheduler::EndRenderPass()
 
 void Scheduler::AcquireNewChunk() {
     std::scoped_lock rl{reserve_mutex};
+    ++recording_chunk;
 
     if (chunk_reserve.empty()) {
         // If we don't have anything reserved, we need to make a new chunk.

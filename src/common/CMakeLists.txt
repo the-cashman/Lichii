@@ -112,6 +112,8 @@ add_library(
     ${CMAKE_CURRENT_BINARY_DIR}/scm_rev.cpp
     scm_rev.h
     scope_exit.h
+    sdl_audio_mutex.cpp
+    sdl_audio_mutex.h
     shutdown_progress.h
     spin_recursive_mutex.h
     scratch_buffer.h

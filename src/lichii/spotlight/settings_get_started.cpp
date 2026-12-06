@@ -55,7 +55,7 @@ QString FirmwareVersion(Core::System& system) {
         return {};
     }
     const auto [firmware, result] = FirmwareManager::GetFirmwareVersion(system);
-    return result.IsError() ? QString{} : QString::fromUtf8(firmware.display_version.data());
+    return result.IsError() ? QString{} : QString::fromStdString(firmware.DisplayVersion());
 }
 
 bool IsKeyboardFocus(const QFocusEvent* event) {

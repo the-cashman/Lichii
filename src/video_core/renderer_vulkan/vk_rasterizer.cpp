@@ -1119,9 +1119,7 @@ void RasterizerVulkan::TickDrawReuse() {
     probe.window_start = now;
 }
 
-// Experimental adaptation of PokeDinner commit 76df4591a747: execute the reset shader's
-// indirect record writes on the host until general GPU-address translation is available.
-bool RasterizerVulkan::TryNx2IndirectReset(bool is_indexed, u32 instance_count) {
+bool RasterizerVulkan::MayRunNx2IndirectReset(bool is_indexed, u32 instance_count, bool on_back) {
     static const bool enabled = [] {
         const char* value = std::getenv("EDEN_NX2_RESETFIX");
         return !value || std::string_view{value} != "0";
@@ -1136,13 +1134,34 @@ bool RasterizerVulkan::TryNx2IndirectReset(bool is_indexed, u32 instance_count) 
     const GPUVAddr program =
         (u64{regs.pipelines[1].reserved[0] & 0xff} << 32) | regs.pipelines[1].reserved[1];
     std::array<u32, VideoCommon::NativeIndirectReset::Program.size()> code{};
-    if (!gpu_memory->IsFullyMappedRange(program + 128, sizeof(code))) {
+    const GPUVAddr address = program + 128;
+    if (!gpu_memory->IsFullyMappedRange(address, sizeof(code))) {
         return false;
     }
-    gpu_memory->ReadBlock(program + 128, code.data(), sizeof(code));
-    if (!VideoCommon::NativeIndirectReset::Matches(code)) {
+    if (on_back) {
+        const auto device_addr = gpu_memory->GpuToCpuAddress(address);
+        if (VideoCommon::GpuSplit::BackHasPendingRender() || !device_addr ||
+            !gpu_memory->IsContinuousRange(address, sizeof(code)) ||
+            Tegra::Nx2MayBeGpuWritten(*device_addr, sizeof(code)) ||
+            buffer_cache_runtime.Nx2Slots().Owes(*device_addr, sizeof(code)) ||
+            texture_cache.page_filter.Any(*device_addr, sizeof(code)) ||
+            query_cache.page_filter.Any(*device_addr, sizeof(code))) {
+            return true;
+        }
+        gpu_memory->ReadBlockUnsafe(address, code.data(), sizeof(code));
+    } else {
+        gpu_memory->ReadBlock(address, code.data(), sizeof(code));
+    }
+    return VideoCommon::NativeIndirectReset::Matches(code);
+}
+
+// Experimental adaptation of PokeDinner commit 76df4591a747: execute the reset shader's
+// indirect record writes on the host until general GPU-address translation is available.
+bool RasterizerVulkan::TryNx2IndirectReset(bool is_indexed, u32 instance_count) {
+    if (!MayRunNx2IndirectReset(is_indexed, instance_count, false)) {
         return false;
     }
+    const auto& draw = maxwell3d->draw_manager.draw_state;
     VideoCommon::Nx2FastDraw::Break(VideoCommon::Nx2FastDraw::Reason::IndirectReset);
     FlushWork();
     gpu_memory->FlushCaching();
@@ -1540,6 +1559,9 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool is_in
         HandleTransformFeedback();
         query_cache.CounterEnable(VideoCommon::QueryType::ZPassPixelCount64,
                                   maxwell3d->regs.zpass_pixel_count_enable);
+        if (BufferArena::ChecksVertexReads() && !mesh_draw) {
+            pipeline->CheckVertexReads();
+        }
         Profile::Scope scope{Profile::Zone::DrawRecord};
         scheduler.TraceGraphicsPipeline(pipeline->ShaderHashes());
         trace_draw_hashes = {pipeline->ShaderHashes()[1], pipeline->ShaderHashes()[5]};
@@ -1981,9 +2003,7 @@ bool RasterizerVulkan::TryUnlendDraw(bool is_indexed, u32 instance_count) {
     if (regs.IsMeshEnabled() && !unlend_mesh) {
         return lend(Reason::Mesh);
     }
-    if (!is_indexed && instance_count == 1 &&
-        draw_state.topology == Maxwell::PrimitiveTopology::Points &&
-        maxwell3d->GetNativeMacroEngine().native_turing) {
+    if (MayRunNx2IndirectReset(is_indexed, instance_count, true)) {
         return lend(Reason::IndirectReset);
     }
     // A direct draw with no vertices or no instances records nothing (as Draw skips it).
@@ -3865,15 +3885,25 @@ bool RasterizerVulkan::PostFenceReport(GPUVAddr gpu_addr, VideoCommon::QueryProp
 
 void RasterizerVulkan::Query(GPUVAddr gpu_addr, VideoCommon::QueryType type,
                              VideoCommon::QueryPropertiesFlags flags, u32 payload, u32 subreport) {
-    if (type == VideoCommon::QueryType::Payload &&
-        True(flags & VideoCommon::QueryPropertiesFlags::IsAFence) &&
+    using VideoCommon::GpuSplit;
+    const bool is_fence = True(flags & VideoCommon::QueryPropertiesFlags::IsAFence);
+    const bool lends = GpuSplit::LendsToRender();
+    if (lends && !gpu_memory->GpuToCpuAddress(gpu_addr)) {
+        static const bool trace =
+            std::getenv("EDEN_NX2_QUERY_TRACE") || std::getenv("EDEN_NX2_SEM_WATCH");
+        if (trace || Common::DkbFrameTrace::Enabled()) {
+            RENDER_LEND(Query(gpu_addr, type, flags, payload, subreport))
+        }
+        VideoCommon::Nx2FastDraw::NoteSync();
+        return;
+    }
+    if (type == VideoCommon::QueryType::Payload && is_fence &&
         PostFenceReport(gpu_addr, flags, payload, subreport)) {
         return;
     }
-    if (VideoCommon::GpuSplit::LendsToRender()) {
+    if (lends) {
         fence_query_owed = true;
     }
-    using VideoCommon::GpuSplit;
     if (GpuSplit::PayloadsOnBack() && type == VideoCommon::QueryType::Payload &&
         False(flags & VideoCommon::QueryPropertiesFlags::IsAFence) && !Settings::IsGPULevelHigh()) {
         // EDEN_NX2_RENDER_PAYLOAD_E: such a release registers no query and writes at once, so the
@@ -3939,7 +3969,9 @@ void RasterizerVulkan::Query(GPUVAddr gpu_addr, VideoCommon::QueryType type,
             }
         }
     }
-    if (GpuSplit::QuerySyncOnBack()) {
+    if (lends && is_fence) {
+        NoteSyncLent();
+    } else if (GpuSplit::QuerySyncOnBack()) {
         query_sync_lent_only = true;
     }
     RENDER_LEND(Query(gpu_addr, type, flags, payload, subreport))
@@ -3963,7 +3995,7 @@ void RasterizerVulkan::SubmitNx2ListCopies() {
     // Batched like fences (DeferFlush): one submission per dispatch was ~6,000 a second in Hyrule
     // Warriors: Age of Imprisonment fights. A front that waits on a copy whose tick isn't
     // submitted yet has the back submit it between entries (IsGpuTickDone, WaitSubmittedTick).
-    if (buffer_cache.Nx2CopyListPages(scheduler.CurrentTick()) && !scheduler.DeferFlush()) {
+    if (buffer_cache.Nx2CopyListPages(scheduler.CurrentTick(), true) && !scheduler.DeferFlush()) {
         scheduler.Flush();
     }
 }

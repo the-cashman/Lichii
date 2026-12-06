@@ -110,7 +110,7 @@ private:
         return Common::AlignUp(sizeof(Header) + sizeof(T), alignof(E));
     }
 
-    boost::container::small_vector<u8, 128> data;
+    boost::container::small_vector<u8, 256> data; ///< A draw's buffer commands, mostly inline
     size_t records{};
 };
 

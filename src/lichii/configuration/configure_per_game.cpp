@@ -641,7 +641,8 @@ void ConfigurePerGame::BuildSettings() {
                                                     tr("Everything about this game in one place"),
                                                     QStringLiteral("star"), Color::Accent());
     const bool is_switch_2 =
-        Core::FindSwitch2Program(Core::GetGameFileFromPath(system.GetFilesystem(),
+        Core::FindSwitch2Program(system,
+                                 Core::GetGameFileFromPath(system.GetFilesystem(),
                                                            Common::FS::PathToUTF8String(file_path)),
                                  title_id, 0)
             .has_value();

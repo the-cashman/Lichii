@@ -104,6 +104,11 @@ public:
     // - LayeredExeFS
     [[nodiscard]] VirtualDir PatchExeFS(VirtualDir exefs, bool apply_update = true) const;
 
+    // The Switch 2 program the title runs given its base program's (nullopt for Switch 1). An
+    // enabled update replaces the base ExeFS, so its NPDM decides when it has one: a Switch 2
+    // Edition installed as the update of a Switch 1 base runs as Switch 2.
+    [[nodiscard]] std::optional<u64> GetSwitch2ProgramId(std::optional<u64> base) const;
+
     // Currently tracked NSO patches:
     // - IPS
     // - IPSwitch
@@ -152,6 +157,8 @@ public:
     [[nodiscard]] std::vector<std::string> GetDisabledAddons() const;
 
 private:
+    [[nodiscard]] std::unique_ptr<NCA> GetEnabledUpdate(
+        const std::vector<std::string>& disabled) const;
     [[nodiscard]] VirtualDir GetModificationLoadRoot(bool sdmc = false) const;
     void ApplyLayeredFS(VirtualFile& romfs, ContentRecordType type) const;
     [[nodiscard]] std::vector<VirtualFile> CollectPatches(const std::vector<VirtualDir>& patch_dirs,

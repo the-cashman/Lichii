@@ -11,6 +11,7 @@
 #include "common/common_types.h"
 #include "video_core/buffer_cache/command_arena.h"
 #include "video_core/gpu_split.h"
+#include "video_core/renderer_vulkan/vertex_bind_tracker.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 
 namespace Vulkan {
@@ -52,6 +53,19 @@ public:
                       std::span<const u64> sizes, std::span<const u64> strides, bool extended);
     void BindTransformFeedback(u32 first, std::span<const VkBuffer> buffers,
                                std::span<const u64> offsets, std::span<const u64> sizes);
+
+    /// EDEN_NX2_VERTEX_BIND_CHECK: the vertex buffers a draw's vertex input reads. When it plays,
+    /// those not bound in the current command buffer are logged with the draw's pipeline.
+    struct VertexReads {
+        u64 pipeline;
+        u64 vertex;
+        u64 fragment;
+        u32 reads;
+        u32 enabled;
+        u32 disabled;
+    };
+    [[nodiscard]] static bool ChecksVertexReads() noexcept;
+    void CheckVertexReads(const VertexReads& reads);
 
     /// The stamp of what is recorded now (buffer usage, the buffer staging pool).
     [[nodiscard]] u64 Now() const noexcept;
@@ -149,6 +163,7 @@ private:
         BindVertex,
         BindVertices,
         BindTransformFeedback,
+        CheckVertexReads,
     };
     struct OutsideBody {
         std::source_location location;
@@ -221,6 +236,8 @@ private:
     void Exec(const BindVertexBody& body, std::span<const u8>);
     void Exec(const BindVerticesBody& body, std::span<const VertexBinding> bindings);
     void Exec(const BindFeedbackBody& body, std::span<const VertexBinding> bindings);
+    void Exec(const VertexReads& body, std::span<const u8>);
+    void NoteVerticesBound(u32 first, size_t count);
 
     void PlayRecords(const VideoCommon::CommandArena& commands);
 
@@ -246,6 +263,13 @@ private:
     VkIndexType bound_index_type = VK_INDEX_TYPE_UINT32;
     u64 bound_index_epoch = 0;
     bool bound_index_valid = false;
+
+    /// EDEN_NX2_VERTEX_BIND_CHECK: the vertex buffers bound in the current command buffer, and
+    /// what the check found.
+    VertexBindTracker vertex_binds;
+    u64 vertex_checks{};
+    u64 vertex_misses{};
+    u64 vertex_unbound{};
 
     u64 plays{};
     u64 played_records{};

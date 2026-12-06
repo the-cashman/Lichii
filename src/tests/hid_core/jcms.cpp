@@ -9,6 +9,7 @@
 
 #include "hid_core/frontend/emulated_devices.h"
 #include "hid_core/resources/mouse/jcms.h"
+#include "input_common/drivers/mouse.h"
 
 namespace {
 
@@ -263,6 +264,123 @@ TEST_CASE("Placed JCMS pose puts each Joy-Con on its rail", "[hid][jcms]") {
         CHECK(state.gyro.Length() == 0.0f);
         CHECK(state.attribute.is_connected);
     }
+}
+
+TEST_CASE("Desktop JCMS both-hands mode drives forward together and turns sideways",
+          "[hid][jcms]") {
+    for (const auto hand : {JcmsHand::Left, JcmsHand::Right}) {
+        DesktopJcms desktop;
+        const auto start = desktop.Sample({0.5f, 0.5f}, true, true, false, hand, 1000, 1000, true);
+        CHECK(start[0][0].on_surface);
+        CHECK(start[0][1].on_surface);
+        CHECK(start[0][0].dy == 0);
+        CHECK(start[0][1].dy == 0);
+
+        const auto forward =
+            desktop.Sample({0.5f, 0.4f}, true, true, false, hand, 1000, 1000, true);
+        CHECK(forward[0][0].dy == -400);
+        CHECK(forward[0][1].dy == -400);
+        CHECK(forward[0][0].dx == 0);
+        CHECK(forward[0][1].dx == 0);
+
+        const auto right = desktop.Sample({0.55f, 0.4f}, true, true, false, hand, 1000, 1000, true);
+        CHECK(right[0][0].dy == -200);
+        CHECK(right[0][1].dy == 200);
+
+        const auto single = desktop.Sample({0.6f, 0.4f}, true, true, false, hand, 1000, 1000);
+        const auto selected = static_cast<std::size_t>(hand);
+        CHECK(single[0][selected].on_surface);
+        CHECK_FALSE(single[0][1 - selected].on_surface);
+        CHECK(single[0][selected].dx == 0);
+        CHECK(single[0][selected].dy == 0);
+    }
+}
+
+TEST_CASE("JCMS both-hands mode follows the chosen mouse button", "[hid][jcms]") {
+    Core::HID::MouseButton buttons{};
+    buttons.back.Assign(1);
+    CHECK(IsJcmsBothHandsHeld(buttons, JcmsBothHandsButton::MouseBack));
+    CHECK_FALSE(IsJcmsBothHandsHeld(buttons, JcmsBothHandsButton::MouseForward));
+    CHECK_FALSE(IsJcmsBothHandsHeld(buttons, JcmsBothHandsButton::MouseRight));
+    buttons.raw = 0;
+    buttons.right.Assign(1);
+    CHECK(IsJcmsBothHandsHeld(buttons, JcmsBothHandsButton::MouseRight));
+    CHECK_FALSE(IsJcmsBothHandsHeld(buttons, JcmsBothHandsButton::MouseBack));
+    buttons.raw = 0;
+    buttons.middle.Assign(1);
+    CHECK_FALSE(IsJcmsBothHandsHeld(buttons, JcmsBothHandsButton::MouseBack));
+}
+
+TEST_CASE("Desktop JCMS relative motion keeps driving past the window edge", "[hid][jcms]") {
+    DesktopJcms desktop;
+    const Core::HID::MousePosition centre{0.5f, 0.5f};
+    const auto motion = [](f64 x, f64 y) { return std::optional{std::array<f64, 2>{x, y}}; };
+    desktop.Sample(centre, true, true, false, JcmsHand::Right, 1000, 1000, true, motion(0, 0));
+
+    s64 left = 0;
+    s64 right = 0;
+    for (int step = 0; step < 10; ++step) {
+        const auto inputs = desktop.Sample(centre, true, true, false, JcmsHand::Right, 1000, 1000,
+                                           true, motion(0, -0.1));
+        left += inputs[0][0].dy;
+        right += inputs[0][1].dy;
+    }
+    CHECK(left == -4000);
+    CHECK(right == -4000);
+
+    s64 small = 0;
+    for (int step = 0; step < 8; ++step) {
+        small += desktop
+                     .Sample(centre, true, true, false, JcmsHand::Right, 1000, 1000, false,
+                             motion(0.0001, 0))[0][1]
+                     .dx;
+    }
+    CHECK(small == 3);
+    for (int step = 0; step < 8; ++step) {
+        small += desktop
+                     .Sample(centre, true, true, false, JcmsHand::Right, 1000, 1000, false,
+                             motion(0.0001, 0))[0][1]
+                     .dx;
+    }
+    CHECK(small == 6);
+}
+
+TEST_CASE("Native mouse side buttons map to the host's side buttons", "[hid][jcms]") {
+    using Settings::NativeMouseButton::Values;
+    CHECK(Core::HID::GetHostMouseButton(Values::Left) ==
+          static_cast<int>(InputCommon::MouseButton::Left));
+    CHECK(Core::HID::GetHostMouseButton(Values::Right) ==
+          static_cast<int>(InputCommon::MouseButton::Right));
+    CHECK(Core::HID::GetHostMouseButton(Values::Middle) ==
+          static_cast<int>(InputCommon::MouseButton::Wheel));
+    CHECK(Core::HID::GetHostMouseButton(Values::Forward) ==
+          static_cast<int>(InputCommon::MouseButton::Forward));
+    CHECK(Core::HID::GetHostMouseButton(Values::Back) ==
+          static_cast<int>(InputCommon::MouseButton::Backward));
+}
+
+TEST_CASE("JCMS lift detector ignores rest and tremor and lands with hysteresis", "[hid][jcms]") {
+    constexpr s64 ms = 1'000'000;
+    JcmsLiftDetector detector;
+    s64 now = 0;
+    for (int step = 0; step < 400; ++step, now += 5 * ms) {
+        CHECK_FALSE(detector.Update(step % 2 ? 0.007f : 0.4f, now));
+    }
+    CHECK(detector.Update(JcmsLiftDetector::LiftRate, now));
+    now += 5 * ms;
+    CHECK(detector.Update(0.3f, now));
+
+    const s64 calm = now + 5 * ms;
+    for (now = calm; now < calm + JcmsLiftDetector::LandAfterNs; now += 5 * ms) {
+        CHECK(detector.Update(0.05f, now));
+    }
+    CHECK(detector.Update(0.2f, now));
+    const s64 calm_again = now + 5 * ms;
+    for (now = calm_again; now < calm_again + JcmsLiftDetector::LandAfterNs; now += 5 * ms) {
+        CHECK(detector.Update(JcmsLiftDetector::LandRate, now));
+    }
+    CHECK_FALSE(detector.Update(0.0f, now));
+    CHECK_FALSE(detector.Update(0.5f, now + 5 * ms));
 }
 
 } // namespace

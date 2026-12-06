@@ -18,6 +18,7 @@
 #include <immintrin.h>
 #endif
 
+#include "common/assert.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
 #include "common/thread.h"
@@ -799,6 +800,35 @@ bool DmaPusher::Step() {
     return true;
 }
 
+LICHII_NO_INLINE bool DmaPusher::RunIncreasing3D(std::span<const CommandHeader> words,
+                                                 size_t word_offset) {
+    const u32 method = dma_state.method;
+    const u32 count = dma_state.method_count;
+    if (count > words.size() || method < non_puller_methods ||
+        method + count > MacroRegistersStart || semaphore_watch != 0 ||
+        VideoCommon::MmeCapture::active || puller.HasPendingAcquire()) {
+        return false;
+    }
+    auto* const engine = subchannels[dma_state.subchannel];
+    if (engine == nullptr ||
+        subchannel_type[dma_state.subchannel] != Engines::EngineTypes::Maxwell3D) {
+        return false;
+    }
+    auto* const maxwell3d = static_cast<Engines::Maxwell3D*>(engine);
+    if (!maxwell3d->GetNativeMacroEngine().native_turing) {
+        return false;
+    }
+    auto& split = VideoCommon::GpuSplit::Get();
+    for (u32 i = 0; i < count; ++i) {
+        maxwell3d->FrontCallMethod(system, split, method + i, words[i].argument, i + 1 == count);
+    }
+    dma_state.dma_word_offset = u64((word_offset + count - 1) * sizeof(u32));
+    dma_state.is_last_call = true;
+    dma_state.method = method + count;
+    dma_state.method_count = 0;
+    return true;
+}
+
 size_t DmaPusher::ProcessCommands(std::span<const CommandHeader> commands, size_t word_offset,
                                   std::string_view source, const CommandHeader* snapshot) {
     if (VideoCommon::MmeCapture::active && g_nx2_ampere) {
@@ -880,11 +910,18 @@ size_t DmaPusher::ProcessCommands(std::span<const CommandHeader> commands, size_
             auto const command_header = commands[index]; //can copy
             // No command active - this is the first word of a new one
             switch (command_header.mode) {
-            case SubmissionMode::Increasing:
+            case SubmissionMode::Increasing: {
                 SetState(command_header);
                 dma_state.non_incrementing = false;
                 dma_increment_once = false;
+                auto& split = VideoCommon::GpuSplit::Get();
+                const u32 count = dma_state.method_count;
+                if (split.Active() && split.FrontMacros() && count > 1 &&
+                    RunIncreasing3D(commands.subspan(index + 1), word_offset + index + 1)) {
+                    index += count;
+                }
                 break;
+            }
             case SubmissionMode::NonIncreasing:
                 SetState(command_header);
                 dma_state.non_incrementing = true;

@@ -24,12 +24,21 @@
 
 #include <JlCompress.h>
 #include <QClipboard>
+#include <QCoreApplication>
 #include <QFutureWatcher>
 #include <QGuiApplication>
 #include <QTimer>
 #include <QtConcurrentRun>
 
 namespace QtCommon::Content {
+
+namespace {
+// lupdate and the language files have this file's tr() calls under "QtCommon::Content":
+// translate them there.
+QString tr(const char* text) {
+    return QCoreApplication::translate("QtCommon::Content", text);
+}
+} // namespace
 
 namespace {
 
@@ -223,7 +232,7 @@ void InstallFirmware(const QString& location, bool recursive) {
 
     const auto pair = FirmwareManager::GetFirmwareVersion(*system);
     const auto firmware_data = pair.first;
-    const std::string display_version(firmware_data.display_version.data());
+    const std::string display_version = firmware_data.DisplayVersion();
 
     result = FirmwareInstallResult::Success;
     QtCommon::Frontend::Success(successTitle, GetFirmwareInstallResultString(result).arg(

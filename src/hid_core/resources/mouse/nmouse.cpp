@@ -20,6 +20,7 @@
 #include "hid_core/frontend/emulated_devices.h"
 #include "hid_core/hid_core.h"
 #include "hid_core/hid_result.h"
+#include "hid_core/resources/mouse/jcms.h"
 #include "hid_core/resources/mouse/nmouse.h"
 
 namespace Service::HID {
@@ -230,8 +231,10 @@ std::optional<Core::HID::NpadButton> Nmouse::Update(u64 aruid, bool pair_active)
     const bool enabled = pair_active && host_active;
     const auto* devices = hid_core.GetEmulatedDevices();
     const auto buttons = devices->GetMouseButtons();
+    const bool right_click =
+        buttons.right != 0 && GetJcmsBothHandsButton() != JcmsBothHandsButton::MouseRight;
     const auto mouse_pad_buttons =
-        NmouseWire::GetNpadButtons(buttons.left != 0, buttons.right != 0, session.use_left);
+        NmouseWire::GetNpadButtons(buttons.left != 0, right_click, session.use_left);
     const auto physical_buttons =
         enabled ? hid_core.GetEmulatedControllerByIndex(0)->GetNpadButtons().raw : NpadButton::None;
     const auto pad_buttons = mouse_pad_buttons | physical_buttons;

@@ -525,8 +525,25 @@ void GRenderWindow::UpdateMousePosition() {
     input_subsystem->GetMouse()->MouseMove(touch_x, touch_y);
     bool joycon2_mouse = false;
     if (QtCommon::emu_thread && isActiveWindow()) {
-        QtCommon::system->HIDCore().SetNmouseHostActive(true);
-        joycon2_mouse = QtCommon::system->HIDCore().IsJoycon2GuestMouseActive();
+        auto& hid_core = QtCommon::system->HIDCore();
+        hid_core.SetNmouseHostActive(true);
+        joycon2_mouse = hid_core.IsJoycon2GuestMouseActive();
+        if (!joycon2_mouse || !hid_core.IsJoycon2RelativeMouse()) {
+            joycon2_last_cursor.reset();
+        } else {
+            if (joycon2_last_cursor && pos != *joycon2_last_cursor) {
+                const auto [last_fb_x, last_fb_y] = ScaleTouch(*joycon2_last_cursor);
+                const auto [last_touch_x, last_touch_y] = MapToTouchScreen(last_fb_x, last_fb_y);
+                hid_core.AddJoycon2Motion(touch_x - last_touch_x, touch_y - last_touch_y);
+            }
+            if (pos == QPoint{center_x, center_y}) {
+                joycon2_last_cursor = pos;
+            } else {
+                QCursor::setPos(mapToGlobal(QPoint{center_x, center_y}));
+                // Where the cursor ended up: platforms that cannot warp it (Wayland) leave it.
+                joycon2_last_cursor = mapFromGlobal(QCursor::pos());
+            }
+        }
     }
     input_subsystem->GetMouse()->TouchMove(touch_x, touch_y);
     const bool mouse_panning = Settings::values.mouse_panning.GetValue();
@@ -718,6 +735,7 @@ bool GRenderWindow::event(QEvent* event) {
     if ((event->type() == QEvent::Leave || event->type() == QEvent::WindowDeactivate) &&
         QtCommon::system) {
         QtCommon::system->HIDCore().SetNmouseHostActive(false);
+        joycon2_last_cursor.reset();
     }
     if (event->type() == QEvent::TouchBegin) {
         TouchBeginEvent(static_cast<QTouchEvent*>(event));
@@ -738,6 +756,7 @@ void GRenderWindow::focusOutEvent(QFocusEvent* event) {
     if (QtCommon::system) {
         QtCommon::system->HIDCore().SetNmouseHostActive(false);
     }
+    joycon2_last_cursor.reset();
     input_subsystem->GetKeyboard()->ReleaseAllKeys();
     input_subsystem->GetTouchScreen()->ReleaseAllTouch();
     input_subsystem->GetMouse()->ReleaseAllButtons();

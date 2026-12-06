@@ -226,6 +226,7 @@ private:
     /// Remembers render target 0 of a draw that can hold Ocarina of Time's tonemapped image.
     void TrackOotTonemappedImage();
     bool TryNx2IndirectReset(bool is_indexed, u32 instance_count);
+    bool MayRunNx2IndirectReset(bool is_indexed, u32 instance_count, bool on_back);
 
     /// EDEN_NX2_RENDER_UNLEND, on the back: resolves the pipeline and the buffer half of a warm
     /// direct draw and posts the rest to GPURender. False when the draw has to be lent instead.

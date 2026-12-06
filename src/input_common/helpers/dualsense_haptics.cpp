@@ -13,6 +13,7 @@
 #include <string>
 
 #include "common/logging.h"
+#include "common/sdl_audio_mutex.h"
 #include "input_common/helpers/dualsense_haptics.h"
 
 namespace InputCommon {
@@ -66,6 +67,22 @@ bool IsDualSenseAudioDeviceName(const char* name) {
     return std::strstr(name, "DualSense") != nullptr ||
            std::strstr(name, "Wireless Controller") != nullptr;
 }
+
+// Takes the haptics' reference on SDL's audio subsystem the first time it succeeds, and returns
+// whether it is held. SDL counts references, so another user of SDL audio (the audio sink,
+// RenHDrum) quitting its own then can't stop the haptics stream. The reference is never given
+// back: the last SDL_QuitSubSystem runs SDL_QuitAudio, which frees state that SDL_PumpEvents
+// (SDL_UpdateAudio) reads on the thread that pumps SDL events, and Open and Close run on the
+// vibration thread. Serialized with the audio sink's references (Common::SdlAudioMutex); callers
+// hold haptics_mutex, which comes first in the lock order.
+bool AcquireAudio() {
+    std::scoped_lock lock{Common::SdlAudioMutex()};
+    static bool held = false;
+    if (!held) {
+        held = SDL_InitSubSystem(SDL_INIT_AUDIO);
+    }
+    return held;
+}
 } // Anonymous namespace
 
 DualSenseHaptics::~DualSenseHaptics() {
@@ -80,7 +97,7 @@ bool DualSenseHaptics::Open() {
         return false;
     }
 
-    if (!SDL_WasInit(SDL_INIT_AUDIO) && !SDL_InitSubSystem(SDL_INIT_AUDIO)) {
+    if (!AcquireAudio()) {
         LOG_ERROR(Input, "Failed to initialize SDL audio for DualSense haptics: {}",
                   SDL_GetError());
         device_in_use = false;

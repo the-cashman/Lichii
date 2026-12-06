@@ -1910,6 +1910,14 @@ bool ConfigureInputPlayer::IsInputAcceptable(const Common::ParamPackage& params)
         return true;
     }
 
+    // Joy-Con pairs take mouse buttons alongside a controller, so a Joy-Con 2 mouse can brake with
+    // ZL/ZR while the controller handles the rest.
+    if (params.Get("engine", "") == "mouse" && params.Has("button") &&
+        GetControllerTypeFromIndex(ui->comboControllerType->currentIndex()) ==
+            Core::HID::NpadStyleIndex::JoyconDual) {
+        return true;
+    }
+
     // Keyboard/Mouse
     if (ui->comboDevices->currentIndex() == 1 || ui->comboDevices->currentIndex() == 2) {
         return params.Get("engine", "") == "keyboard" || params.Get("engine", "") == "mouse";

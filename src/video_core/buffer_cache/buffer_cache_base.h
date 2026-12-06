@@ -58,6 +58,21 @@ namespace VideoCommon {
 
 using BufferId = Common::SlotId;
 
+struct Nx2ListCopyStamp {
+    u64 chunk{};
+    bool* superseded{};
+};
+
+template <typename Handle>
+struct Nx2ListPageCopy {
+    Handle src;
+    Handle dst;
+    BufferCopy region;
+    Nx2ListCopyStamp* stamp;
+    bool replaces;
+    bool superseded{};
+};
+
 using VideoCore::Surface::PixelFormat;
 using namespace Common::Literals;
 
@@ -474,7 +489,7 @@ public:
         return !early_pages.empty();
     }
     /// True when it recorded copies, which the GPU completes at `tick` (the caller submits).
-    bool Nx2CopyListPages(u64 tick);
+    bool Nx2CopyListPages(u64 tick, bool batch_compute = false);
     enum class Nx2ListRead { Unknown, Copied, Synced, NeedsSync, Pending };
     /// Front thread: Synced when guest memory holds the page `device_addr` lies in (flushed and
     /// written by no GPU work since), else Copied with `out` filled from the copy of its last
@@ -597,6 +612,11 @@ public:
     /// buffer binds and data since the previous call, or nullptr when they aren't known (then
     /// nothing is kept).
     void BeginGraphicsUniforms(const Nx2FastDraw::Delta* delta);
+
+    /// The vertex streams that resolved to memory, the ones BindHostVertexBuffers binds.
+    [[nodiscard]] u32 EnabledVertexBuffersMask() const noexcept {
+        return enabled_vertex_buffers_mask;
+    }
 
     Common::SpinRecursiveMutex mutex;
     Runtime& runtime;
@@ -1356,6 +1376,7 @@ private:
         /// write (Nx2ReadListCopy).
         bool draw_written{};
         std::optional<Nx2Staging> copy;
+        Nx2ListCopyStamp record;
     };
     std::mutex nx2_list_mutex; ///< nx2_list_pages: the split's front reads the copies
     std::unordered_map<DAddr, Nx2ListPage> nx2_list_pages;

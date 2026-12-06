@@ -44,6 +44,27 @@ struct JcmsHandInput {
 
 using JcmsInputs = std::array<std::array<JcmsHandInput, JcmsHandCount>, JcmsNpadCount>;
 
+// The mouse button held for both-hands mode, as stored in joycon2_mouse_both_hands_button.
+enum class JcmsBothHandsButton : u8 {
+    MouseBack,
+    MouseForward,
+    MouseRight,
+};
+
+JcmsBothHandsButton GetJcmsBothHandsButton();
+
+inline bool IsJcmsBothHandsHeld(Core::HID::MouseButton buttons, JcmsBothHandsButton button) {
+    switch (button) {
+    case JcmsBothHandsButton::MouseBack:
+        return buttons.back != 0;
+    case JcmsBothHandsButton::MouseForward:
+        return buttons.forward != 0;
+    case JcmsBothHandsButton::MouseRight:
+        return buttons.right != 0;
+    }
+    return false;
+}
+
 // A Joy-Con 2 in mouse mode lies on its rail: gravity points out of the rail side, which is +X on
 // the left Joy-Con and -X on the right one.
 inline void ApplyJcmsPlacedPose(Core::HID::SixAxisSensorState& state, JcmsHand hand) {
@@ -58,14 +79,37 @@ inline void ApplyJcmsPlacedPose(Core::HID::SixAxisSensorState& state, JcmsHand h
     state.attribute.is_connected.Assign(1);
 }
 
-class DesktopJcms {
+// A hand counts as lifted off its surface while its controller turns fast enough for a throw.
+// Resting noise and hand tremor stay far below LiftRate, and a lifted hand comes back down only
+// after LandAfterNs below LandRate.
+class JcmsLiftDetector {
 public:
-    JcmsInputs Sample(Core::HID::MousePosition position, bool connected, bool active,
-                      bool other_contact, JcmsHand hand, s32 width, s32 height);
+    static constexpr f32 LiftRate = 0.75f; // Rotations per second.
+    static constexpr f32 LandRate = 0.1f;
+    static constexpr s64 LandAfterNs = 300'000'000;
+
+    bool Update(f32 gyro_rate, s64 now_ns);
 
 private:
+    bool lifted{};
+    std::optional<s64> calm_since_ns;
+};
+
+class DesktopJcms {
+public:
+    /// With motion, the deltas come from it (touch screen units) instead of from the change in
+    /// the absolute position.
+    JcmsInputs Sample(Core::HID::MousePosition position, bool connected, bool active,
+                      bool other_contact, JcmsHand hand, s32 width, s32 height,
+                      bool both_hands = false,
+                      std::optional<std::array<f64, 2>> motion = std::nullopt);
+
+private:
+    enum class Moving : u8 { Left, Right, Both };
+
     std::array<f64, 2> last_position{};
-    std::optional<JcmsHand> last_moving_hand;
+    std::array<f64, 2> motion_remainder{};
+    std::optional<Moving> last_moving;
 };
 
 struct JcmsState {
@@ -204,14 +248,21 @@ private:
         bool pair_active{};
         bool active{};
         bool other_contact{};
+        bool both_hands{};
+        bool relative{};
+        std::array<s64, 2> motion_seen{};
+        std::array<JcmsLiftDetector, JcmsHandCount> lift_detectors{};
+        std::array<bool, JcmsHandCount> lifted{};
+        bool logged_lift{};
         std::optional<s64> paired_contact_since_ns;
         bool logged_paired_hold{};
+        bool logged_both_hands{};
         u8 placed{};
         std::array<bool, JcmsHandCount> logged_sample{};
         std::array<bool, JcmsHandCount> logged_contact{};
     };
 
-    void PublishPlaced();
+    void PublishHostState();
 
     Core::HID::HIDCore& hid_core;
     std::mutex mutex;

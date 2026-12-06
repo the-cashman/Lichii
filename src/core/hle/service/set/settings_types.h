@@ -5,7 +5,9 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
+#include <string>
 #include <type_traits>
 
 #include "common/bit_field.h"
@@ -444,6 +446,16 @@ struct FirmwareVersionFormat {
     std::array<u8, 0x40> version_hash;
     std::array<char, 0x18> display_version;
     std::array<char, 0x80> display_title;
+
+    // The file is copied as it is, so a field may fill its size with no NUL: read no further.
+    std::string DisplayVersion() const {
+        return std::string(display_version.begin(),
+                           std::find(display_version.begin(), display_version.end(), '\0'));
+    }
+    std::string DisplayTitle() const {
+        return std::string(display_title.begin(),
+                           std::find(display_title.begin(), display_title.end(), '\0'));
+    }
 };
 static_assert(sizeof(FirmwareVersionFormat) == 0x100, "FirmwareVersionFormat is an invalid size");
 static_assert(std::is_trivial_v<FirmwareVersionFormat>,

@@ -99,8 +99,9 @@ struct EngineValues {
 /// One draw's update of the view, by value.
 struct Packet {
     std::vector<u32> seed; ///< the whole register file, when the view starts over
-    boost::container::small_vector<RegPair, 16> words;
-    std::vector<BindValue> binds;
+    // Inline sizes that hold a typical draw's update: the back packs one per draw.
+    boost::container::small_vector<RegPair, 32> words;
+    boost::container::small_vector<BindValue, 8> binds;
     Flags consumed; ///< forwarded flags the previous draw cleared
     Flags raised;
     Flags cleared;

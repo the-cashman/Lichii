@@ -149,35 +149,73 @@ FileSys::VirtualFile GetGameFileFromPath(const FileSys::VirtualFilesystem& vfs,
     return vfs->OpenFile(path, FileSys::OpenMode::Read);
 }
 
-// Detect the platform and program before initializing the kernel memory layout and guest clock.
-std::optional<u64> FindSwitch2Program(const FileSys::VirtualFile& file, u64 program_id,
-                                      std::size_t program_index) {
+namespace {
+
+struct BaseProgram {
+    std::optional<u64> switch2;
+    // The title whose installed update replaces the program's ExeFS at boot, 0 when none does.
+    u64 updatable_title_id{};
+};
+
+BaseProgram ReadBaseProgram(const FileSys::VirtualFile& file, u64 program_id,
+                            std::size_t program_index) {
     if (FileSys::NupContainer::IsNupFile(file)) {
         FileSys::NupContainer nup{file};
         const auto program = nup.SelectProgram();
-        return program ? FileSys::ProgramMetadata::ReadSwitch2ProgramId(program->exefs)
-                       : std::nullopt;
+        return {program ? FileSys::ProgramMetadata::ReadSwitch2ProgramId(program->exefs)
+                        : std::nullopt};
     }
     const auto type = file != nullptr ? Loader::IdentifyFile(file) : Loader::FileType::Unknown;
+    const auto updatable = [program_index](u64 title_id) {
+        return program_index == 0 ? title_id : 0;
+    };
     if (type == Loader::FileType::NX) {
         const auto found = Loader::AppLoader_NX::ReadProgramPlatform(file, program_id);
-        return found && found->platform == 2 ? std::optional{found->program_id} : std::nullopt;
+        return {found && found->platform == 2 ? std::optional{found->program_id} : std::nullopt};
     }
     if (type == Loader::FileType::XCI || type == Loader::FileType::XCZ) {
         const FileSys::XCI xci{file, program_id, program_index};
-        return FileSys::ProgramMetadata::ReadSwitch2ProgramId(xci.GetProgramExeFS());
+        if (xci.GetStatus() == Loader::ResultStatus::Success || type == Loader::FileType::XCI) {
+            return {FileSys::ProgramMetadata::ReadSwitch2ProgramId(xci.GetProgramExeFS()),
+                    xci.GetStatus() == Loader::ResultStatus::Success
+                        ? updatable(xci.GetProgramTitleID())
+                        : 0};
+        }
     }
-    if (type == Loader::FileType::NSP || type == Loader::FileType::NSZ) {
+    // A PFS0-shaped .xcz is an NSP.
+    if (type == Loader::FileType::NSP || type == Loader::FileType::NSZ ||
+        type == Loader::FileType::XCZ) {
         const FileSys::NSP nsp{file, program_id, program_index};
-        return FileSys::ProgramMetadata::ReadSwitch2ProgramId(nsp.GetProgramExeFS());
+        return {FileSys::ProgramMetadata::ReadSwitch2ProgramId(nsp.GetProgramExeFS()),
+                nsp.IsExtractedType() ? 0 : updatable(nsp.GetProgramTitleID())};
     }
     if (type == Loader::FileType::NCA) {
         const FileSys::NCA nca{file};
-        const auto exefs = nca.GetStatus() == Loader::ResultStatus::Success ? nca.GetExeFS() : nullptr;
-        return FileSys::ProgramMetadata::ReadSwitch2ProgramId(exefs);
+        const bool loaded = nca.GetStatus() == Loader::ResultStatus::Success;
+        return {FileSys::ProgramMetadata::ReadSwitch2ProgramId(loaded ? nca.GetExeFS() : nullptr),
+                loaded ? updatable(nca.GetTitleId()) : 0};
     }
     const auto dir = file != nullptr ? file->GetContainingDirectory() : nullptr;
-    return FileSys::ProgramMetadata::ReadSwitch2ProgramId(dir);
+    return {FileSys::ProgramMetadata::ReadSwitch2ProgramId(dir)};
+}
+
+} // namespace
+
+std::optional<u64> FindSwitch2Program(const FileSys::VirtualFile& file, u64 program_id,
+                                      std::size_t program_index) {
+    return ReadBaseProgram(file, program_id, program_index).switch2;
+}
+
+// Detect the platform and program before initializing the kernel memory layout and guest clock.
+std::optional<u64> FindSwitch2Program(const System& system, const FileSys::VirtualFile& file,
+                                      u64 program_id, std::size_t program_index) {
+    const auto base = ReadBaseProgram(file, program_id, program_index);
+    if (base.updatable_title_id == 0) {
+        return base.switch2;
+    }
+    const FileSys::PatchManager patch{base.updatable_title_id, system.GetFileSystemController(),
+                                      system.GetContentProvider()};
+    return patch.GetSwitch2ProgramId(base.switch2);
 }
 
 struct System::Impl {
@@ -473,7 +511,7 @@ struct System::Impl {
 
         const auto file = GetGameFileFromPath(virtual_filesystem, filepath);
         const auto switch2_program_id =
-            FindSwitch2Program(file, params.program_id, params.program_index);
+            FindSwitch2Program(system, file, params.program_id, params.program_index);
         const bool switch2_program = switch2_program_id.has_value();
         Kernel::KSystemControl::SetApplicationProgramId(switch2_program_id.value_or(0));
         Settings::SetCurrentProgramIsSwitch2(switch2_program);

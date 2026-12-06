@@ -241,6 +241,7 @@ private:
     /// suspended the channel.
     size_t ProcessCommands(std::span<const CommandHeader> commands, size_t word_offset = 0,
                            std::string_view source = {}, const CommandHeader* snapshot = nullptr);
+    bool RunIncreasing3D(std::span<const CommandHeader> words, size_t word_offset);
     size_t command_resume_offset{}; ///< Words of the current entry done before a suspension
 
     void SetState(const CommandHeader& command_header);

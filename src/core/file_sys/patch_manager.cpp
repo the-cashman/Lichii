@@ -24,6 +24,7 @@
 #include "core/file_sys/control_metadata.h"
 #include "core/file_sys/ips_layer.h"
 #include "core/file_sys/patch_manager.h"
+#include "core/file_sys/program_metadata.h"
 #include "core/file_sys/registered_cache.h"
 #include "core/file_sys/romfs.h"
 #include "core/file_sys/vfs/vfs_cached.h"
@@ -1162,14 +1163,8 @@ std::vector<std::string> PatchManager::GetDisabledAddons() const {
     return disabled;
 }
 
-VirtualDir PatchManager::PatchExeFS(VirtualDir exefs, bool apply_update) const {
-    LOG_INFO(Loader, "Patching ExeFS for title_id={:016X}", title_id);
-
-    if (exefs == nullptr)
-        return exefs;
-
-    const auto disabled = GetDisabledAddons();
-
+std::unique_ptr<NCA> PatchManager::GetEnabledUpdate(
+    const std::vector<std::string>& disabled) const {
     bool update_disabled = true;
     std::optional<u32> enabled_version;
     bool checked_external = false;
@@ -1289,7 +1284,30 @@ VirtualDir PatchManager::PatchExeFS(VirtualDir exefs, bool apply_update) const {
         update = content_provider.GetEntry(update_tid, ContentRecordType::Program);
     }
 
-    if (!update_disabled && update != nullptr && update->GetExeFS() != nullptr) {
+    return update_disabled ? nullptr : std::move(update);
+}
+
+std::optional<u64> PatchManager::GetSwitch2ProgramId(std::optional<u64> base) const {
+    const auto update = GetEnabledUpdate(GetDisabledAddons());
+    const auto exefs = update != nullptr ? update->GetExeFS() : nullptr;
+    const auto npdm = exefs != nullptr ? exefs->GetFile("main.npdm") : nullptr;
+    ProgramMetadata metadata;
+    if (npdm == nullptr || metadata.Load(npdm) != Loader::ResultStatus::Success) {
+        return base;
+    }
+    return metadata.IsSwitch2() ? std::optional{metadata.GetTitleID()} : std::nullopt;
+}
+
+VirtualDir PatchManager::PatchExeFS(VirtualDir exefs, bool apply_update) const {
+    LOG_INFO(Loader, "Patching ExeFS for title_id={:016X}", title_id);
+
+    if (exefs == nullptr)
+        return exefs;
+
+    const auto disabled = GetDisabledAddons();
+    const auto update_tid = GetUpdateTitleID(title_id);
+    const auto update = GetEnabledUpdate(disabled);
+    if (update != nullptr && update->GetExeFS() != nullptr) {
         const auto version =
             FormatTitleVersion(content_provider.GetEntryVersion(update_tid).value_or(0));
         if (apply_update) {

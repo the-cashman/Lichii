@@ -1348,7 +1348,7 @@ SettingsPage::SettingsPage(QWidget* parent, bool per_game) : QWidget(parent) {
     back_row->setSpacing(8);
     auto* back = new CircleButton(QStringLiteral("caret-left"), 32);
     back->setAccessibleName(tr("Library"));
-    back->setToolTip(tr("Return to the library without applying changes"));
+    back->setToolTip(tr("Apply the changes and return to the library"));
     back_row->addWidget(back);
     back_row->addWidget(Text(tr("Library"), 13, 500, true), 1);
     sidebar->addLayout(back_row);

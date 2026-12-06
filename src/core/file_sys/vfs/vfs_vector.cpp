@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <limits>
 #include <utility>
 #include "core/file_sys/vfs/vfs_vector.h"
 
@@ -43,15 +44,28 @@ std::size_t VectorVfsFile::Read(u8* data_, std::size_t length, std::size_t offse
         return 0;
     }
     const auto read = (std::min)(length, data.size() - offset);
-    std::memcpy(data_, data.data() + offset, read);
+    // A zero-length read may come with a null buffer (an empty vector's data()), and memcpy must
+    // not be given a null pointer even to copy nothing.
+    if (read != 0) {
+        std::memcpy(data_, data.data() + offset, read);
+    }
     return read;
 }
 
 std::size_t VectorVfsFile::Write(const u8* data_, std::size_t length, std::size_t offset) {
+    // offset + length must not wrap: the resize below would be skipped and the copy would land
+    // before the buffer.
+    if (length > std::numeric_limits<std::size_t>::max() - offset) {
+        return 0;
+    }
     if (offset + length > data.size())
         data.resize(offset + length);
     const auto write = (std::min)(length, data.size() - offset);
-    std::memcpy(data.data() + offset, data_, write);
+    // The resize above still applies to a zero-length write; only the copy is skipped, as for
+    // Read.
+    if (write != 0) {
+        std::memcpy(data.data() + offset, data_, write);
+    }
     return write;
 }
 

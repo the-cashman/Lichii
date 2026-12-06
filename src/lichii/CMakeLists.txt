@@ -184,6 +184,7 @@ add_executable(lichii
     configuration/input_profiles.h
     configuration/shared_widget.cpp
     configuration/shared_widget.h
+    configuration/vibration_strengths.h
     debugger/console.cpp
     debugger/console.h
     debugger/controller.cpp

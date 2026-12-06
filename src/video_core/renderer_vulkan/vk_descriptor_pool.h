@@ -5,6 +5,8 @@
 
 #pragma once
 
+#include <memory>
+
 #include <map>
 #include <mutex>
 #include <shared_mutex>
@@ -75,6 +77,7 @@ class PipelineLayoutCache {
 public:
     struct Entry {
         vk::DescriptorSetLayout set;
+        vk::DescriptorSetLayout separate_set; ///< Set 1: large texture arrays, when any
         vk::PipelineLayout pipeline;
     };
 
@@ -133,8 +136,15 @@ public:
         return layout_cache;
     }
 
+    /// The graphics pipelines' set 1 cache (vk_graphics_pipeline.cpp), made on first use and
+    /// destroyed with the pool, before the device.
+    std::shared_ptr<void>& SeparateSets() noexcept {
+        return separate_sets;
+    }
+
 private:
     PipelineLayoutCache layout_cache;
+    std::shared_ptr<void> separate_sets;
     DescriptorBank& Bank(const Device& device, const DescriptorBankInfo& reqs);
     std::shared_mutex banks_mutex;
     std::vector<DescriptorBankInfo> bank_infos;

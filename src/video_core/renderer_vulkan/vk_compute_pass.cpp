@@ -629,13 +629,16 @@ void ASTCDecoderPass::Assemble(Image& image, const StagingBufferRef& map,
     const Target target{
         .image = image.Handle(),
         .aspect_mask = image.AspectMask(),
-        .initialized = image.ExchangeInitialization(),
+        .initialized = image.IsInitialized(),
         .level_view = [&image](s32 host_level) { return image.StorageImageView(host_level); },
         .wait = true,
         .levels = image.HostMipLevels(),
     };
     AssembleInto(image.info, image.host_level_offset, image.guest_size_bytes, target, map,
                  swizzles);
+    // Only once the decode is recorded: if recording throws, the image is left unmarked, so a
+    // later definition does not take it for one with contents.
+    void(image.ExchangeInitialization());
 }
 
 void ASTCDecoderPass::AssembleLayers(Image& image, const StagingBufferRef& map,
@@ -644,7 +647,7 @@ void ASTCDecoderPass::AssembleLayers(Image& image, const StagingBufferRef& map,
     const Target target{
         .image = image.Handle(),
         .aspect_mask = image.AspectMask(),
-        .initialized = image.ExchangeInitialization(),
+        .initialized = image.IsInitialized(),
         .level_view = [&image](s32 host_level) { return image.StorageImageView(host_level); },
         .wait = true,
         .layers = layers,
@@ -656,6 +659,9 @@ void ASTCDecoderPass::AssembleLayers(Image& image, const StagingBufferRef& map,
     };
     AssembleInto(image.info, image.host_level_offset, image.guest_size_bytes, target, map,
                  swizzles);
+    // Only once the decode is recorded: if recording throws, the image is left unmarked, so a
+    // later definition does not take it for one with contents.
+    void(image.ExchangeInitialization());
 }
 
 void ASTCDecoderPass::AssembleInto(const VideoCommon::ImageInfo& info, u32 skip,

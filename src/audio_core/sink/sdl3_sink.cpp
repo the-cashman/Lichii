@@ -13,33 +13,55 @@
 #include "audio_core/sink/sink_stream.h"
 #include "common/logging.h"
 #include "common/scope_exit.h"
+#include "common/sdl_audio_mutex.h"
 #include "core/core.h"
 
 namespace AudioCore::Sink {
 
 namespace {
 
-[[nodiscard]] bool InitializeAudio() {
-    if (!SDL_WasInit(SDL_INIT_AUDIO)) {
+/// Takes the sink's reference on SDL's audio subsystem the first time it is called, and returns
+/// whether the sink holds it. SDL counts references: audio stays up until every
+/// SDL_InitSubSystem(SDL_INIT_AUDIO) has had its SDL_QuitSubSystem. The reference is taken even
+/// when audio is up already: another user that started it first (RenHDrum's DualSense audio) quits
+/// its own reference when its pad goes away, which must not shut down the sink's streams.
+/// It is held for the rest of the process and never given back: the last SDL_QuitSubSystem runs
+/// SDL_QuitAudio, which frees state that SDL_PumpEvents (SDL_UpdateAudio) reads on the thread that
+/// pumps SDL events, without a lock this code could take. Sinks come and go on the emulation
+/// thread with every game, so a reference given back with the sink could end SDL audio under that
+/// thread.
+[[nodiscard]] bool AcquireAudio() {
+    std::scoped_lock lock{Common::SdlAudioMutex()};
+    static bool held = false;
+    if (held) {
+        return true;
+    }
+    const bool first = !SDL_WasInit(SDL_INIT_AUDIO);
+    if (first) {
         // See https://github.com/PCSX2/pcsx2/pull/12312
         // "SDL and cubeb backends previously resulted in different names for the output which
         // caused them be identified as different applications by the OS."
         //
         // Keep in sync with cubeb_sink.cpp name.
         SDL_SetHint("SDL_AUDIO_DEVICE_APP_NAME", "Lichii Latency Getter");
+    }
+    bool acquired = false;
 #ifdef __ANDROID__
+    if (first) {
         SDL_SetHintWithPriority(SDL_HINT_AUDIO_DRIVER, "openslES", SDL_HINT_OVERRIDE);
-        if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
+        acquired = SDL_InitSubSystem(SDL_INIT_AUDIO);
+        if (!acquired) {
             LOG_WARNING(Audio_Sink, "OpenSL ES audio initialization failed: {}; retrying default drivers", SDL_GetError());
             SDL_ResetHint(SDL_HINT_AUDIO_DRIVER);
         }
-#endif
-        if (!SDL_WasInit(SDL_INIT_AUDIO) && !SDL_InitSubSystem(SDL_INIT_AUDIO)) {
-            LOG_CRITICAL(Audio_Sink, "SDL_InitSubSystem audio failed: {}", SDL_GetError());
-            return false;
-        }
-        LOG_INFO(Audio_Sink, "SDL audio driver: {}", SDL_GetCurrentAudioDriver());
     }
+#endif
+    if (!acquired && !SDL_InitSubSystem(SDL_INIT_AUDIO)) {
+        LOG_CRITICAL(Audio_Sink, "SDL_InitSubSystem audio failed: {}", SDL_GetError());
+        return false;
+    }
+    LOG_INFO(Audio_Sink, "SDL audio driver: {}", SDL_GetCurrentAudioDriver());
+    held = true;
     return true;
 }
 
@@ -240,7 +262,7 @@ private:
 
 /// Configure the selected device name for both playback and capture streams.
 SDLSink::SDLSink(std::string_view target_device_name) {
-    if (InitializeAudio()) {
+    if (AcquireAudio()) {
         if (target_device_name != auto_device_name && !target_device_name.empty()) {
             output_device = target_device_name;
             input_device = target_device_name;
@@ -294,8 +316,9 @@ void SDLSink::SetSystemVolume(f32 volume) {
 }
 
 std::vector<std::string> ListSDLSinkDevices(bool capture) {
-    if (!InitializeAudio())
-        return {}; //no devices
+    if (!AcquireAudio()) {
+        return {}; // no devices
+    }
 
     std::vector<std::string> device_list;
     int device_count = 0;

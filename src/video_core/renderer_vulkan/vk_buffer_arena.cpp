@@ -1,7 +1,9 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <bit>
 #include <cstdlib>
+#include <string>
 
 #include <boost/container/small_vector.hpp>
 #include <boost/container/static_vector.hpp>
@@ -77,6 +79,12 @@ BufferArena::BufferArena(const Device& device_, Scheduler& scheduler_)
 BufferArena::~BufferArena() {
     if (pending == this) {
         pending = nullptr;
+    }
+    if (ChecksVertexReads()) {
+        LOG_INFO(Render_Vulkan,
+                 "Vertex bind check: {} draws checked, {} draws read vertex buffers not bound in "
+                 "their command buffer, {} of those draws with no vertex buffer bound in it",
+                 vertex_checks, vertex_misses, vertex_unbound);
     }
     if (!enabled) {
         return;
@@ -157,6 +165,7 @@ void BufferArena::BindVertices(u32 first, std::span<const VkBuffer> buffers,
                                std::span<const u64> strides, bool extended) {
     if (!enabled) {
         const size_t count = buffers.size();
+        NoteVerticesBound(first, count);
         offsets = offsets.first(count);
         sizes = sizes.first(count);
         strides = strides.first(count);
@@ -172,6 +181,18 @@ void BufferArena::BindVertices(u32 first, std::span<const VkBuffer> buffers,
     }
     Submit(Op::BindVertices, BindVerticesBody{first, extended},
            std::span<const VertexBinding>{bindings});
+}
+
+bool BufferArena::ChecksVertexReads() noexcept {
+    static const bool checks = [] {
+        const char* const value = std::getenv("EDEN_NX2_VERTEX_BIND_CHECK");
+        return value != nullptr && value[0] != '\0' && value[0] != '0';
+    }();
+    return checks;
+}
+
+void BufferArena::CheckVertexReads(const VertexReads& reads) {
+    Submit(Op::CheckVertexReads, reads);
 }
 
 void BufferArena::BindTransformFeedback(u32 first, std::span<const VkBuffer> buffers,
@@ -268,6 +289,9 @@ void BufferArena::PlayRecords(const VideoCommon::CommandArena& commands) {
         case Op::BindTransformFeedback:
             Exec(Arena::Body<BindFeedbackBody>(record),
                  Arena::Array<BindFeedbackBody, VertexBinding>(record));
+            break;
+        case Op::CheckVertexReads:
+            Exec(Arena::Body<VertexReads>(record), {});
             break;
         }
     });
@@ -441,6 +465,7 @@ void BufferArena::Exec(const BindIndexBody& body, std::span<const u8>) {
 }
 
 void BufferArena::Exec(const BindVertexBody& body, std::span<const u8>) {
+    NoteVerticesBound(body.index, 1);
     if (body.extended) {
         scheduler.Record([index = body.index, buffer = body.buffer, offset = body.offset,
                           size = body.size, stride = body.stride](vk::CommandBuffer cmdbuf) {
@@ -457,6 +482,7 @@ void BufferArena::Exec(const BindVertexBody& body, std::span<const u8>) {
 }
 
 void BufferArena::Exec(const BindVerticesBody& body, std::span<const VertexBinding> bindings) {
+    NoteVerticesBound(body.first, bindings.size());
     HandleArray buffers;
     VertexArray offsets, sizes, strides;
     for (const VertexBinding& binding : bindings) {
@@ -478,6 +504,38 @@ void BufferArena::Exec(const BindFeedbackBody& body, std::span<const VertexBindi
         sizes.push_back(binding.size);
     }
     RecordFeedback(scheduler, body.first, std::move(buffers), std::move(offsets), std::move(sizes));
+}
+
+void BufferArena::NoteVerticesBound(u32 first, size_t count) {
+    if (ChecksVertexReads()) {
+        vertex_binds.Note(scheduler.CurrentTick(), first, count);
+    }
+}
+
+void BufferArena::Exec(const VertexReads& body, std::span<const u8>) {
+    ++vertex_checks;
+    const u64 tick = scheduler.CurrentTick();
+    const u32 bound = vertex_binds.Bound(tick);
+    const u32 missing = vertex_binds.Missing(tick, body.reads);
+    if (missing == 0) {
+        return;
+    }
+    ++vertex_misses;
+    vertex_unbound += bound == 0 ? 1 : 0;
+    if (vertex_misses > 32 && !std::has_single_bit(vertex_misses)) {
+        return;
+    }
+    // AMD PAL reads a command buffer's unset vertex buffer table through its unbound descriptor
+    // SRD, which faults at 0xbeefdeadb000.
+    LOG_WARNING(Render_Vulkan,
+                "Vertex bind check: pipeline {:016x} (vs {:016x}, fs {:016x}) reads vertex "
+                "buffers {:#x}, {:#x} not bound in the command buffer of tick {} ({}): {:#x} "
+                "disabled streams, {:#x} enabled streams without memory, {:#x} enabled streams "
+                "not rebound; {} of {} checked draws so far",
+                body.pipeline, body.vertex, body.fragment, body.reads, missing, tick,
+                bound == 0 ? "none bound in it" : fmt::format("bound {:#x}", bound),
+                missing & body.disabled, missing & ~body.disabled & ~body.enabled,
+                missing & body.enabled, vertex_misses, vertex_checks);
 }
 
 } // namespace Vulkan

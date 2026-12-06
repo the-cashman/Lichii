@@ -142,6 +142,11 @@ public:
     /// Sends currently recorded work to the worker thread.
     void DispatchWork();
 
+    /// Identifies commands the recording thread still owns, not the Vulkan submission tick.
+    [[nodiscard]] u64 RecordingChunk() const noexcept {
+        return recording_chunk;
+    }
+
     /// Requests to begin a renderpass.
     void RequestRenderpass(const Framebuffer* framebuffer,
                            std::source_location location = std::source_location::current());
@@ -422,6 +427,7 @@ private:
     bool flush_pending{};
     u64 record_serial{};    ///< Commands recorded
     u64 submitted_serial{}; ///< record_serial at the last Flush or Finish
+    u64 recording_chunk{};
 
     class Command {
     public:

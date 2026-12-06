@@ -24,8 +24,9 @@ EDEN_NX2_FENCE_BATCH=1
 # Which fence the game waits for when it presents. 1 = the previous frame's: the game prepares the
 # next frame while the GPU finishes this one, and waits for this one too while the GPU is behind.
 # 0 = this frame's: no overlap. Any value other than 1 means 0, so =2 does not run two frames ahead.
-# Unset: per title. Ocarina of Time uses 1, Donkey Kong Bananza 0, and other titles wait for this
-# frame unless a GPU channel waits on a semaphore the game releases after the present.
+# Unset: per title. Ocarina of Time, Fire Emblem: Fortune's Weave and Kirby Air Riders use 1,
+# Donkey Kong Bananza and Splatoon Raiders 0, and other titles wait for this frame unless a GPU
+# channel waits on a semaphore the game releases after the present.
 # Ocarina of Time with =0 (or =2): 30.9 fps against 38.9 unset, same spot and settings.
 #EDEN_NX2_FRAMES_AHEAD=1
 

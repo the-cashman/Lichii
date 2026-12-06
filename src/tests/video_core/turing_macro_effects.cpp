@@ -563,3 +563,37 @@ TEST_CASE("List words: a word owed no more is not landed or patched", "[video_co
     REQUIRE(taken.size() == 1);
     CHECK(owed.Empty());
 }
+
+TEST_CASE("List words: ranges just past the first and last owed words find nothing",
+          "[video_core][macro]") {
+    using Words = std::vector<List::OwedWords::Word>;
+    List::OwedWords owed;
+    owed.Note(0x2, List::Placeholder(1, 0), 1);
+    owed.Note(0x1010, List::Placeholder(2, 0), 1);
+    CHECK_FALSE(owed.Overlaps(0, 2));
+    CHECK(owed.Overlaps(0, 3));
+    CHECK(owed.OverlapsOnBack(5, 1));
+    CHECK_FALSE(owed.OverlapsOnBack(6, 1));
+    CHECK_FALSE(owed.OverlapsOnBack(0x1014, 4));
+    CHECK(owed.OverlapsOnBack(0x1013, 4));
+    CHECK_FALSE(owed.Span(0x1014, 0x10).has_value());
+    CHECK(owed.Span(0x1011, 1) == std::pair<DAddr, DAddr>{0x1010, 0x1014});
+    CHECK(owed.Span(0, 0x2000) == std::pair<DAddr, DAddr>{0x2, 0x1014});
+
+    Words dropped;
+    u32 seen = 0;
+    owed.ForEach(
+        0x1014, 0x100,
+        [&](const List::OwedWords::Word&) {
+            ++seen;
+            return true;
+        },
+        dropped);
+    CHECK(seen == 0);
+    Words taken;
+    owed.Take(0x100c, 4, taken);
+    CHECK(taken.empty());
+    owed.Take(0x100d, 4, taken);
+    REQUIRE(taken.size() == 1);
+    CHECK(taken[0].address == 0x1010);
+}
