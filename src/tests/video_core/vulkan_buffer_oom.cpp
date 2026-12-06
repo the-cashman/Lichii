@@ -21,7 +21,6 @@
 #include "video_core/renderer_vulkan/vk_state_tracker.h"
 
 #include "common/common_types.h"
-#include "tests/video_core/vulkan_test_device.h"
 #include "video_core/renderer_vulkan/vk_multi_range_buffer.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_staging_buffer_pool.h"
@@ -34,7 +33,38 @@
 
 namespace {
 
-using TestDevice = VideoCore::Tests::VulkanTestDevice;
+// A device on any Vulkan driver (lavapipe in CI); the test skips without one.
+struct TestDevice {
+    TestDevice() {
+        library = Vulkan::OpenLibrary();
+        if (!library) {
+            SKIP("No Vulkan library");
+        }
+        try {
+            instance.emplace(Vulkan::CreateInstance(*library, dld, VK_API_VERSION_1_1));
+        } catch (const Vulkan::vk::Exception&) {
+            SKIP("No Vulkan instance");
+        }
+        for (const VkPhysicalDevice physical : instance->EnumeratePhysicalDevices()) {
+            try {
+                device.emplace(**instance, Vulkan::vk::PhysicalDevice(physical, dld),
+                               VK_NULL_HANDLE, dld);
+                break;
+            } catch (const Vulkan::vk::Exception&) {
+                continue;
+            }
+        }
+        if (!device) {
+            SKIP("No Vulkan device");
+        }
+        UNSCOPED_INFO(device->GetDriverName() << " " << device->GetModelName());
+    }
+
+    std::shared_ptr<Common::DynamicLibrary> library;
+    Vulkan::vk::InstanceDispatch dld;
+    std::optional<Vulkan::vk::Instance> instance;
+    std::optional<Vulkan::Device> device;
+};
 
 VkBufferCreateInfo TooLargeBuffer(const Vulkan::Device& device, VkBufferUsageFlags usage) {
     const VkPhysicalDeviceMemoryProperties memory =
