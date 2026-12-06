@@ -232,6 +232,11 @@ ResultStatus AppLoader_NSP::ReadProgramIds(std::vector<u64>& out_program_ids) {
     return ResultStatus::Success;
 }
 
+bool AppLoader_NSP::BootsInstalledUpdate() const {
+    // An extracted NSP loads its own ExeFS without the installed update.
+    return !nsp->IsExtractedType();
+}
+
 std::optional<u64> AppLoader_NSP::ReadSwitch2ProgramId(u64 program_id) const {
     if (file->GetName().ends_with(".xcz")) {
         return AppLoader::ReadSwitch2ProgramId(program_id);

@@ -76,6 +76,14 @@ constexpr inline SystemArchiveDescriptor GetSystemArchive(u64 title_id) {
     }
 }
 
+const char* GetSystemArchiveName(u64 title_id) {
+    return GetSystemArchive(title_id).name;
+}
+
+bool HasSystemArchiveSynthesizer(u64 title_id) {
+    return GetSystemArchive(title_id).supplier != nullptr;
+}
+
 VirtualFile SynthesizeSystemArchive(const u64 title_id) {
     auto const desc = GetSystemArchive(title_id);
     if (desc.name == nullptr) {

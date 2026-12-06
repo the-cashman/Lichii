@@ -19,6 +19,7 @@ public:
     ImageViewSlots() = default;
     explicit ImageViewSlots(const GenerationAllocator& allocator) : generations(allocator) {}
 
+    using Base::contains;
     using Base::operator[];
 
     template <typename... Args>

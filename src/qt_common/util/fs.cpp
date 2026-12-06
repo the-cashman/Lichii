@@ -4,6 +4,7 @@
 #include <charconv>
 #include <filesystem>
 
+#include <QCoreApplication>
 #include <QFile>
 #include <QInputDialog>
 #include <QJsonDocument>
@@ -16,6 +17,14 @@
 namespace fs = std::filesystem;
 
 namespace QtCommon::FS {
+
+namespace {
+// lupdate and the language files have this file's tr() calls under "QtCommon::FS":
+// translate them there.
+QString tr(const char* text) {
+    return QCoreApplication::translate("QtCommon::FS", text);
+}
+} // namespace
 namespace {
 
 u128 ReadLastOpenedProfile(const fs::path& root) {

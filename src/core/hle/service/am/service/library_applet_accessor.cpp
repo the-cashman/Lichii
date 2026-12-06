@@ -3,10 +3,16 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
+#include <cstring>
+#include <span>
+#include <vector>
+
 #include "common/settings.h"
 #include "core/hle/service/acc/profile_manager.h"
 #include "core/hle/service/am/applet_data_broker.h"
 #include "core/hle/service/am/applet_manager.h"
+#include "core/hle/service/am/frontend/applet_error.h"
 #include "core/hle/service/am/frontend/applet_profile_select.h"
 #include "core/hle/service/am/frontend/applets.h"
 #include "core/hle/service/am/library_applet_storage.h"
@@ -44,6 +50,28 @@ void ReplaceEmptyUuidWithCurrentUser(const std::shared_ptr<LibraryAppletStorage>
         return_arg.uuid_selected = *uuid;
         impl->Write(0, &return_arg, sizeof(return_arg));
     }
+}
+
+bool IsCommonArguments(std::span<const u8> header, s64 size) {
+    CommonArgumentVersion version{};
+    u32 declared_size{};
+    if (header.size() < sizeof(version) + sizeof(declared_size)) {
+        return false;
+    }
+    std::memcpy(&version, header.data(), sizeof(version));
+    std::memcpy(&declared_size, header.data() + sizeof(version), sizeof(declared_size));
+    return version <= CommonArgumentVersion::Version3 && declared_size == size;
+}
+
+void LogErrorAppletInput(const std::shared_ptr<LibraryAppletStorage>& impl, bool is_hle) {
+    const s64 size = impl->GetSize();
+    std::vector<u8> data(
+        static_cast<size_t>(std::clamp<s64>(size, 0, Frontend::ErrorAppletArgumentMaxSize)));
+    if (impl->Read(0, data.data(), data.size()).IsError() || IsCommonArguments(data, size)) {
+        return;
+    }
+    LOG_INFO(Service_AM, "Error applet input ({}): {}", is_hle ? "HLE" : "LLE",
+             Frontend::DescribeErrorAppletArgument(data));
 }
 
 } // namespace
@@ -155,6 +183,10 @@ Result ILibraryAppletAccessor::PushInData(SharedPointer<IStorage> storage) {
         if (is_ui_settings) {
             EnableSingleUserPlay(impl);
         }
+    }
+
+    if (m_applet->applet_id == AppletId::Error) {
+        LogErrorAppletInput(storage->GetImpl(), m_applet->frontend != nullptr);
     }
 
     m_broker->GetInData().Push(system.Kernel(), storage);

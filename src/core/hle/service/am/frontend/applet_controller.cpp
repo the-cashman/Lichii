@@ -15,9 +15,12 @@
 #include "core/hle/service/am/am.h"
 #include "core/hle/service/am/frontend/applet_controller.h"
 #include "core/hle/service/am/service/storage.h"
+#include "core/hle/service/hid/hid_server.h"
+#include "core/hle/service/sm/sm.h"
 #include "hid_core/frontend/emulated_controller.h"
 #include "hid_core/hid_core.h"
 #include "hid_core/hid_types.h"
+#include "hid_core/resource_manager.h"
 #include "hid_core/resources/npad/npad.h"
 
 namespace Service::AM::Frontend {
@@ -26,9 +29,10 @@ namespace Service::AM::Frontend {
 [[maybe_unused]] constexpr Result ResultControllerSupportNotSupportedNpadStyle{ErrorModule::HID,
                                                                                3102};
 
-static Core::Frontend::ControllerParameters ConvertToFrontendParameters(
-    ControllerSupportArgPrivate private_arg, ControllerSupportArgHeader header, bool enable_text,
-    std::vector<IdentificationColor> identification_colors, std::vector<ExplainText> text) {
+Core::Frontend::ControllerParameters ConvertToFrontendParameters(
+    const ControllerSupportArgPrivate& private_arg, ControllerSupportArgHeader header,
+    bool enable_text, std::vector<IdentificationColor> identification_colors,
+    std::vector<ExplainText> text) {
     Core::HID::NpadStyleTag npad_style_set;
     npad_style_set.raw = private_arg.style_set;
 
@@ -44,6 +48,7 @@ static Core::Frontend::ControllerParameters ConvertToFrontendParameters(
         .allow_pro_controller = npad_style_set.fullkey == 1,
         .allow_handheld = npad_style_set.handheld == 1,
         .allow_dual_joycons = npad_style_set.joycon_dual == 1,
+        .allow_joycon_2_pair = npad_style_set.RequestsJoyDual2(),
         .allow_left_joycon = npad_style_set.joycon_left == 1,
         .allow_right_joycon = npad_style_set.joycon_right == 1,
     };
@@ -118,8 +123,7 @@ void Controller::Initialize() {
     }
 
     switch (controller_private_arg.mode) {
-    case ControllerSupportMode::ShowControllerSupport:
-    case ControllerSupportMode::ShowControllerStrapGuide: {
+    case ControllerSupportMode::ShowControllerSupport: {
         const std::shared_ptr<IStorage> user_arg_storage = PopInData();
         ASSERT(user_arg_storage != nullptr);
 
@@ -146,6 +150,9 @@ void Controller::Initialize() {
         }
         break;
     }
+    case ControllerSupportMode::ShowControllerStrapGuide:
+        PopInData();
+        break;
     case ControllerSupportMode::ShowControllerFirmwareUpdate: {
         const std::shared_ptr<IStorage> update_arg_storage = PopInData();
         ASSERT(update_arg_storage != nullptr);
@@ -217,19 +224,48 @@ void Controller::Execute() {
                   "Controller Parameters: min_players={}, max_players={}, "
                   "keep_controllers_connected={}, enable_single_mode={}, enable_border_color={}, "
                   "enable_explain_text={}, allow_pro_controller={}, allow_handheld={}, "
-                  "allow_dual_joycons={}, allow_left_joycon={}, allow_right_joycon={}",
+                  "allow_dual_joycons={}, allow_joycon_2_pair={}, allow_left_joycon={}, "
+                  "allow_right_joycon={}",
                   parameters.min_players, parameters.max_players,
                   parameters.keep_controllers_connected, parameters.enable_single_mode,
                   parameters.enable_border_color, parameters.enable_explain_text,
                   parameters.allow_pro_controller, parameters.allow_handheld,
-                  parameters.allow_dual_joycons, parameters.allow_left_joycon,
+                  parameters.allow_dual_joycons, parameters.allow_joycon_2_pair,
+                  parameters.allow_left_joycon,
                   parameters.allow_right_joycon);
 
+        const bool require_complete_pair =
+            parameters.allow_joycon_2_pair && !parameters.allow_dual_joycons;
+        std::weak_ptr<HID::ResourceManager> caller_hid;
+        u64 caller_aruid{};
+        if (require_complete_pair) {
+            const auto controller_applet = applet.lock();
+            const auto caller = controller_applet ? controller_applet->caller_applet.lock() : nullptr;
+            const auto hid = system.ServiceManager().GetService<HID::IHidServer>("hid");
+            if (!caller || !hid) {
+                ConfigurationComplete(false);
+                break;
+            }
+            caller_aruid = caller->aruid.pid;
+            caller_hid = hid->GetResourceManager();
+        }
+
         frontend.ReconfigureControllers(
-            [this](bool is_success) { ConfigurationComplete(is_success); }, parameters);
+            [this, require_complete_pair, caller_hid, caller_aruid](bool is_success) {
+                if (is_success && require_complete_pair) {
+                    const auto resources = caller_hid.lock();
+                    is_success = resources &&
+                                 resources->GetNpad()->CompleteJoyDualPairsForTakeover(
+                                     system.Kernel(), caller_aruid);
+                }
+                ConfigurationComplete(is_success);
+            },
+            parameters);
         break;
     }
     case ControllerSupportMode::ShowControllerStrapGuide:
+        ConfigurationComplete(true);
+        break;
     case ControllerSupportMode::ShowControllerFirmwareUpdate:
     case ControllerSupportMode::ShowControllerKeyRemappingForSystem:
         UNIMPLEMENTED_MSG("ControllerSupportMode={} is not implemented",

@@ -8,6 +8,7 @@
 
 #include <array>
 #include <atomic>
+#include <string>
 #include <vector>
 #include <QByteArray>
 #include <QMetaType>
@@ -42,7 +43,6 @@ namespace UISettings {
 inline constexpr u32 AutomaticGameIconSize = 513;
 
 bool IsDarkTheme();
-bool IsLichiiTheme();
 
 struct ContextualShortcut {
     std::string keyseq;
@@ -58,19 +58,18 @@ struct Shortcut {
 };
 
 enum class Theme {
-    Default,
-    DefaultColorful,
     Dark,
-    DarkColorful,
-    MidnightBlue,
-    MidnightBlueColorful,
-    LichiiDark,
+    Light,
 };
 
-static constexpr Theme default_theme{Theme::LichiiDark};
+static constexpr Theme default_theme{Theme::Dark};
 
-using Themes = std::array<std::pair<const char*, const char*>, 8>;
+using Themes = std::array<std::pair<const char*, const char*>, 2>;
 extern const Themes themes;
+
+/// The new design's theme for a configured one: the classic Qt themes map to Dark, except the
+/// light "default" and "colorful" ones, which map to Light.
+std::string ThemeFromConfig(const std::string& theme);
 
 struct GameDir {
     std::string path;
@@ -97,7 +96,7 @@ struct Values {
 
     Setting<bool> single_window_mode{linkage, true, "singleWindowMode", Category::Ui};
     Setting<bool> fullscreen{linkage, false, "fullscreen", Category::Ui};
-    Setting<bool> preserve_window_size{linkage, false, "preserveWindowSize", Category::Ui};
+    Setting<bool> preserve_window_size{linkage, true, "preserveWindowSize", Category::Ui};
     Setting<bool> show_filter_bar{linkage, true, "showFilterBar", Category::Ui};
     Setting<bool> show_status_bar{linkage, true, "showStatusBar", Category::Ui};
     Setting<bool> show_menu_bar{linkage, false, "showMenuBar", Category::Ui};
@@ -173,7 +172,7 @@ struct Values {
     Setting<bool> show_console{linkage, false, "showConsole", Category::Ui};
 
     // Screenshots
-    Setting<bool> enable_screenshot_save_as{linkage, true, "enable_screenshot_save_as",
+    Setting<bool> enable_screenshot_save_as{linkage, false, "enable_screenshot_save_as",
                                             Category::Screenshots};
     Setting<u32> screenshot_height{linkage, 0, "screenshot_height", Category::Screenshots};
 
@@ -186,6 +185,7 @@ struct Values {
 
     // Optional key that enables the SteamGridDB icon fallback
     Setting<std::string> steamgriddb_api_key{linkage, {}, "steamgriddb_api_key", Category::Ui};
+    Setting<bool> steamgriddb_auto_art{linkage, true, "steamgriddb_auto_art", Category::Ui};
 
     std::string theme;
 
@@ -231,6 +231,8 @@ struct Values {
     Setting<Settings::GameListMode> game_list_mode{linkage, Settings::GameListMode::GridView,
                                                    "game_list_mode", Category::UiGameList};
     Setting<bool> show_game_name{linkage, false, "show_game_name", Category::UiGameList};
+    // The new design's banner height in pixels; 0 sizes it with the window.
+    Setting<u16, true> banner_height{linkage, 0, 0, 1024, "banner_height", Category::UiGameList};
 
     std::atomic_bool is_game_list_reload_pending{false};
     bool reset_game_list_cache_pending = false;

@@ -86,7 +86,7 @@ Common::Input::NfcState VirtualAmiibo::WriteNfcData(
                                       Common::FS::FileType::BinaryFile};
 
     if (!nfc_file.IsOpen()) {
-        LOG_ERROR(Core, "Amiibo is already on use");
+        LOG_ERROR(Core, "Could not open the amiibo file for writing");
         return Common::Input::NfcState::WriteFailed;
     }
 

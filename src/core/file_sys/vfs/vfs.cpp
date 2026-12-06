@@ -200,6 +200,28 @@ std::vector<u8> VfsFile::ReadBytes(std::size_t size, std::size_t offset) const {
     return out;
 }
 
+std::vector<u8> ReadDeliveredBytes(const VfsFile& file, std::size_t size, std::size_t offset) {
+    const std::size_t file_size = file.GetSize();
+    if (offset >= file_size || size == 0) {
+        return {};
+    }
+    size = (std::min)(size, file_size - offset);
+    std::vector<u8> out;
+    std::size_t step = 0x10000;
+    while (out.size() < size) {
+        const std::size_t at = out.size();
+        const std::size_t want = (std::min)(step, size - at);
+        out.resize(at + want);
+        const std::size_t got = file.Read(out.data() + at, want, offset + at);
+        if (got < want) {
+            out.resize(at + got);
+            break;
+        }
+        step *= 2;
+    }
+    return out;
+}
+
 std::vector<u8> VfsFile::ReadAllBytes() const {
     return ReadBytes(GetSize());
 }

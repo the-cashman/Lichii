@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <numeric>
 #include <cstdlib>
 #include <limits>
@@ -18,11 +19,13 @@
 #include <bit>
 #include <chrono>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 #if defined(_MSC_VER) && !defined(__clang__) && (defined(_M_X64) || defined(_M_IX86))
 #include <xmmintrin.h>
 #endif
+#include "common/cityhash.h"
 #include "common/container/unordered_map.h"
 #include <boost/container/small_vector.hpp>
 
@@ -43,6 +46,7 @@
 #include "video_core/host1x/gpu_device_memory_manager.h"
 #include "video_core/nx2.h"
 #include "video_core/nx2_profile.h"
+#include "video_core/rasterizer_download_area.h"
 #include "video_core/render_trace.h"
 #include "video_core/rasterizer_download_area.h"
 #include "video_core/texture_cache/conversion.h"
@@ -60,7 +64,8 @@ namespace VideoCommon {
 
 
 [[nodiscard]] inline bool UsesXenobladeLutLayout(u64 program_id) {
-    return program_id == 0x0400E95004038001ULL || program_id == 0x0400FF500E34A001ULL;
+    return program_id == 0x0400E95004038001ULL || program_id == 0x0400FF500E34A001ULL ||
+           program_id == 0x0400453019AA8001ULL || program_id == 0x0100453019AA8000ULL;
 }
 
 /// EDEN_NATIVE_DRAW_DIAGNOSTICS is read once: getenv scans the whole environment block on Windows.
@@ -279,7 +284,7 @@ void TextureCache<P>::RunGarbageCollector(bool out_of_memory, bool at_critical) 
     u64 mode_age = 0;
     u64 ticks_to_destroy = 0;
     size_t num_iterations = 0;
-    // Memory the images queued for a write-back give back when they go (after their swizzle), so
+    // Memory the images queued for a write-back give back when they go (after their write-back), so
     // the pass's modes see it already.
     u64 pending_freed_bytes = 0;
     const auto UsedMemory = [&] {
@@ -365,18 +370,51 @@ void TextureCache<P>::RunGarbageCollector(bool out_of_memory, bool at_critical) 
         ImageId image_id;
         WriteBackCopies copies;
         DownloadMap map;
+        const char* trace_reason; ///< DeleteReason when it was queued
+        bool reserved = true;     ///< map not yet given back (FreeDeferredStagingBuffer)
     };
     boost::container::small_vector<PendingWriteBack, 16> pending_write_backs;
     size_t pending_write_back_bytes = 0;
+    // When something throws before the batch is written back (no staging memory, a failed copy),
+    // its reserved staging buffers go back to the pool here. The pool retires them at the current
+    // tick, so it hands one out again only once the GPU is past the copies recorded into it.
+    SCOPE_EXIT {
+        for (PendingWriteBack& entry : pending_write_backs) {
+            if (entry.reserved) {
+                runtime.FreeDeferredStagingBuffer(entry.map);
+            }
+        }
+    };
     const auto IsPending = [&](ImageId image_id) {
         return std::ranges::any_of(pending_write_backs, [image_id](const PendingWriteBack& entry) {
             return entry.image_id == image_id;
         });
     };
+    // The device range a write-back lands in. A sparse or otherwise non-contiguous image's guest
+    // range maps to device memory in pieces, not to [cpu_addr, cpu_addr_end): everything.
+    const auto LandingFor = [](const Image& image) {
+        return True(image.flags & (ImageFlagBits::Sparse | ImageFlagBits::NonContiguous))
+                   ? std::pair<DAddr, DAddr>{0, ~DAddr{0}}
+                   : std::pair<DAddr, DAddr>{image.cpu_addr, image.cpu_addr_end};
+    };
+    const auto OverlapsPending = [&](const Image& image) {
+        const auto [begin, end] = LandingFor(image);
+        return std::ranges::any_of(pending_write_backs, [&](const PendingWriteBack& entry) {
+            const auto [pending_begin, pending_end] = LandingFor(slot_images[entry.image_id]);
+            return pending_begin < end && begin < pending_end;
+        });
+    };
+    // The mode that picked an image, for EDEN_NX2_TC_TRACE. A write-back victim goes after its
+    // write-back, when the pass may have changed the mode, so it keeps the one it was picked in.
+    const auto DeleteReason = [&] {
+        return evict_bad_overlaps   ? "gc-bad-overlap"
+               : aggressive_mode    ? "gc-aggressive"
+               : high_priority_mode ? "gc-high-priority"
+                                    : "gc";
+    };
     // `download_queued`: an overlap write-back still reads the image on the GPU.
-    const auto RemoveImage = [this, &aggressive_mode, &high_priority_mode,
-                              &evict_bad_overlaps](ImageId image_id, bool must_download,
-                                                   bool download_queued) {
+    const auto RemoveImage = [this](ImageId image_id, bool downloaded, bool download_queued,
+                                    const char* reason) {
         auto& image = slot_images[image_id];
         if (True(image.flags & ImageFlagBits::Tracked)) {
             UntrackImage(image, image_id);
@@ -392,12 +430,9 @@ void TextureCache<P>::RunGarbageCollector(bool out_of_memory, bool at_critical) 
         }
         ++(True(image.flags & ImageFlagBits::CostlyLoad) ? gc_costly_deletes : gc_deletes);
         trace_delete_flags = static_cast<u32>(image.flags);
-        trace_delete_downloaded = must_download;
+        trace_delete_downloaded = downloaded;
         UnregisterImage(image_id);
-        trace_delete_reason = evict_bad_overlaps   ? "gc-bad-overlap"
-                              : aggressive_mode    ? "gc-aggressive"
-                              : high_priority_mode ? "gc-high-priority"
-                                                   : "gc";
+        trace_delete_reason = reason;
         DeleteImage(image_id, !download_queued && image.scale_tick > frame_tick + 5);
     };
     const auto FlushWriteBacks = [&] {
@@ -411,13 +446,7 @@ void TextureCache<P>::RunGarbageCollector(bool out_of_memory, bool at_critical) 
         // writes there collected from then on store their bytes once it has ended
         // (DownloadLanding::Await), and one collected before is still pending. An image under a
         // pending one isn't written back and stays cached, as if the collector hadn't picked it:
-        // its bytes would land over the guest's newer ones. (A sparse image's device range isn't
-        // one range: its landing covers everything, and any pending write keeps it.)
-        const auto LandingFor = [](const Image& image) {
-            return True(image.flags & ImageFlagBits::Sparse)
-                       ? std::pair<DAddr, DAddr>{0, ~DAddr{0}}
-                       : std::pair<DAddr, DAddr>{image.cpu_addr, image.cpu_addr_end};
-        };
+        // its bytes would land over the guest's newer ones.
         const auto IsWrittenByCpu = [this](DAddr begin, DAddr end) {
             bool written = false;
             if (pending_cpu_writes) {
@@ -429,34 +458,38 @@ void TextureCache<P>::RunGarbageCollector(bool out_of_memory, bool at_critical) 
         };
         for (PendingWriteBack& entry : pending_write_backs) {
             Image& image = slot_images[entry.image_id];
-            bool written_by_cpu;
-            bool written_back = false;
+            bool kept = false;
+            bool written = false;
             {
                 const auto [landing_begin, landing_end] = LandingFor(image);
                 const VideoCore::DownloadLanding landing{
                     landing_begin, landing_end, VideoCore::DownloadLanding::Source::TextureCache};
-                written_by_cpu = IsWrittenByCpu(landing_begin, landing_end);
-                if (!written_by_cpu) {
-                    // Newer data that landed over it stays; overlap write-backs this pass queued
-                    // land after it (upstream #2134).
-                    boost::container::small_vector<WritebackRanges::TickedRange, 8> queued;
-                    for (const auto& download : overlap_downloads) {
-                        queued.push_back({download.cpu_addr, download.cpu_addr + download.size,
-                                          download.tick});
+                try {
+                    kept = IsWrittenByCpu(landing_begin, landing_end);
+                    if (!kept) {
+                        // Newer data that landed over it stays; write-backs this pass queued land
+                        // after it.
+                        boost::container::small_vector<WritebackRanges::TickedRange, 8> queued;
+                        for (const auto& download : overlap_downloads) {
+                            queued.push_back({download.cpu_addr,
+                                              download.cpu_addr + download.size, download.tick});
+                        }
+                        KeepRanges newer;
+                        KeepNewerLanded(image, image.modification_tick, newer, queued);
+                        written = WriteBackImage(image, entry.copies, entry.map.mapped_span, newer);
                     }
-                    KeepRanges newer;
-                    KeepNewerLanded(image, image.modification_tick, newer, queued);
-                    // Through the image's own address space (WriteBackImage), not the bound
-                    // channel's; false when none maps it any more.
-                    written_back =
-                        WriteBackImage(image, entry.copies, entry.map.mapped_span, newer);
+                } catch (const std::bad_alloc&) {
+                    // As the per-image write-back did: the image stays for a later pass.
+                    NoteHostOutOfMemory("write back", image);
+                    kept = true;
                 }
             }
             runtime.FreeDeferredStagingBuffer(entry.map);
-            if (written_by_cpu) {
+            entry.reserved = false;
+            if (kept) {
                 continue;
             }
-            if (!written_back) {
+            if (!written) {
                 MarkStale(image);
             } else {
                 // Older write-backs still queued keep what this one wrote, and later ones see it as
@@ -472,7 +505,7 @@ void TextureCache<P>::RunGarbageCollector(bool out_of_memory, bool at_critical) 
                 NoteFlushed(image);
             }
             ++gc_download_deletes;
-            RemoveImage(entry.image_id, true, false);
+            RemoveImage(entry.image_id, true, false, entry.trace_reason);
         }
         pending_write_backs.clear();
         pending_write_back_bytes = 0;
@@ -482,18 +515,36 @@ void TextureCache<P>::RunGarbageCollector(bool out_of_memory, bool at_critical) 
         if (pending_write_back_bytes + image.unswizzled_size_bytes > MaxWriteBackBatchBytes) {
             FlushWriteBacks();
         }
-        auto map = runtime.DownloadStagingBuffer(image.unswizzled_size_bytes, true);
         auto copies = FullDownloadCopies(image.info);
-        image.DownloadMemory(map, copies);
+        // Room first: once the buffer is reserved, nothing but the copy may throw before the
+        // entry that gives it back is queued.
+        pending_write_backs.reserve(pending_write_backs.size() + 1);
+        auto map = [&] {
+            try {
+                return runtime.DownloadStagingBuffer(image.unswizzled_size_bytes, true);
+            } catch (...) {
+                // No staging memory while the batch holds its own: write the batch back, which
+                // gives its buffers back, and try once more with this image alone.
+                if (pending_write_backs.empty()) {
+                    throw;
+                }
+            }
+            FlushWriteBacks();
+            return runtime.DownloadStagingBuffer(image.unswizzled_size_bytes, true);
+        }();
+        PendingWriteBack& queued = pending_write_backs.emplace_back(
+            PendingWriteBack{image_id, std::move(copies), std::move(map), DeleteReason()});
+        // Queued first, so the guard above gives the buffer back if the copy throws.
+        image.DownloadMemory(queued.map, queued.copies);
         pending_write_back_bytes += image.unswizzled_size_bytes;
         pending_freed_bytes += (image.HasScaled() ? GetScaledImageSizeBytes(image) : 0) +
                                ImageMemoryBytes(image);
-        pending_write_backs.push_back({image_id, std::move(copies), std::move(map)});
     };
     const auto Cleanup = [this, &num_iterations, &high_priority_mode, &aggressive_mode, &CanEvict,
-                          &keep, &keep_ticks, out_of_memory, &overlap_downloads,
-                          download_overlaps, async_downloads, &QueueWriteBack, &IsPending,
-                          &RemoveImage, &UsedMemory](ImageId image_id) {
+                          &keep, &keep_ticks, out_of_memory, &overlap_downloads, download_overlaps,
+                          async_downloads, &QueueWriteBack, &FlushWriteBacks, &IsPending,
+                          &OverlapsPending, &DeleteReason, &RemoveImage,
+                          &UsedMemory](ImageId image_id) {
         if (num_iterations == 0) {
             return true;
         }
@@ -501,15 +552,24 @@ void TextureCache<P>::RunGarbageCollector(bool out_of_memory, bool at_critical) 
         if (IsPending(image_id) || !CanEvict(image_id, &must_download)) {
             return false;
         }
+        // What this one marks (stale pages, a lost or queued write-back) goes over what queued
+        // write-backs under it write, as when they were written back at once. Deleting those can
+        // also clear its BadOverlap (one was its last bad overlap): it then holds GPU-written
+        // bytes of its own and must be written back, or kept, as when the overlap had gone first.
+        if (!must_download && OverlapsPending(slot_images[image_id])) {
+            FlushWriteBacks();
+            if (!CanEvict(image_id, &must_download)) {
+                return false;
+            }
+        }
         --num_iterations;
-        auto& image = slot_images[image_id];
         if (must_download) {
-            QueueWriteBack(image, image_id);
+            QueueWriteBack(slot_images[image_id], image_id);
         } else {
+            auto& image = slot_images[image_id];
             bool download_queued = false;
             // A GPU-written overlap the collector may write back, and whether newer write-backs
-            // already hold all of it (then its data is not lost with it). Only must_download's
-            // complement: an overlap is BadOverlap.
+            // already hold all of it (then its data is not lost with it).
             const bool overlap_writeback =
                 download_overlaps && True(image.flags & ImageFlagBits::BadOverlap) &&
                 (async_downloads || image.guest_size_bytes <= OverlapDownloadMaxBytes()) &&
@@ -551,7 +611,7 @@ void TextureCache<P>::RunGarbageCollector(bool out_of_memory, bool at_critical) 
                 }
                 MarkStale(image); // before UntrackImage (see MarkStale)
             }
-            RemoveImage(image_id, false, download_queued);
+            RemoveImage(image_id, false, download_queued, DeleteReason());
         }
         if (out_of_memory) {
             return false;
@@ -688,9 +748,13 @@ void TextureCache<P>::RunGarbageCollector(bool out_of_memory, bool at_critical) 
         evict_old_costly = false;
     }
     Collect();
-    // A spill collect takes the aggressive pass only while the passes above freed nothing.
-    if (out_of_memory || UsedMemory() >= critical_memory ||
-        (at_critical && UsedMemory() >= usage_at_start)) {
+    // A spill collect takes the aggressive pass only while the passes above freed nothing. What
+    // they freed is known once their write-backs ran: one under a pending CPU write stays cached.
+    if (!out_of_memory) {
+        FlushWriteBacks();
+    }
+    if (out_of_memory || total_used_memory >= critical_memory ||
+        (at_critical && total_used_memory >= usage_at_start)) {
         Configure(true);
         Collect();
     }
@@ -1024,6 +1088,11 @@ void TextureCache<P>::ReloadUnderLanded(DAddr cpu_addr, u64 size, u64 tick) {
     ForEachImageInRegion(cpu_addr, size, [tick](ImageId, ImageBase& image) {
         if (False(image.flags & ImageFlagBits::GpuModified) && image.modification_tick <= tick) {
             image.flags |= ImageFlagBits::CpuModified;
+            NoteSamplingChange();
+            if (False(image.flags & (ImageFlagBits::AcceleratedUpload |
+                                     ImageFlagBits::SparseLayers | ImageFlagBits::CompactLayers))) {
+                image.dirty_layers.clear();
+            }
         }
     });
 }
@@ -1827,8 +1896,25 @@ void TextureCache<P>::TickFrame() {
                             : (std::numeric_limits<u64>::max)();
                     critical_memory = (std::min)(critical_memory, host_critical);
                     retention_budget = RetentionBudget(retention_budget, budget);
-                    const u64 room_margin =
-                        (std::min)(fit_margin + slack_margin, retention_budget / 2);
+                    // Room for a scene change. With the retention limit only the block slack
+                    // under the budget, the old scene's images (all used in the last 150 frames)
+                    // filled the card, and the new scene's render targets went to host memory:
+                    // Splatoon Raiders at 1.5x on a 12 GB RTX 4070 SUPER (10.3 GB budget) spilled
+                    // 0.7 GB in 3 s and ~3 GB over 20 s, at 3-5 fps. Keep a fixed reserve on cards
+                    // whose budget can afford it, so the collector starts on the old scene before
+                    // the new one runs out of room. The spill margin is an answer to the same
+                    // thing after the fact, so the larger of the two applies.
+                    // EDEN_NX2_TC_BURST_RESERVE_MIB=<MiB> sets it (0 turns it off).
+                    static const u64 burst_override = [] {
+                        const char* value = std::getenv("EDEN_NX2_TC_BURST_RESERVE_MIB");
+                        return value != nullptr ? (std::strtoull(value, nullptr, 10) << 20) + 1
+                                                : u64{0};
+                    }();
+                    const u64 burst_reserve = burst_override != 0 ? burst_override - 1
+                                              : retention_budget >= 8_GiB ? u64{1_GiB}
+                                                                          : u64{0};
+                    const u64 room_margin = (std::min)(
+                        (std::max)(fit_margin, burst_reserve) + slack_margin, retention_budget / 2);
                     retention_limit = (std::min)(retention_budget - room_margin, host_critical);
                     expected_memory = critical_memory - (std::min)(margin, critical_memory / 2);
                     ApplyThresholdOverrides(false);
@@ -1898,11 +1984,12 @@ void TextureCache<P>::TickFrame() {
                         LogThresholds();
                         LOG_INFO(HW_GPU,
                                  "Memory margins: base {} MiB, out of memory {} MiB, host spill {} "
-                                 "MiB, block slack {} MiB, not textures {} MiB; budget {} MiB, "
-                                 "retention limit {} MiB (lowest budget lately {} MiB)",
+                                 "MiB, block slack {} MiB, burst reserve {} MiB, not textures {} "
+                                 "MiB; budget {} MiB, retention limit {} MiB (lowest budget "
+                                 "lately {} MiB)",
                                  margin >> 20, pressure_margin >> 20, spill_margin >> 20,
-                                 slack_margin >> 20, other_memory >> 20, budget >> 20,
-                                 retention_limit >> 20, retention_budget >> 20);
+                                 slack_margin >> 20, burst_reserve >> 20, other_memory >> 20,
+                                 budget >> 20, retention_limit >> 20, retention_budget >> 20);
                         if (commit_room) {
                             LOG_INFO(HW_GPU,
                                      "Host memory: {} MiB of commit left for this process, {}",
@@ -2020,6 +2107,17 @@ void TextureCache<P>::TickFrame() {
                  superseded_clean_deletes + superseded_rewritten_deletes,
                  superseded_rewritten_deletes, superseded_unproven);
         superseded_clean_deletes = superseded_rewritten_deletes = superseded_unproven = 0;
+        if (tc_recycled_left != 0 ||
+            std::ranges::any_of(tc_recycled_defined, [](u64 count) { return count != 0; })) {
+            LOG_INFO(HW_GPU,
+                     "Texture cache last 600 frames: pooled images given zeros: {} stale-page "
+                     "skips, {} memory backoffs, {} layered uploads without memory, {} uploads "
+                     "without memory; {} left as they were",
+                     tc_recycled_defined[0], tc_recycled_defined[1], tc_recycled_defined[2],
+                     tc_recycled_defined[3], tc_recycled_left);
+        }
+        tc_recycled_defined = {};
+        tc_recycled_left = 0;
         tc_stale_skips = tc_stale_skip_bytes = tc_stale_gpu_written = 0;
         images_uploaded = uploaded_bytes = largest_upload = layer_uploads = 0;
         astc_opaque_images = astc_alpha_images = 0;
@@ -2162,22 +2260,176 @@ bool TextureCache<P>::PublishComputeCollisionImage(u32 index) {
 }
 
 template <class P>
+u64 TextureCache<P>::ViewRangeKey(std::span<const ImageViewInOut> views, u64 key) {
+    if (key != 0) {
+        return key;
+    }
+    view_range_scratch.resize(views.size());
+    for (size_t i = 0; i < views.size(); ++i) {
+        view_range_scratch[i] = views[i].index;
+    }
+    return Common::CityHash64(reinterpret_cast<const char*>(view_range_scratch.data()),
+                              views.size() * sizeof(u32)) |
+           1;
+}
+
+template <class P>
+const std::vector<ImageViewInOut>* TextureCache<P>::ReuseImageViewRange(
+    std::span<ImageViewInOut> views, u64 key, u64* fill_serial) {
+    const bool keyed = key != 0;
+    const auto it = kept_view_ranges.find(ViewRangeKey(views, key));
+    if (it == kept_view_ranges.end()) {
+        return nullptr;
+    }
+    KeptViewRange& kept = it->second;
+    if (!kept.sampling_serial || kept.frame != frame_tick ||
+        kept.removal_serial != image_view_removal_serial ||
+        kept.epoch != scale_epoch ||
+        kept.image_table != &channel_state->graphics_image_table ||
+        kept.image_changes != channel_state->graphics_image_table.changes ||
+        kept.memory != gpu_memory || kept.ids.size() != views.size() ||
+        (!keyed && kept.indices != view_range_scratch) ||
+        !channel_state->graphics_image_table.MatchesSnapshot(*gpu_memory, kept.headers)) {
+        return nullptr;
+    }
+    const u64 sampling_serial = g_sampling_change_serial.load(std::memory_order_relaxed);
+    if (kept.sampling_serial != sampling_serial) {
+        if (SampledViewsChange(kept.distinct)) {
+            return nullptr;
+        }
+        kept.sampling_serial = sampling_serial;
+    }
+    for (size_t i = 0; i < views.size(); ++i) {
+        views[i].id = kept.ids[i];
+    }
+    if (fill_serial != nullptr) {
+        *fill_serial = kept.fill_serial;
+    }
+    return &kept.distinct;
+}
+
+template <class P>
+const std::vector<ImageViewInOut>* TextureCache<P>::KeepImageViewRange(
+    std::span<const ImageViewInOut> views, u64 key, u64* fill_serial) {
+    const bool keyed = key != 0;
+    const u64 range_key = ViewRangeKey(views, key);
+    if (kept_view_ranges.size() >= 256 && !kept_view_ranges.contains(range_key)) {
+        // Ranges of this frame stay: the draw being configured may point at them.
+        std::erase_if(kept_view_ranges,
+                      [this](const auto& item) { return item.second.frame != frame_tick; });
+    }
+    KeptViewRange& kept = kept_view_ranges[range_key];
+    if (keyed) {
+        kept.indices.clear();
+    } else {
+        kept.indices = view_range_scratch;
+    }
+    kept.ids.resize(views.size());
+    view_header_scratch.resize(views.size());
+    const auto& image_table = channel_state->graphics_image_table;
+    const bool byte_offsets = Tegra::Texture::UsesHeaderByteOffsetHandles(
+        gpu_memory->UsesNativeTiling(), Settings::GetCurrentProgramID());
+    bool all_bound = true;
+    for (size_t i = 0; i < views.size(); ++i) {
+        kept.ids[i] = views[i].id;
+        const u32 index =
+            Tegra::Texture::TextureHeaderIndex(views[i].index, image_table.current_limit,
+                                               byte_offsets);
+        view_header_scratch[i] = index;
+        all_bound &= !image_table.ContainsIndex(index) || image_table.bound_ids[index] == views[i].id;
+    }
+    image_table.CaptureSnapshot(view_header_scratch, kept.headers);
+    kept.headers.valid &= all_bound;
+    kept.distinct.assign(views.begin(), views.end());
+    std::ranges::sort(kept.distinct, {}, [](const ImageViewInOut& view) { return view.id.index; });
+    kept.distinct.erase(std::unique(kept.distinct.begin(), kept.distinct.end(),
+                                    [](const ImageViewInOut& lhs, const ImageViewInOut& rhs) {
+                                        return lhs.id == rhs.id;
+                                    }),
+                        kept.distinct.end());
+    kept.frame = frame_tick;
+    const u64 sampling_serial = g_sampling_change_serial.load(std::memory_order_relaxed);
+    const bool native_gob = gpu_memory->UsesNativeTiling() &&
+                            std::ranges::any_of(kept.distinct, [&](const ImageViewInOut& view) {
+                                const ImageId image_id =
+                                    view.id ? slot_image_views[view.id].image_id : ImageId{};
+                                return image_id && slot_images[image_id].info.maxwell_gob_layout;
+                            });
+    if (native_gob || SampledViewsChange(kept.distinct)) {
+        kept.sampling_serial.reset();
+    } else {
+        kept.sampling_serial = sampling_serial;
+    }
+    kept.removal_serial = image_view_removal_serial;
+    kept.image_changes = channel_state->graphics_image_table.changes;
+    kept.epoch = scale_epoch;
+    kept.image_table = &channel_state->graphics_image_table;
+    kept.memory = gpu_memory;
+    kept.fill_serial = ++next_fill_serial;
+    if (fill_serial != nullptr) {
+        *fill_serial = kept.fill_serial;
+    }
+    return &kept.distinct;
+}
+
+/// FillImageViews' table of the image views one pass visited, by texture header index.
+struct FillImageViewsTable {
+    static constexpr u32 SIZE = 16384;
+    std::array<u32, SIZE> stamps{};
+    std::array<u32, SIZE> keys{};
+    std::array<ImageViewId, SIZE> ids{};
+    u32 stamp{};
+};
+
+template <class P>
 void TextureCache<P>::FillImageViews(std::span<ImageViewInOut> views, bool compute, bool blacklist) {
+    // Large lists repeat few textures many times (Kirby Air Riders binds 4,096 elements of ~410
+    // textures to every draw): each index is visited once a pass, as a repeat right after it was.
+    using VisitTable = FillImageViewsTable;
+    static thread_local std::unique_ptr<VisitTable> visit_table;
+    VisitTable* table{};
+    if (views.size() >= 64 && views.size() <= VisitTable::SIZE / 2) {
+        if (!visit_table) {
+            visit_table = std::make_unique<VisitTable>();
+        }
+        table = visit_table.get();
+    }
     bool has_blacklisted = false;
     do {
         has_deleted_images = false;
         if (blacklist) {
             has_blacklisted = false;
         }
+        if (table != nullptr && ++table->stamp == 0) {
+            table->stamps.fill(0);
+            table->stamp = 1;
+        }
         const ImageViewInOut* previous{};
         for (ImageViewInOut& view : views) {
-            // An element repeating the one before (a handle table holding one shadow map in
+            // An element repeating one visited before (a handle table holding one shadow map in
             // many elements, say) is the same view: visiting it again only prepares it again.
             // Not once this pass has deleted image views (scaling an image down below does):
             // that view may have gone with them.
-            view.id = previous != nullptr && previous->index == view.index && !has_deleted_images
-                          ? previous->id
-                          : VisitImageView(view.index, compute);
+            if (previous != nullptr && previous->index == view.index && !has_deleted_images) {
+                view.id = previous->id;
+            } else if (table != nullptr && !has_deleted_images) {
+                u32 slot = (view.index * 0x9E3779B1U) >> 18;
+                while (table->stamps[slot] == table->stamp && table->keys[slot] != view.index) {
+                    slot = (slot + 1) & (VisitTable::SIZE - 1);
+                }
+                if (table->stamps[slot] == table->stamp) {
+                    view.id = table->ids[slot];
+                } else {
+                    view.id = VisitImageView(view.index, compute);
+                    if (!has_deleted_images) {
+                        table->stamps[slot] = table->stamp;
+                        table->keys[slot] = view.index;
+                        table->ids[slot] = view.id;
+                    }
+                }
+            } else {
+                view.id = VisitImageView(view.index, compute);
+            }
             previous = &view;
             if (blacklist) {
                 if (view.blacklist && view.id != NULL_IMAGE_VIEW_ID) {
@@ -3190,6 +3442,7 @@ void TextureCache<P>::MarkImageWritten(ImageId image_id, Image& image, DAddr cpu
     if (True(image.flags & ImageFlagBits::UnwrittenSparse)) {
         // Written at last: a backed image replaces it where it is used next.
         image.flags |= ImageFlagBits::CpuModified | ImageFlagBits::Remapped;
+        NoteSamplingChange();
         return;
     }
     if (True(image.flags & ImageFlagBits::SparseTiles)) {
@@ -3204,6 +3457,7 @@ void TextureCache<P>::MarkImageWritten(ImageId image_id, Image& image, DAddr cpu
         return;
     }
     image.flags |= ImageFlagBits::CpuModified;
+    NoteSamplingChange();
     if (True(image.flags & ImageFlagBits::Tracked)) {
         UntrackImage(image, image_id);
     }
@@ -3438,6 +3692,7 @@ void TextureCache<P>::UnmapGPUMemory(size_t as_id, GPUVAddr gpu_addr, size_t siz
         BumpBindingSerial(id);
         if (False(image.flags & ImageFlagBits::CpuModified)) {
             image.flags |= ImageFlagBits::CpuModified;
+            NoteSamplingChange();
             if (True(image.flags & ImageFlagBits::Tracked)) {
                 UntrackImage(image, id);
             }
@@ -4239,13 +4494,49 @@ void TextureCache<P>::NoteHostOutOfMemory(std::string_view operation, const Imag
 }
 
 template <class P>
+void TextureCache<P>::LeaveWithoutContents(Image& image, bool recycled, RecycledCase what,
+                                           bool may_allocate) {
+    if constexpr (requires { runtime.DefineRecycledContents(image, may_allocate); }) {
+        if (recycled) {
+            RecycledFill fill{};
+            try {
+                fill = runtime.DefineRecycledContents(image, may_allocate);
+            } catch (...) {
+                // The refresh consumed the mark: given back, as bookkeeping. Nothing above catches
+                // this today, so it ends the process; were it caught, the next refresh that leaves
+                // the image without contents would give it zeros instead of only its layout.
+                image.recycled = true;
+                throw;
+            }
+            switch (fill) {
+            case RecycledFill::Zeroed:
+                ++tc_recycled_defined[static_cast<size_t>(what)];
+                break;
+            case RecycledFill::HadContents:
+                break;
+            case RecycledFill::Left:
+                ++tc_recycled_left;
+                break;
+            }
+            return;
+        }
+    }
+    runtime.TransitionImageLayout(image);
+}
+
+template <class P>
 void TextureCache<P>::RefreshContents(Image& image, ImageId image_id) {
     if (False(image.flags & ImageFlagBits::CpuModified)) {
         // Only upload modified images
         return;
     }
+    // From here on the image is defined, by an upload or by LeaveWithoutContents, so only its
+    // first refresh can see a pooled image's previous contents (LeaveWithoutContents gives the
+    // mark back if it throws).
+    const bool recycled = std::exchange(image.recycled, false);
     if (frame_tick < host_oom_retry_frame && image.guest_size_bytes >= 64_MiB) {
-        runtime.TransitionImageLayout(image);
+        // Sampled as it is until the retry frame uploads it.
+        LeaveWithoutContents(image, recycled, RecycledCase::MemoryBackoff, false);
         return;
     }
     VideoCommon::Nx2Profile::Scope profile_scope{VideoCommon::Nx2Profile::Zone::TextureUpload};
@@ -4295,7 +4586,8 @@ void TextureCache<P>::RefreshContents(Image& image, ImageId image_id) {
                 }
                 ++tc_stale_skips;
                 tc_stale_skip_bytes += image.guest_size_bytes;
-                runtime.TransitionImageLayout(image);
+                // Nothing is uploaded, and it is sampled as it is.
+                LeaveWithoutContents(image, recycled, RecycledCase::StaleSkip, true);
                 return;
             }
         } else {
@@ -4325,10 +4617,12 @@ void TextureCache<P>::RefreshContents(Image& image, ImageId image_id) {
             try_upload();
         } catch (const std::bad_alloc&) {
             image.flags |= ImageFlagBits::CpuModified;
+            NoteSamplingChange();
             image.load_tick = previous_load_tick;
             image.storage_written_levels = previous_storage_written_levels;
             NoteHostOutOfMemory("upload", image);
-            runtime.TransitionImageLayout(image);
+            // Sampled as it is until it is uploaded again.
+            LeaveWithoutContents(image, recycled, RecycledCase::LayersNoMemory, false);
         }
         runtime.InsertUploadMemoryBarrier();
         return;
@@ -4347,6 +4641,7 @@ void TextureCache<P>::RefreshContents(Image& image, ImageId image_id) {
 
     if (image.info.num_samples > 1 && !runtime.CanUploadMSAA()) {
         LOG_WARNING(HW_GPU, "MSAA image uploads are not implemented");
+        // Not a pooled image's path: the pool is Vulkan's, whose runtime uploads MSAA.
         runtime.TransitionImageLayout(image);
         return;
     }
@@ -4382,6 +4677,7 @@ void TextureCache<P>::RefreshContents(Image& image, ImageId image_id) {
             UploadImageContents(image, staging);
         } catch (const std::bad_alloc&) {
             image.flags |= ImageFlagBits::CpuModified;
+            NoteSamplingChange();
             image.load_tick = previous_load_tick;
             image.storage_written_levels = previous_storage_written_levels;
             if (False(image.flags & ImageFlagBits::Sparse) ||
@@ -4389,7 +4685,8 @@ void TextureCache<P>::RefreshContents(Image& image, ImageId image_id) {
                 UntrackImage(image, image_id);
             }
             NoteHostOutOfMemory("upload", image);
-            runtime.TransitionImageLayout(image);
+            // Sampled as it is until it is uploaded again.
+            LeaveWithoutContents(image, recycled, RecycledCase::UploadNoMemory, false);
             return;
         }
         runtime.InsertUploadMemoryBarrier();
@@ -4471,7 +4768,7 @@ bool TextureCache<P>::UploadInChunks(Image& image) {
 }
 
 template <class P>
-bool TextureCache<P>::UploadsByLayer(const ImageBase& image) const noexcept {
+bool TextureCache<P>::UploadsByLayer(const ImageBase& image) noexcept {
     // Title 1's terrain arrays (8192x8192x68 ASTC, 1.45 GB each) get a few layers streamed in at a
     // time; re-decoding all of them for each took a 2 GiB staging buffer and stalled the GPU.
     if constexpr (requires { &Runtime::AccelerateImageUploadLayers; }) {
@@ -4492,24 +4789,31 @@ bool TextureCache<P>::UploadsByLayer(const ImageBase& image) const noexcept {
             return true;
         }
         if (image.info.type != ImageType::e2D || image.info.resources.layers <= 1 ||
-            True(image.flags & (ImageFlagBits::Unbacked | ImageFlagBits::Sparse |
-                                ImageFlagBits::Remapped))) {
+            True(image.flags &
+                 (ImageFlagBits::Unbacked | ImageFlagBits::Sparse | ImageFlagBits::Remapped))) {
             return false;
         }
         if (True(image.flags & ImageFlagBits::AcceleratedUpload)) {
             return image.guest_size_bytes >= LayerUploadMinSize;
         }
-        // [bazzite hitch] EDEN_NX2_LAYER_UPLOAD_MIB=<n>: plain-format arrays of at least n MiB
-        // too (UploadLayers' unswizzle-per-layer path). Star Fox streams layers into two BC7
-        // arrays (512x512x128 with 10 levels, 43 MiB; 1024x1024x64 with 6 levels, 85 MiB); each
-        // write re-uploaded both whole on the GPU thread (~25 ms: a ~40 ms frame every few s).
+        // A plain array whose layers are separate guest ranges: a few dirty layers need only their
+        // own upload instead of the whole array's (Star Fox's portrait atlas and cutscene arrays).
+        // [bazzite hitch] EDEN_NX2_LAYER_UPLOAD_MIB=<n> lowers the size from 32 MiB to n MiB: Star
+        // Fox streams layers into two BC7 arrays (512x512x128 with 10 levels, 43 MiB; 1024x1024x64
+        // with 6 levels, 85 MiB), whose whole re-upload took ~25 ms of the GPU thread.
         static const u64 plain_min_bytes = [] {
             const char* const value = std::getenv("EDEN_NX2_LAYER_UPLOAD_MIB");
-            return value != nullptr ? std::strtoull(value, nullptr, 10) << 20 : u64{0};
+            const u64 mib = value != nullptr ? std::strtoull(value, nullptr, 10) : 0;
+            return mib != 0 ? mib << 20 : u64{PlainArrayUploadMinSize};
         }();
-        return plain_min_bytes != 0 && image.guest_size_bytes >= plain_min_bytes &&
-               False(image.flags & (ImageFlagBits::Converted | ImageFlagBits::TrimmedLevels |
-                                    ImageFlagBits::AsynchronousDecode));
+        constexpr ImageFlagBits excluded = ImageFlagBits::Converted | ImageFlagBits::TrimmedLevels |
+                                           ImageFlagBits::AsynchronousDecode |
+                                           ImageFlagBits::NonContiguous | ImageFlagBits::Rescaled;
+        return image.guest_size_bytes >= plain_min_bytes &&
+               False(image.flags & excluded) && !image.info.is_sparse &&
+               image.info.num_samples == 1 && image.info.size.depth == 1 &&
+               GetFormatType(image.info.format) == SurfaceType::ColorTexture &&
+               image.info.layer_stride == CalculateLayerStride(image.info);
     } else {
         return false;
     }
@@ -4523,6 +4827,7 @@ void TextureCache<P>::MarkLayersWritten(Image& image, DAddr cpu_addr, size_t siz
     const u32 layers = static_cast<u32>(image.info.resources.layers);
     if (False(image.flags & ImageFlagBits::CpuModified)) {
         image.flags |= ImageFlagBits::CpuModified;
+        NoteSamplingChange();
         image.dirty_layers.assign(Common::DivCeil(layers, 64U), 0);
     }
     const DAddr begin = (std::max<DAddr>)(cpu_addr, image.cpu_addr) - image.cpu_addr;
@@ -4549,6 +4854,7 @@ void TextureCache<P>::MarkRangeWritten(Image& image, DAddr cpu_addr, size_t size
         return;
     }
     image.flags |= ImageFlagBits::CpuModified;
+    NoteSamplingChange();
     image.dirty_ranges.emplace_back(begin - image.cpu_addr, end - begin);
 }
 
@@ -4621,6 +4927,10 @@ bool TextureCache<P>::BackSparseTilesWhole(Image& image) {
 template <class P>
 bool TextureCache<P>::UploadWrittenLayers(Image& image) {
     if constexpr (requires { &Runtime::AccelerateImageUploadLayers; }) {
+        const bool accelerated = True(image.flags & ImageFlagBits::AcceleratedUpload);
+        if (!accelerated && !UploadsByLayer(image)) {
+            return false;
+        }
         const u32 num_layers = static_cast<u32>(image.info.resources.layers);
         std::vector<u32> layers;
         for (u32 layer = 0; layer < num_layers; ++layer) {
@@ -4632,22 +4942,19 @@ bool TextureCache<P>::UploadWrittenLayers(Image& image) {
         if (layers.empty() || layers.size() == num_layers) {
             return false;
         }
-        const bool tc_trace = TextureCacheTrace();
-        const auto trace_begin =
-            tc_trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        using TraceClock = std::chrono::steady_clock;
+        const bool tc_trace = !accelerated && TextureCacheTrace();
+        const auto trace_begin = tc_trace ? TraceClock::now() : TraceClock::time_point{};
         UploadLayers(image, layers);
         if (tc_trace) {
+            using Ms = std::chrono::duration<double, std::milli>;
             LOG_WARNING(HW_GPU,
-                        "TCTRACE layer-upload gpu={:#x} fmt={} {}x{} lv={} ly={}/{} "
-                        "guest={}KiB accelerated={} ms={:.2f} frame={}",
+                        "TCTRACE layer-upload gpu={:#x} fmt={} {}x{} lv={} ly={}/{} guest={}KiB "
+                        "ms={:.2f} frame={}",
                         image.gpu_addr, static_cast<u32>(image.info.format), image.info.size.width,
                         image.info.size.height, image.info.resources.levels, layers.size(),
                         num_layers, image.guest_size_bytes / 1024,
-                        True(image.flags & ImageFlagBits::AcceleratedUpload),
-                        std::chrono::duration<double, std::milli>(
-                            std::chrono::steady_clock::now() - trace_begin)
-                            .count(),
-                        frame_tick);
+                        Ms(TraceClock::now() - trace_begin).count(), frame_tick);
         }
         return true;
     } else {
@@ -5262,6 +5569,7 @@ void TextureCache<P>::TickAsyncDecode() {
             if (!superseded) {
                 image.flags &= ~ImageFlagBits::IsDecoding;
                 image.flags |= ImageFlagBits::CpuModified;
+                NoteSamplingChange();
                 if (True(image.flags & ImageFlagBits::Tracked)) {
                     UntrackImage(image, async_decode->image_id);
                 }
@@ -5682,6 +5990,7 @@ ImageId TextureCache<P>::JoinImages(const ImageInfo& info, GPUVAddr gpu_addr, DA
     for (const ImageId aliased_id : join_right_aliased_ids) {
         ImageBase& aliased = slot_images[aliased_id];
         size_t alias_index = new_image_base.aliased_images.size();
+        NoteSamplingChange();
         if (!AddImageAlias(new_image_base, aliased, new_image_id, aliased_id)) {
             continue;
         }
@@ -5692,6 +6001,7 @@ ImageId TextureCache<P>::JoinImages(const ImageInfo& info, GPUVAddr gpu_addr, DA
     for (const ImageId aliased_id : join_left_aliased_ids) {
         ImageBase& aliased = slot_images[aliased_id];
         size_t alias_index = new_image_base.aliased_images.size();
+        NoteSamplingChange();
         if (!AddImageAlias(aliased, new_image_base, aliased_id, new_image_id)) {
             continue;
         }
@@ -5774,9 +6084,16 @@ ImageId TextureCache<P>::JoinImages(const ImageInfo& info, GPUVAddr gpu_addr, DA
     }
     if (overwritten_by_clear()) {
         // Stays CpuModified: UpdateRenderTargets' PrepareImage drops the upload only when
-        // IsFullClear agrees the clear covers the whole image, and uploads it otherwise.
+        // IsFullClear agrees the clear covers the whole image, and uploads it otherwise. The
+        // clear writes it whole (ClearWritesWhole), so a pooled image is not marked as such any
+        // more. A whole clear that does not land after its invalidate (a view that failed to
+        // create, a clear with no layers or an empty rectangle) leaves the previous pixels, with
+        // or without the pool: not covered.
+        new_image.recycled = false;
         runtime.TransitionImageLayout(new_image);
     } else if (copied_whole) {
+        // The copies write it whole.
+        new_image.recycled = false;
         // What RefreshContents does, without the upload.
         new_image.flags &= ~ImageFlagBits::CpuModified;
         if (False(new_image.flags & ImageFlagBits::Tracked)) {
@@ -6846,6 +7163,7 @@ void TextureCache<P>::DropImageView(ImageViewId image_view_id) {
     RemoveFramebuffers(dropped);
     sentenced_image_view.Push(std::move(slot_image_views[image_view_id]));
     slot_image_views.erase(image_view_id);
+    ++image_view_removal_serial;
     const auto index =
         std::ranges::find(image.image_view_ids, image_view_id) - image.image_view_ids.begin();
     image.image_view_ids.erase(image.image_view_ids.begin() + index);
@@ -6977,6 +7295,7 @@ void TextureCache<P>::SynchronizeAliases(ImageId image_id) {
     if (aliased_images.empty()) {
         // Newer aliases were deleted since: skip the walk until one is modified again.
         image.newest_alias_tick = image.modification_tick;
+        NoteSamplingChange();
         return;
     }
     const bool can_rescale = ImageCanRescale(image);
@@ -6989,6 +7308,7 @@ void TextureCache<P>::SynchronizeAliases(ImageId image_id) {
     }
     SetModificationTick(slot_images, image, most_recent_tick);
     image.newest_alias_tick = most_recent_tick;
+    NoteSamplingChange();
     image.storage_written_levels = 0;
     if (any_modified) {
         NoteGpuModified(image);
@@ -7081,6 +7401,7 @@ void TextureCache<P>::PrepareImage(ImageId image_id, bool is_modification, bool 
             image.flags |= ImageFlagBits::CpuModified | ImageFlagBits::Remapped;
             ++bindings_epoch;
             BumpBindingSerial(image_id);
+            NoteSamplingChange();
             VideoCommon::Nx2FastDraw::Break(VideoCommon::Nx2FastDraw::Reason::Invalidation);
         }
         MarkModification(image);

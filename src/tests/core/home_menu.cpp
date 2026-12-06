@@ -15,6 +15,7 @@
 
 #include "common/common_funcs.h"
 #include "common/scope_exit.h"
+#include "common/settings.h"
 #include "core/core.h"
 #include "core/core_timing.h"
 #include "core/file_sys/content_archive.h"
@@ -57,7 +58,7 @@ void Put(std::vector<u8>& out, size_t offset, const T& value) {
 }
 
 // An NPDM with its ACID at 0x100 and its ACI0 after it, in the Switch 1 or the Switch 2 layout.
-std::vector<u8> MakeNpdm(bool switch2) {
+std::vector<u8> MakeNpdm(bool switch2, u64 program_id = 0) {
     const u32 shift = switch2 ? 0x100 : 0;
     std::vector<u8> bytes(0x480 + shift);
     std::memcpy(bytes.data(), "META", 4);
@@ -73,15 +74,14 @@ std::vector<u8> MakeNpdm(bool switch2) {
     Put(bytes, 0x424 + shift, u32{0x1C});
     Put(bytes, 0x430 + shift, u32{0x60});
     Put(bytes, 0x434 + shift, u32{8});
+    Put(bytes, 0x410 + shift, program_id);
     return bytes;
 }
 
-// A decrypted program NCA whose ExeFS holds main and the NPDM. An update also gets a patch RomFS
-// section, which makes it unreadable without a base.
-FileSys::VirtualFile MakeProgramNca(u64 title_id, bool switch2, bool update) {
-    using namespace FileSys;
+// An ExeFS partition holding main and the NPDM.
+std::vector<u8> MakeExeFS(bool switch2, u64 program_id) {
     const std::vector<std::pair<std::string, std::vector<u8>>> files{
-        {"main", std::vector<u8>(0x10)}, {"main.npdm", MakeNpdm(switch2)}};
+        {"main", std::vector<u8>(0x10)}, {"main.npdm", MakeNpdm(switch2, program_id)}};
     std::vector<u8> exefs;
     Put(exefs, 0, Common::MakeMagic('P', 'F', 'S', '0'));
     Put(exefs, 4, u32{2});
@@ -101,6 +101,14 @@ FileSys::VirtualFile MakeProgramNca(u64 title_id, bool switch2, bool update) {
     for (const auto& file : files) {
         exefs.insert(exefs.end(), file.second.begin(), file.second.end());
     }
+    return exefs;
+}
+
+// A decrypted program NCA whose ExeFS holds main and the NPDM. An update also gets a patch RomFS
+// section, which makes it unreadable without a base.
+FileSys::VirtualFile MakeProgramNca(u64 title_id, bool switch2, bool update, u64 program_id = 0) {
+    using namespace FileSys;
+    const auto exefs = MakeExeFS(switch2, program_id);
 
     NcaHeader header{};
     header.magic = NcaHeader::MagicDecrypted;
@@ -213,6 +221,49 @@ TEST_CASE("An installed Switch 2 update is detected without its base RomFS",
     system.RegisterContentProvider(FileSys::ContentProviderUnionSlot::FrontendManual, &installed);
 
     CHECK(Service::AM::IsSwitch2Application(system, Title) == switch2_update);
+}
+
+TEST_CASE("A Switch 2 Edition update boots and lists its Switch 1 base as Switch 2",
+          "[core][file_sys][switch2]") {
+    // Metroid Prime 4: Beyond, whose Switch 2 Edition update declares the 04 program.
+    constexpr u64 Base = 0x010019A01E2F2000ULL;
+    constexpr u64 Edition = 0x040019A01E2F2000ULL;
+    const auto update_id = FileSys::GetUpdateTitleID(Base);
+    ScopedSystemTestContext environment;
+    Core::System system;
+    system.SetContentProvider(std::make_unique<FileSys::ContentProviderUnion>());
+    FileSys::ManualContentProvider installed;
+    const auto base = MakeProgramNca(Base, false, false, Base);
+    installed.AddEntry(FileSys::TitleType::Application, FileSys::ContentRecordType::Program, Base,
+                       base);
+    system.RegisterContentProvider(FileSys::ContentProviderUnionSlot::FrontendManual, &installed);
+    const FileSys::PatchManager patch{Base, system.GetFileSystemController(),
+                                      system.GetContentProvider()};
+
+    CHECK_FALSE(Core::FindSwitch2Program(system, base, Base, 0));
+    CHECK(patch.GetSwitch2ProgramId(Edition) == Edition);
+
+    const bool switch2_update = GENERATE(true, false);
+    installed.AddEntry(FileSys::TitleType::Update, FileSys::ContentRecordType::Program, update_id,
+                       MakeProgramNca(update_id, switch2_update, true,
+                                      switch2_update ? Edition : Base));
+
+    const auto expected = switch2_update ? std::optional{Edition} : std::nullopt;
+    CHECK(Core::FindSwitch2Program(system, base, Base, 0) == expected);
+    CHECK(patch.GetSwitch2ProgramId(std::nullopt) == expected);
+    CHECK_FALSE(Core::FindSwitch2Program(base, Base, 0));
+    CHECK(Service::AM::IsSwitch2Application(system, Base) == switch2_update);
+    // An extracted NSP boots its own ExeFS, not the update's.
+    const auto extracted =
+        std::make_shared<FileSys::VectorVfsFile>(MakeExeFS(false, Base), "extracted.nsp");
+    CHECK_FALSE(Core::FindSwitch2Program(system, extracted, Base, 0));
+
+    Settings::values.disabled_addons[Base] = {"Update"};
+    SCOPE_EXIT {
+        Settings::values.disabled_addons.erase(Base);
+    };
+    CHECK_FALSE(Core::FindSwitch2Program(system, base, Base, 0));
+    CHECK_FALSE(Service::AM::IsSwitch2Application(system, Base));
 }
 
 TEST_CASE("HOME forwards an application only after Start through its CMIF accessor",

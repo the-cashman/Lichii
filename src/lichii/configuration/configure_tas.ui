@@ -92,33 +92,6 @@ QLineEdit#tas_path_edit { min-height: 38px; max-height: 38px; border-radius: 12p
       </layout>
      </item>
      <item>
-      <layout class="QHBoxLayout" name="tas_pause_on_loadRow">
-       <property name="spacing"><number>10</number></property>
-       <property name="leftMargin"><number>0</number></property>
-       <property name="topMargin"><number>0</number></property>
-       <property name="rightMargin"><number>0</number></property>
-       <property name="bottomMargin"><number>0</number></property>
-       <item>
-        <widget class="QLabel" name="tas_pause_on_loadLabel">
-         <property name="text"><string>Pause during loads</string></property>
-         <property name="row" stdset="0"><bool>true</bool></property>
-        </widget>
-       </item>
-       <item>
-        <spacer name="spacer3">
-         <property name="orientation"><enum>Qt::Orientation::Horizontal</enum></property>
-         <property name="sizeType"><enum>QSizePolicy::Policy::Expanding</enum></property>
-         <property name="sizeHint"><size><width>0</width><height>0</height></size></property>
-        </spacer>
-       </item>
-       <item>
-        <widget class="Spotlight::ToggleSwitch" name="tas_pause_on_load">
-         <property name="accessibleName"><string>Pause during loads</string></property>
-        </widget>
-       </item>
-      </layout>
-     </item>
-     <item>
       <layout class="QHBoxLayout" name="tas_show_recording_dialogRow">
        <property name="spacing"><number>10</number></property>
        <property name="leftMargin"><number>0</number></property>

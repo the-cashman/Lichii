@@ -248,6 +248,12 @@ enum class NvidiaArchitecture {
     Arch_AmpereOrNewer,
 };
 
+/// The flags Device creates its VMA allocator with. Never
+/// VMA_ALLOCATOR_CREATE_EXTERNALLY_SYNCHRONIZED_BIT: with the render thread on, the GPU back
+/// (buffer cache) and GPURender (texture cache) allocate at once, under different locks, so VMA
+/// keeps its own.
+[[nodiscard]] VkFlags AllocatorCreateFlags(bool memory_budget, bool buffer_device_address);
+
 /// Handles data specific to a physical device.
 class Device {
 public:

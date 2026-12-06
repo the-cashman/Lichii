@@ -20,8 +20,7 @@ class ConfigureNetwork : public QWidget {
     Q_OBJECT
 
 public:
-    explicit ConfigureNetwork(const Core::System& system_, QWidget* parent = nullptr,
-                              bool per_game = false);
+    explicit ConfigureNetwork(const Core::System& system_, QWidget* parent = nullptr);
     ~ConfigureNetwork() override;
 
     void ApplyConfiguration();
@@ -45,6 +44,8 @@ public:
     // The outcome of the last friends request, empty when it needs no message.
     QString NextendoFriendsMessage() const;
     void RefreshNextendoFriends();
+    /// Rereads the profile list after profiles were added or removed.
+    void RefreshNextendoProfiles();
     void AddNextendoFriend(const QString& code);
     // Asks before a removal, over the ask widget.
     void AnswerNextendoFriend(u64 pid, Common::Nextendo::FriendAction action, QWidget* ask);
@@ -94,6 +95,4 @@ private:
     std::vector<NextendoProfileEntry> nextendo_profiles;
 
     const Core::System& system;
-    // The accounts belong to profiles, not games, so a game's properties don't offer them.
-    const bool per_game;
 };

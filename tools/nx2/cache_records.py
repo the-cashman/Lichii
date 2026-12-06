@@ -48,6 +48,7 @@ STAGE_GEOMETRY = 3
 STAGE_COMPUTE = 5
 SPH_SIZE = 80
 MAX_RECORDED_VALUES = 1 << 16
+NATIVE_ADDRESS_MAP_MAGIC = 0x50414D4E4544454E
 READ_PROPERTIES_KEY = 0xFFFFFFFF << 32
 NULL_TEXTURE_2D_KEY = (0xFFFFFFFF << 32) | 1
 
@@ -112,7 +113,7 @@ def read_environment(reader):
     _local_memory, texture_bound, _start, _lowest, _highest, _viewport, stage = reader.unpack("<7I")
     if stage not in STAGES:
         raise Damaged(f"invalid stage {stage}")
-    reader.take(code_size)
+    code = reader.take(code_size)
     reader.pairs(num_texture_types, "<II")
     reader.pairs(num_pixel_formats, "<Ii")
     cbuf_values = dict(reader.pairs(num_cbuf_values, "<QI"))
@@ -128,6 +129,8 @@ def read_environment(reader):
             reader.take(12 + SPH_SIZE)
     return {
         "stage": stage,
+        # FileEnvironment::IsNativeProgram: the code ends with Shader::Ampere's address map
+        "native": len(code) >= 16 and code[-8:] == struct.pack("<Q", NATIVE_ADDRESS_MAP_MAGIC),
         "texture_bound": texture_bound,
         "read_properties": cbuf_values.pop(READ_PROPERTIES_KEY, None),
         "null_texture_2d": cbuf_values.pop(NULL_TEXTURE_2D_KEY, None) is not None,
@@ -164,7 +167,7 @@ def unbound_slots(environment, compute):
             "slot": slot_name(key),
             "kind": kind,
             "captured": None if address is None else f"{address:#x}",
-            "rebuilt": compute and kind == "null",
+            "rebuilt": compute and environment["native"] and kind == "null",
         })
     return slots
 

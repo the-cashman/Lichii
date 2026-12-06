@@ -50,7 +50,7 @@ bool IsControllerCompatible(Core::HID::NpadStyleIndex controller_type,
     case Core::HID::NpadStyleIndex::Fullkey:
         return parameters.allow_pro_controller;
     case Core::HID::NpadStyleIndex::JoyconDual:
-        return parameters.allow_dual_joycons;
+        return parameters.AllowsJoyDual();
     case Core::HID::NpadStyleIndex::JoyconLeft:
         return parameters.allow_left_joycon;
     case Core::HID::NpadStyleIndex::JoyconRight:
@@ -401,7 +401,10 @@ bool QtControllerSelectorDialog::CheckIfParametersMet() {
 void QtControllerSelectorDialog::SetSupportedControllers() {
     ui->controllerSupported1->setVisible(parameters.enable_single_mode &&
                                          parameters.allow_handheld);
-    ui->controllerSupported2->setVisible(parameters.allow_dual_joycons);
+    ui->controllerSupported2->setVisible(parameters.AllowsJoyDual());
+    if (parameters.allow_joycon_2_pair) {
+        ui->controllerSupported2->setText(tr("Joy-Con 2 Pair (emulated)"));
+    }
     ui->controllerSupported3->setVisible(parameters.allow_left_joycon);
     ui->controllerSupported4->setVisible(parameters.allow_right_joycon);
     ui->controllerSupported5->setVisible(parameters.allow_pro_controller);
@@ -437,8 +440,10 @@ void QtControllerSelectorDialog::SetEmulatedControllers(std::size_t player_index
         add_item(Core::HID::NpadStyleIndex::Fullkey, tr("Pro Controller"));
     }
 
-    if (npad_style_set.joycon_dual == 1) {
-        add_item(Core::HID::NpadStyleIndex::JoyconDual, tr("Dual Joycons"));
+    if (npad_style_set.SupportsJoyDual()) {
+        add_item(Core::HID::NpadStyleIndex::JoyconDual,
+                 npad_style_set.RequestsJoyDual2() ? tr("Joy-Con 2 Pair (emulated)")
+                                                  : tr("Dual Joycons"));
     }
 
     if (npad_style_set.joycon_left == 1) {

@@ -1509,8 +1509,8 @@ jstring Java_io_github_zortos293_lichii_NativeLibrary_firmwareVersion(JNIEnv* en
         return Common::Android::ToJString(env, "N/A");
     }
 
-    const std::string display_version(firmware_data.display_version.data());
-    const std::string display_title(firmware_data.display_title.data());
+    const std::string display_version = firmware_data.DisplayVersion();
+    const std::string display_title = firmware_data.DisplayTitle();
 
     LOG_INFO(Frontend, "Installed firmware: {}", display_title);
 

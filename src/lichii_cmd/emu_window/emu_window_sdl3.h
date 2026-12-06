@@ -98,6 +98,13 @@ protected:
     /// Called when user passes the fullscreen parameter flag
     void Fullscreen();
 
+    /// Creates the render window. With a --display <index> (>= 0) the window is created
+    /// centred on that display, so it never appears on another display first and fullscreen
+    /// sees the right one; an index naming no connected display falls back to the primary
+    /// display. With no index this is a plain SDL_CreateWindow.
+    SDL_Window* CreateRenderWindow(const char* title, SDL_WindowFlags flags, int display_index,
+                                   bool fullscreen);
+
     /// Called when a configuration change affects the minimal size of the window
     void OnMinimalClientAreaChangeRequest(std::pair<u32, u32> minimal_size) override;
 

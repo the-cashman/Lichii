@@ -55,10 +55,18 @@ bool OffsetVfsFile::IsReadable() const {
 }
 
 std::size_t OffsetVfsFile::Read(u8* data, std::size_t length, std::size_t r_offset) const {
+    // A read at or past the window's end reads nothing; TrimToFit would wrap and read the file
+    // past the window.
+    if (r_offset >= size) {
+        return 0;
+    }
     return file->Read(data, TrimToFit(length, r_offset), offset + r_offset);
 }
 
 std::size_t OffsetVfsFile::Write(const u8* data, std::size_t length, std::size_t r_offset) {
+    // Writes are left as they were: the filesystem service's append-only file
+    // (VfsDirectoryServiceWrapper::OpenFile) is a window of size 0 at the file's end, and its
+    // writes past the window go through TrimToFit's wrap.
     return file->Write(data, TrimToFit(length, r_offset), offset + r_offset);
 }
 
@@ -75,6 +83,9 @@ std::optional<u8> OffsetVfsFile::ReadByte(std::size_t r_offset) const {
 }
 
 std::vector<u8> OffsetVfsFile::ReadBytes(std::size_t r_size, std::size_t r_offset) const {
+    if (r_offset >= size) {
+        return {};
+    }
     return file->ReadBytes(TrimToFit(r_size, r_offset), offset + r_offset);
 }
 

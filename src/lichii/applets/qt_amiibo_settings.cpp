@@ -173,9 +173,15 @@ void QtAmiiboSettingsDialog::LoadAmiiboData() {
         ui->modificationDateValue->setDisabled(true);
     }
 
-    const auto amiibo_name = std::string(register_info.amiibo_name.data());
-    const auto owner_name =
-        Common::UTF16ToUTF8(register_info.mii_char_info.GetNickname().data.data());
+    // Fixed fields: a name of the field's full length has no NUL.
+    const auto& amiibo_name_raw = register_info.amiibo_name;
+    const auto amiibo_name = std::string(
+        amiibo_name_raw.begin(), std::find(amiibo_name_raw.begin(), amiibo_name_raw.end(), '\0'));
+    const auto nickname = register_info.mii_char_info.GetNickname().data;
+    const auto owner_name = Common::UTF16ToUTF8(std::u16string_view(
+        nickname.data(),
+        static_cast<std::size_t>(std::find(nickname.begin(), nickname.end(), u'\0') -
+                                 nickname.begin())));
     const auto creation_date =
         QDate(register_info.creation_date.year, register_info.creation_date.month,
               register_info.creation_date.day);

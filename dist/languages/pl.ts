@@ -9482,7 +9482,7 @@ Wykonaj to tylko, jeśli w 100% chcesz usunąć te dane.</translation>
         <location filename="../../src/qt_common/util/content.cpp" line="428"/>
         <location filename="../../src/qt_common/util/content.cpp" line="524"/>
         <source>Zipped Archives (*.zip)</source>
-        <translation>Archiwa ZIP (.zip)</translation>
+        <translation>Archiwa ZIP (*.zip)</translation>
     </message>
     <message>
         <location filename="../../src/qt_common/util/content.cpp" line="380"/>

@@ -23,10 +23,17 @@ if(LICHII_TESTS)
         add_subdirectory(../tests/qt_compatibility ${CMAKE_BINARY_DIR}/qt_compatibility_tests)
         add_subdirectory(../tests/qt_iidb ${CMAKE_BINARY_DIR}/qt_iidb_tests)
         add_subdirectory(../tests/qt_nup ${CMAKE_BINARY_DIR}/qt_nup_tests)
+        add_subdirectory(../tests/qt_sgdb ${CMAKE_BINARY_DIR}/qt_sgdb_tests)
         add_subdirectory(../tests/qt_whats_new ${CMAKE_BINARY_DIR}/qt_whats_new_tests)
     else()
         message(STATUS "Qt6Test not found: skipping the Qt frontend tests")
     endif()
+endif()
+
+if(LICHII_TESTS)
+    add_test(NAME lichii_launch_info
+             COMMAND ${CMAKE_COMMAND} -DLICHII=$<TARGET_FILE:lichii>
+                     -P ${CMAKE_CURRENT_SOURCE_DIR}/../tests/qt_launch_info/check.cmake)
 endif()
 
 add_executable(lichii
@@ -169,6 +176,7 @@ add_executable(lichii
     configuration/configure_hd_rumble.cpp
     configuration/configure_hd_rumble.h
     configuration/iidb_artwork_dialog.cpp configuration/iidb_artwork_dialog.h
+    configuration/steamgriddb_match_dialog.cpp configuration/steamgriddb_match_dialog.h
     configuration/iidb_key_dialog.cpp configuration/iidb_key_dialog.h
     configuration/configure_vibration.cpp
     configuration/configure_vibration.h
@@ -180,6 +188,7 @@ add_executable(lichii
     configuration/input_profiles.h
     configuration/shared_widget.cpp
     configuration/shared_widget.h
+    configuration/vibration_strengths.h
     debugger/console.cpp
     debugger/console.h
     debugger/controller.cpp
@@ -250,6 +259,8 @@ add_executable(lichii
     util/util.h
     util/icon_search.cpp
     util/icon_search.h
+    util/steamgriddb.cpp
+    util/steamgriddb.h
 
     user_data_migration.h user_data_migration.cpp
 

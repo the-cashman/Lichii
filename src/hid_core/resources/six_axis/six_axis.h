@@ -107,5 +107,6 @@ private:
 
     std::shared_ptr<NPad> npad;
     std::array<NpadControllerData, NPAD_COUNT> controller_data{};
+    u8 logged_placed_pose{};
 };
 } // namespace Service::HID

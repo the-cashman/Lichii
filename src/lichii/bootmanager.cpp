@@ -54,6 +54,7 @@
 #include "core/cpu_manager.h"
 #include "core/frontend/framebuffer_layout.h"
 #include "core/frontend/graphics_context.h"
+#include "hid_core/hid_core.h"
 #include "input_common/drivers/keyboard.h"
 #include "input_common/drivers/mouse.h"
 #include "input_common/drivers/tas_input.h"
@@ -78,6 +79,7 @@ constexpr int default_mouse_update_timeout = 5;
 class RenderWidget : public QWidget {
 public:
     explicit RenderWidget(GRenderWindow* parent) : QWidget(parent) {
+        setMouseTracking(true);
         setAttribute(Qt::WA_NativeWindow);
         setAttribute(Qt::WA_PaintOnScreen);
         // Only this widget needs a native window: it holds the graphics surface. On Windows, native
@@ -487,9 +489,18 @@ void GRenderWindow::mousePressEvent(QMouseEvent* event) {
     const auto [touch_x, touch_y] = MapToTouchScreen(x, y);
     const auto button = QtButtonToMouseButton(event->button());
 
+    bool joycon2_mouse = false;
+    if (QtCommon::emu_thread && isActiveWindow()) {
+        input_subsystem->GetMouse()->MouseMove(touch_x, touch_y);
+        auto& hid_core = QtCommon::system->HIDCore();
+        hid_core.SetNmouseHostActive(true);
+        joycon2_mouse = hid_core.IsJoycon2GuestMouseActive();
+    }
     input_subsystem->GetMouse()->PressMouseButton(button);
     input_subsystem->GetMouse()->PressButton(pos.x(), pos.y(), button);
-    input_subsystem->GetMouse()->PressTouchButton(touch_x, touch_y, button);
+    if (!joycon2_mouse) {
+        input_subsystem->GetMouse()->PressTouchButton(touch_x, touch_y, button);
+    }
 
     emit MouseActivity();
 }
@@ -499,6 +510,10 @@ void GRenderWindow::mouseMoveEvent(QMouseEvent* event) {
     if (event->source() == Qt::MouseEventSynthesizedBySystem) {
         return;
     }
+    UpdateMousePosition();
+}
+
+void GRenderWindow::UpdateMousePosition() {
     // Qt sometimes returns the parent coordinates. To avoid this we read the global mouse
     // coordinates and map them to the current render area
     const auto pos = mapFromGlobal(QCursor::pos());
@@ -508,16 +523,41 @@ void GRenderWindow::mouseMoveEvent(QMouseEvent* event) {
     const int center_y = height() / 2;
 
     input_subsystem->GetMouse()->MouseMove(touch_x, touch_y);
+    bool joycon2_mouse = false;
+    if (QtCommon::emu_thread && isActiveWindow()) {
+        auto& hid_core = QtCommon::system->HIDCore();
+        hid_core.SetNmouseHostActive(true);
+        joycon2_mouse = hid_core.IsJoycon2GuestMouseActive();
+        if (!joycon2_mouse || !hid_core.IsJoycon2RelativeMouse()) {
+            joycon2_last_cursor.reset();
+        } else {
+            if (joycon2_last_cursor && pos != *joycon2_last_cursor) {
+                const auto [last_fb_x, last_fb_y] = ScaleTouch(*joycon2_last_cursor);
+                const auto [last_touch_x, last_touch_y] = MapToTouchScreen(last_fb_x, last_fb_y);
+                hid_core.AddJoycon2Motion(touch_x - last_touch_x, touch_y - last_touch_y);
+            }
+            if (pos == QPoint{center_x, center_y}) {
+                joycon2_last_cursor = pos;
+            } else {
+                QCursor::setPos(mapToGlobal(QPoint{center_x, center_y}));
+                // Where the cursor ended up: platforms that cannot warp it (Wayland) leave it.
+                joycon2_last_cursor = mapFromGlobal(QCursor::pos());
+            }
+        }
+    }
     input_subsystem->GetMouse()->TouchMove(touch_x, touch_y);
-    input_subsystem->GetMouse()->Move(pos.x(), pos.y(), center_x, center_y);
+    const bool mouse_panning = Settings::values.mouse_panning.GetValue();
+    if (!joycon2_mouse || !mouse_panning) {
+        input_subsystem->GetMouse()->Move(pos.x(), pos.y(), center_x, center_y);
+    }
 
     // Center mouse for mouse panning
-    if (Settings::values.mouse_panning && !Settings::values.mouse_enabled) {
+    if (!joycon2_mouse && mouse_panning && !Settings::values.mouse_enabled) {
         QCursor::setPos(mapToGlobal(QPoint{center_x, center_y}));
     }
 
     // Constrain mouse for mouse emulation with mouse panning
-    if (Settings::values.mouse_panning && Settings::values.mouse_enabled) {
+    if (!joycon2_mouse && mouse_panning && Settings::values.mouse_enabled) {
         const auto [clamped_mouse_x, clamped_mouse_y] = ClipToTouchScreen(x, y);
         QCursor::setPos(mapToGlobal(QPoint{int(clamped_mouse_x), int(clamped_mouse_y)}));
     }
@@ -537,7 +577,8 @@ void GRenderWindow::mouseReleaseEvent(QMouseEvent* event) {
 }
 
 void GRenderWindow::ConstrainMouse() {
-    if (QtCommon::emu_thread == nullptr || Settings::values.mouse_panning || !this->isActiveWindow()) {
+    if (QtCommon::emu_thread == nullptr || Settings::values.mouse_panning || !isActiveWindow() ||
+        QtCommon::system->HIDCore().IsJoycon2GuestMouseActive()) {
         mouse_constrain_timer.stop();
         return;
     }
@@ -691,6 +732,11 @@ void GRenderWindow::OnCameraCapture(int requestId, const QImage& img) {
 }
 
 bool GRenderWindow::event(QEvent* event) {
+    if ((event->type() == QEvent::Leave || event->type() == QEvent::WindowDeactivate) &&
+        QtCommon::system) {
+        QtCommon::system->HIDCore().SetNmouseHostActive(false);
+        joycon2_last_cursor.reset();
+    }
     if (event->type() == QEvent::TouchBegin) {
         TouchBeginEvent(static_cast<QTouchEvent*>(event));
         return true;
@@ -707,6 +753,10 @@ bool GRenderWindow::event(QEvent* event) {
 
 void GRenderWindow::focusOutEvent(QFocusEvent* event) {
     QWidget::focusOutEvent(event);
+    if (QtCommon::system) {
+        QtCommon::system->HIDCore().SetNmouseHostActive(false);
+    }
+    joycon2_last_cursor.reset();
     input_subsystem->GetKeyboard()->ReleaseAllKeys();
     input_subsystem->GetTouchScreen()->ReleaseAllTouch();
     input_subsystem->GetMouse()->ReleaseAllButtons();
@@ -953,8 +1003,7 @@ void GRenderWindow::showEvent(QShowEvent* event) {
 bool GRenderWindow::eventFilter(QObject* object, QEvent* event) {
     if (event->type() == QEvent::HoverMove) {
         if (Settings::values.mouse_panning || Settings::values.mouse_enabled) {
-            auto* hover_event = static_cast<QMouseEvent*>(event);
-            mouseMoveEvent(hover_event);
+            UpdateMousePosition();
             return false;
         }
         emit MouseActivity();

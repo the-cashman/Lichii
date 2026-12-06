@@ -4,11 +4,20 @@
 #include <filesystem>
 #include <system_error>
 #include <JlCompress.h>
+#include <QCoreApplication>
 #include "frontend_common/mod_manager.h"
 #include "mod.h"
 #include "qt_common/abstract/frontend.h"
 
 namespace QtCommon::Mod {
+
+namespace {
+// lupdate and the language files have this file's tr() calls under "QtCommon::Mod":
+// translate them there.
+QString tr(const char* text) {
+    return QCoreApplication::translate("QtCommon::Mod", text);
+}
+} // namespace
 QStringList GetModFolders(const QString& root, const QString& fallbackName) {
     namespace fs = std::filesystem;
 

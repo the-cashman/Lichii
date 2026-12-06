@@ -35,7 +35,6 @@ void ConfigureTasDialog::LoadConfiguration() {
         QString::fromStdString(Common::FS::GetEdenPathString(Common::FS::EdenPath::TASDir)));
     ui->tas_enable->setChecked(Settings::values.tas_enable.GetValue());
     ui->tas_loop_script->setChecked(Settings::values.tas_loop.GetValue());
-    ui->tas_pause_on_load->setChecked(Settings::values.pause_tas_on_load.GetValue());
     ui->tas_show_recording_dialog->setChecked(
         Settings::values.tas_show_recording_dialog.GetValue());
 }
@@ -44,7 +43,6 @@ void ConfigureTasDialog::ApplyConfiguration() {
     Common::FS::SetEdenPath(Common::FS::EdenPath::TASDir, ui->tas_path_edit->text().toStdString());
     Settings::values.tas_enable.SetValue(ui->tas_enable->isChecked());
     Settings::values.tas_loop.SetValue(ui->tas_loop_script->isChecked());
-    Settings::values.pause_tas_on_load.SetValue(ui->tas_pause_on_load->isChecked());
     Settings::values.tas_show_recording_dialog.SetValue(ui->tas_show_recording_dialog->isChecked());
 }
 

@@ -78,6 +78,16 @@ TEST_CASE("NPDM reads only whole kernel capability words", "[core][file_sys]") {
     REQUIRE(npdm.GetKernelCapabilities() == std::vector<u32>{0x41414141});
 }
 
+TEST_CASE("NPDM with no whole kernel capability word loads none", "[core][file_sys]") {
+    // A size under one word rounds down to an empty read into an empty vector, whose data() may
+    // be null: the copy must be skipped rather than given a null pointer.
+    for (const u32 kac_size : {0U, 3U}) {
+        ProgramMetadata npdm;
+        REQUIRE(npdm.Load(MakeNpdm(kac_size)) == Loader::ResultStatus::Success);
+        REQUIRE(npdm.GetKernelCapabilities().empty());
+    }
+}
+
 TEST_CASE("NPDM rejects kernel capabilities larger than the file", "[core][file_sys]") {
     // Rejected before the descriptors are allocated: this used to allocate 3.75 GiB.
     ProgramMetadata npdm;

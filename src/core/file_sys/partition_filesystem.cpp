@@ -8,6 +8,7 @@
 #include <cstring>
 #include <iterator>
 #include <span>
+#include <string>
 #include <utility>
 
 #include "common/logging.h"
@@ -46,14 +47,23 @@ PartitionFilesystem::PartitionFilesystem(VirtualFile file) {
     const u64 entry_size = is_hfs ? sizeof(HFSEntry) : sizeof(PFSEntry);
     const u64 metadata_size =
         sizeof(Header) + (pfs_header.num_entries * entry_size) + pfs_header.strtab_size;
+    // A section of an NCA has no name to log.
+    const std::string log_name{GetLogName(*file)};
+    const std::string where{log_name.empty() ? std::string{} : " of " + log_name};
     if (metadata_size > file->GetSize()) {
+        LOG_WARNING(Loader, "Refused the {} header{}: it declares {} bytes, the file is {} bytes",
+                    is_hfs ? "HFS0" : "PFS0", where, metadata_size, file->GetSize());
         status = Loader::ResultStatus::ErrorIncorrectPFSFileSize;
         return;
     }
 
-    // Actually read in now...
-    const std::vector<u8> file_data = file->ReadBytes(metadata_size);
+    // The header, entries and names are read into memory whole. A partition inside an NCA or an
+    // XCI is a range of its container, whose size comes from the container's header and can claim
+    // more than the container holds, so they are read only as far as the bytes arrive.
+    const std::vector<u8> file_data = ReadDeliveredBytes(*file, metadata_size);
     if (file_data.size() != metadata_size) {
+        LOG_WARNING(Loader, "Refused the {} header{}: it declares {} bytes, the file delivers {}",
+                    is_hfs ? "HFS0" : "PFS0", where, metadata_size, file_data.size());
         status = Loader::ResultStatus::ErrorIncorrectPFSFileSize;
         return;
     }

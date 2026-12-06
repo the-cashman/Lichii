@@ -57,8 +57,8 @@ struct PerformancePreset {
 inline constexpr std::array PerformancePresets{
     PerformancePreset{Settings::ResolutionSetup::Res3_4X, Settings::ScalingFilter::Bilinear,
                       Settings::AntiAliasing::None, false},
-    PerformancePreset{Settings::ResolutionSetup::Res1X, Settings::ScalingFilter::ScaleForce,
-                      Settings::AntiAliasing::None, false},
+    PerformancePreset{Settings::ResolutionSetup::Res1X, Settings::ScalingFilter::Fsr3,
+                      Settings::AntiAliasing::Fxaa, false},
     PerformancePreset{Settings::ResolutionSetup::Res2X, Settings::ScalingFilter::Fsr,
                       Settings::AntiAliasing::Smaa, false},
 };
@@ -97,8 +97,10 @@ struct AdvancedSection {
     QString hint;
     int column = 0;
     QStringList items;
-    /// The chip that scrolls to this section; sections sharing a chip label share one chip.
+    /// The tab this section belongs to; sections sharing a chip label show together.
     QString chip;
+    /// Sits at the right of the section's title, such as an "Add folder" button.
+    QWidget* action = nullptr;
 };
 
 /// A rounded message line with an icon, tinted by its tone. An empty message hides it.
@@ -155,6 +157,9 @@ public:
     /// Adds a hand-built row to the Advanced section that lists `key`.
     QLabel* AddAdvancedRow(int category, const QString& key, const QString& title,
                            const QString& description, QWidget* control);
+    /// Adds a hand-built widget, such as a list or a card grid, to the section that lists `key`.
+    bool AddAdvancedWidget(int category, const QString& key, QWidget* widget,
+                           const QString& search_text);
     void SetCategory(int category);
     void ShowAdvancedPage(int category, QWidget* page);
     void SetFooter(QWidget* widget);
@@ -247,6 +252,7 @@ private:
         bool advanced_only = false;
         QString advanced_subtitle;
         QHash<QString, QWidget*> chip_groups;
+        QString active_chip;
         int advanced_pages = 0;
         QList<AdvancedSection> sections;
         QHash<QString, Slot> slot_map;
@@ -267,15 +273,13 @@ private:
     void BuildSections(int category);
     QWidget* AdvancedArea(int category);
     QVBoxLayout* NewSection(int category, const QString& title, const QString& hint, int column,
-                            const QString& chip);
+                            const QString& chip, QWidget* action = nullptr);
     QLabel* PlaceRow(int category, const Slot& slot, const QString& title,
                      const QString& description, const QString& tooltip, QWidget* control);
     bool HasAdvanced(int category) const;
     QString SearchContext(const Category& entry, const QWidget* row, bool advanced) const;
     bool ShowsAdvanced(int category) const;
-    void UpdateMode();
     bool RefreshCategory(int category);
-    void UpdateAdvanced();
     void UpdateSearch();
 
     QWidget* navigation;
@@ -295,10 +299,6 @@ private:
     QLabel* empty;
     QLabel* game_icon = nullptr;
     QLabel* game_title = nullptr;
-    QAbstractButton* everyday_mode;
-    QAbstractButton* advanced_mode;
-    QWidget* mode_switch;
-    bool show_advanced = false;
     QList<Category> categories;
     int current_category = -1;
     int unfiltered_category = -1;

@@ -145,6 +145,10 @@ HLERequestContext::~HLERequestContext() {
     }
 }
 
+u64 HLERequestContext::GetCallerProcessId() const {
+    return thread->GetOwnerProcess()->GetProcessId();
+}
+
 void HLERequestContext::ParseCommandBuffer(u32_le* src_cmdbuf, bool incoming) {
     IPC::RequestParser rp(src_cmdbuf);
     command_header = rp.PopRaw<IPC::CommandHeader>();

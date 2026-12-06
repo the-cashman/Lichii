@@ -156,7 +156,7 @@ public:
 protected:
     bool eventFilter(QObject* watched, QEvent* event) override {
         auto* menu = qobject_cast<QMenu*>(watched);
-        if (!menu || !UISettings::IsLichiiTheme()) {
+        if (!menu) {
             return false;
         }
         switch (event->type()) {

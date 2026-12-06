@@ -980,6 +980,42 @@ void BufferCacheRuntime::PreCopyBarrier() {
     });
 }
 
+bool BufferCacheRuntime::CanBatchListPageCopies() const noexcept {
+    return VideoCommon::GpuSplit::OnBackThread() && !scheduler.RenderRecordersEnabled() &&
+           !scheduler.BufferArenaEnabled();
+}
+
+void BufferCacheRuntime::CopyListPageBatch(std::vector<VideoCommon::Nx2ListPageCopy<VkBuffer>> copies,
+                                           std::source_location location) {
+    if (copies.empty()) {
+        return;
+    }
+    const std::span records{copies};
+    scheduler.Record([copies = std::move(copies)](vk::CommandBuffer cmdbuf) {
+        for (const auto& copy : copies) {
+            if (!copy.superseded) {
+                const VkBufferCopy region = MakeBufferCopy(copy.region);
+                cmdbuf.CopyBuffer(copy.src, copy.dst, region);
+            }
+        }
+    }, location);
+    const u64 chunk = scheduler.RecordingChunk();
+    u64 superseded = 0;
+    for (auto& record : records) {
+        if (!record.stamp) {
+            continue;
+        }
+        auto& stamp = *record.stamp;
+        if (record.replaces && stamp.chunk == chunk) {
+            *stamp.superseded = true;
+            ++superseded;
+        }
+        stamp = {chunk, &record.superseded};
+    }
+    Scheduler::CountCopy(records.size() - superseded, location);
+    VideoCommon::Nx2Profile::Add(VideoCommon::Nx2Profile::Counter::ListCopiesSuperseded, superseded);
+}
+
 void BufferCacheRuntime::PostCopyBarrier() {
     static constexpr VkMemoryBarrier WRITE_BARRIER{
         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,

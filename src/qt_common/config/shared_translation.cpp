@@ -550,6 +550,7 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
     // Debugging Graphics
 
     // Network
+    INSERT(Settings, airplane_mode, tr("Airplane mode"), tr("Games see no network at all"));
 
     // Web Service
 
@@ -657,11 +658,13 @@ std::unique_ptr<ComboboxTranslationMap> ComboboxEnumeration(QObject* parent) {
         {Settings::EnumMetadata<Settings::RendererBackend>::Index(),
          {PAIR(RendererBackend, Vulkan, tr("Vulkan")),
 #ifdef HAS_OPENGL
-          PAIR(RendererBackend, OpenGL_GLSL, tr("OpenGL GLSL")),
-          PAIR(RendererBackend, OpenGL_GLASM, tr("OpenGL GLASM (Assembly Shaders, NVIDIA Only)")),
-          PAIR(RendererBackend, OpenGL_SPIRV, tr("OpenGL SPIR-V (Experimental, AMD/Mesa Only)")),
+          PAIR(RendererBackend, OpenGL_GLSL, tr("OpenGL GLSL (Switch 1 only)")),
+          PAIR(RendererBackend, OpenGL_GLASM,
+               tr("OpenGL GLASM (Switch 1 only, assembly shaders, NVIDIA only)")),
+          PAIR(RendererBackend, OpenGL_SPIRV,
+               tr("OpenGL SPIR-V (Switch 1 only, experimental, AMD/Mesa only)")),
 #endif
-          PAIR(RendererBackend, Null, tr("Null"))}});
+         }});
     translations->insert({Settings::EnumMetadata<Settings::GpuAccuracy>::Index(),
                           {
                               PAIR(GpuAccuracy, Low, tr("Fast")),
@@ -692,7 +695,6 @@ std::unique_ptr<ComboboxTranslationMap> ComboboxEnumeration(QObject* parent) {
              PAIR(CpuAccuracy, Accurate, tr("Accurate")),
              PAIR(CpuAccuracy, Unsafe, tr("Unsafe")),
              PAIR(CpuAccuracy, Paranoid, tr("Paranoid (disables most optimizations)")),
-             PAIR(CpuAccuracy, Debugging, tr("Debugging")),
          }});
     translations->insert({Settings::EnumMetadata<Settings::CpuBackend>::Index(),
                           {

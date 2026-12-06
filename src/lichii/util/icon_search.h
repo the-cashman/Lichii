@@ -24,7 +24,6 @@ enum class IconSearchStatus {
     Timeout,
     NetworkError,
     Cancelled,
-    NeedsApiKey,
     BadApiKey,
     InternalError,
 };
@@ -37,7 +36,14 @@ struct IconSearchResult {
     std::string error;
 };
 
-enum class ArtworkLookupStatus { Found, NotFound, BadApiKey, NetworkError, Cancelled };
+enum class ArtworkLookupStatus {
+    Found,
+    NotFound,
+    BadApiKey,
+    NetworkError,
+    ProxyUnavailable,
+    Cancelled,
+};
 
 struct ArtworkLookupResult {
     ArtworkLookupStatus status{ArtworkLookupStatus::NotFound};
@@ -47,19 +53,19 @@ struct ArtworkLookupResult {
 
 enum class SteamGridDbArt { Square, Hero };
 
-// Finds artwork for a game title on SteamGridDB with the user's API key: the best title match,
-// then for Square its first 512x512 or 1024x1024 grid, else its first icon, and for Hero its first
-// static wide hero without adult or humor content. A year at the end of the title, like "(2026)",
-// picks the entry released that year. prefer_newest picks the newest entry of the best match's
-// name (remakes share the name of the original). Blocking, so run it off the UI thread; it stops
-// within 30 seconds or as soon as cancel is set.
+// Finds artwork for a game title on SteamGridDB, with the user's API key or through the proxy
+// when it is empty: the best title match (SteamGridDb::BestMatch) or the game_id given, then for
+// Square its first 512x512 or 1024x1024 grid, else its first icon, and for Hero its first static
+// wide hero without adult or humor content. Blocking, so run it off the UI thread. It waits out a
+// rate limit hold, stops as soon as cancel is set, and gives each image download 30 seconds.
 ArtworkLookupResult LookUpSteamGridDbArtwork(const std::string& title, const std::string& api_key,
                                              const std::atomic_bool& cancel,
                                              bool prefer_newest = false,
-                                             SteamGridDbArt art = SteamGridDbArt::Square);
+                                             SteamGridDbArt art = SteamGridDbArt::Square,
+                                             int game_id = 0);
 
-// Looks an icon up by game name on switchiconshowdown.com, falling back to SteamGridDB when the
-// user has set an API key. The search runs in the background under one 10 second deadline; errors,
+// Looks an icon up by game name on switchiconshowdown.com, falling back to SteamGridDB (with the
+// user's API key, else through the proxy). The search runs in the background under one 10 second deadline; errors,
 // the API key prompt and the choice between several icons are handled here, so a caller only
 // connects IconSelected.
 class IconSearch : public QObject {
@@ -79,7 +85,7 @@ signals:
 private:
     void OnFinished();
     int ChooseIcon(const std::vector<std::vector<u8>>& choices);
-    bool AskForApiKey(bool missing);
+    bool AskForApiKey();
 
     QWidget* parent_widget;
     QFutureWatcher<IconSearchResult> watcher;

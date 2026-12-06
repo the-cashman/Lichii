@@ -81,12 +81,28 @@ public:
         source = source_;
     }
 
+    /// Draws the accent ring along the surface's radius while `field` has focus. A style sheet
+    /// border on the field itself clips at the corners of a radius this large.
+    void RingOnFocus(QWidget* field) {
+        focus_field = field;
+        field->installEventFilter(this);
+    }
+
 protected:
+    bool eventFilter(QObject* watched, QEvent* event) override {
+        if (watched == focus_field &&
+            (event->type() == QEvent::FocusIn || event->type() == QEvent::FocusOut)) {
+            update();
+        }
+        return QWidget::eventFilter(watched, event);
+    }
+
     void paintEvent(QPaintEvent*) override {
         QPainter painter(this);
         painter.setRenderHint(QPainter::Antialiasing);
         painter.setBrush(source ? source() : fill);
-        painter.setPen(border.alpha() == 0 ? QPen(Qt::NoPen) : QPen(border));
+        const QColor pen = focus_field && focus_field->hasFocus() ? Color::Accent() : border;
+        painter.setPen(pen.alpha() == 0 ? QPen(Qt::NoPen) : QPen(pen));
         painter.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), radius, radius);
     }
 
@@ -95,6 +111,7 @@ private:
     Color::Source source = nullptr;
     QColor border;
     int radius;
+    QWidget* focus_field = nullptr;
 };
 
 class SettingsBackdrop final : public QWidget {
@@ -856,94 +873,6 @@ QWidget* RadioControl(const QList<QRadioButton*>& radios) {
     return control;
 }
 
-class ModeSegment final : public QAbstractButton {
-public:
-    ModeSegment(const QString& label, QString icon_) : icon{std::move(icon_)} {
-        setText(label);
-        setCheckable(true);
-        setAutoExclusive(true);
-        setFocusPolicy(Qt::StrongFocus);
-        setCursor(Qt::PointingHandCursor);
-        setAttribute(Qt::WA_Hover);
-        setFixedHeight(32);
-        SetCount(0);
-    }
-
-    void SetCount(int count_) {
-        count = count_;
-        int width = QFontMetrics(Font(13, 600)).horizontalAdvance(text()) + 28;
-        if (!icon.isEmpty()) {
-            width += 14 + 7 - 4;
-        }
-        if (count > 0) {
-            width += 7 + BadgeWidth();
-        }
-        setFixedWidth(width);
-        update();
-    }
-
-protected:
-    void focusInEvent(QFocusEvent* event) override {
-        keyboard_focus = event->reason() != Qt::MouseFocusReason;
-        QAbstractButton::focusInEvent(event);
-    }
-
-    void mousePressEvent(QMouseEvent* event) override {
-        keyboard_focus = false;
-        QAbstractButton::mousePressEvent(event);
-    }
-
-    void paintEvent(QPaintEvent*) override {
-        QPainter painter(this);
-        painter.setRenderHint(QPainter::Antialiasing);
-        const QColor inverse = Color::InverseInk();
-        const QRectF frame = QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5);
-        if (isChecked() || underMouse()) {
-            painter.setPen(Qt::NoPen);
-            painter.setBrush(isChecked() ? Color::Text() : Color::FillFaint());
-            painter.drawRoundedRect(frame, 16, 16);
-        }
-        if (hasFocus() && keyboard_focus) {
-            painter.setPen(QPen(Color::Accent(), 2));
-            painter.setBrush(Qt::NoBrush);
-            painter.drawRoundedRect(QRectF(rect()).adjusted(1, 1, -1, -1), 15, 15);
-        }
-        const QColor ink = isChecked() ? inverse : Color::Text();
-        int x = icon.isEmpty() ? 14 : 12;
-        if (!icon.isEmpty()) {
-            painter.drawPixmap(x, 9, IconPixmap(icon, 14, ink, devicePixelRatioF()));
-            x += 14 + 7;
-        }
-        painter.setFont(Font(13, isChecked() ? 600 : 500));
-        painter.setPen(ink);
-        const int text_width = QFontMetrics(Font(13, 600)).horizontalAdvance(text());
-        painter.drawText(QRect(x, 0, text_width + 2, height()), Qt::AlignLeft | Qt::AlignVCenter,
-                         text());
-        if (count <= 0) {
-            return;
-        }
-        x += text_width + 7;
-        painter.setPen(Qt::NoPen);
-        painter.setBrush(isChecked() ? Color::WithAlpha(Color::InverseInk(), 0x1a)
-                                     : Color::Control());
-        const QRectF badge(x, 7, BadgeWidth(), 18);
-        painter.drawRoundedRect(badge, 9, 9);
-        painter.setFont(Font(11, 600));
-        painter.setPen(isChecked() ? inverse : Color::TextSecondary());
-        painter.drawText(badge, Qt::AlignCenter, QString::number(count));
-    }
-
-private:
-    int BadgeWidth() const {
-        return std::max(18,
-                        QFontMetrics(Font(11, 600)).horizontalAdvance(QString::number(count)) + 12);
-    }
-
-    QString icon;
-    int count = 0;
-    bool keyboard_focus = false;
-};
-
 class Chip final : public QAbstractButton {
 public:
     explicit Chip(const QString& label) {
@@ -991,12 +920,6 @@ public:
 
     const QList<Chip*>& Chips() const {
         return chips;
-    }
-
-    void Select(const QAbstractButton* selected) {
-        for (auto* chip : chips) {
-            chip->setChecked(chip == selected);
-        }
     }
 
     bool hasHeightForWidth() const override {
@@ -1076,6 +999,15 @@ public:
         Arrange();
     }
 
+    /// Shows the second column only while a section in it is shown, so a tab without one
+    /// spans the whole width.
+    void UpdateColumns() {
+        columns[1]->parentWidget()->setVisible(
+            two && std::any_of(sections.cbegin(), sections.cend(), [](const auto& entry) {
+                return entry.second == 1 && !entry.first->isHidden();
+            }));
+    }
+
 protected:
     void resizeEvent(QResizeEvent* event) override {
         QWidget::resizeEvent(event);
@@ -1100,9 +1032,7 @@ private:
         for (const auto& [section, column] : sections) {
             Place(section, two ? column : 0);
         }
-        columns[1]->parentWidget()->setVisible(
-            two && std::any_of(sections.cbegin(), sections.cend(),
-                               [](const auto& entry) { return entry.second == 1; }));
+        UpdateColumns();
     }
 
     std::array<QVBoxLayout*, 2> columns{};
@@ -1331,7 +1261,7 @@ SettingsPage::SettingsPage(QWidget* parent, bool per_game) : QWidget(parent) {
     back_row->setSpacing(8);
     auto* back = new CircleButton(QStringLiteral("caret-left"), 32);
     back->setAccessibleName(tr("Library"));
-    back->setToolTip(tr("Return to the library without applying changes"));
+    back->setToolTip(tr("Apply the changes and return to the library"));
     back_row->addWidget(back);
     back_row->addWidget(Text(tr("Library"), 13, 500, true), 1);
     sidebar->addLayout(back_row);
@@ -1369,12 +1299,12 @@ SettingsPage::SettingsPage(QWidget* parent, bool per_game) : QWidget(parent) {
     search->addAction(Icon(QStringLiteral("magnifying-glass"), Color::TextSecondary(), 16),
                       QLineEdit::LeadingPosition);
     search->setStyleSheet(
-        QStringLiteral("QLineEdit { background: transparent; color: %1; border-radius: 19px; "
-                       "border: 1px solid transparent; padding-left: 5px; } "
-                       "QLineEdit:focus { border-color: %2; }")
-            .arg(CssColor(Color::Text()), CssColor(Color::Accent())));
+        QStringLiteral("QLineEdit { background: transparent; color: %1; "
+                       "border: 1px solid transparent; padding-left: 5px; }")
+            .arg(CssColor(Color::Text())));
     auto* search_pill = new Surface(Color::Fill(), 19);
     search_pill->setFixedHeight(38);
+    search_pill->RingOnFocus(search);
     auto* search_layout = new QVBoxLayout(search_pill);
     search_layout->setContentsMargins(0, 0, 0, 0);
     search_layout->addWidget(search);
@@ -1448,17 +1378,6 @@ SettingsPage::SettingsPage(QWidget* parent, bool per_game) : QWidget(parent) {
     header_row->setContentsMargins(40, 22, ClientFrame() ? 14 : 40, 14);
     header_row->setSpacing(12);
     header_row->addLayout(header, 1);
-    mode_switch = new Surface(Color::Field(), 19);
-    mode_switch->setFixedHeight(38);
-    auto* mode_layout = new QHBoxLayout(mode_switch);
-    mode_layout->setContentsMargins(3, 3, 3, 3);
-    mode_layout->setSpacing(2);
-    everyday_mode = new ModeSegment(tr("Everyday"), {});
-    advanced_mode = new ModeSegment(tr("Advanced"), QStringLiteral("sliders-horizontal"));
-    everyday_mode->setChecked(true);
-    mode_layout->addWidget(everyday_mode);
-    mode_layout->addWidget(advanced_mode);
-    header_row->addWidget(mode_switch, 0, Qt::AlignTop);
     if (ClientFrame()) {
         header_bar->AddWindowControls(header_row);
         header_row->itemAt(header_row->count() - 1)->setAlignment(Qt::AlignTop);
@@ -1471,10 +1390,6 @@ SettingsPage::SettingsPage(QWidget* parent, bool per_game) : QWidget(parent) {
     content->addStretch();
 
     connect(search, &QLineEdit::textChanged, this, &SettingsPage::UpdateSearch);
-    connect(advanced_mode, &QAbstractButton::toggled, this, [this](bool checked) {
-        show_advanced = checked;
-        UpdateAdvanced();
-    });
     auto* focus_search = new QShortcut(QKeySequence::Find, this);
     connect(focus_search, &QShortcut::activated, search, [this] {
         search->setFocus();
@@ -1487,7 +1402,6 @@ int SettingsPage::AddCategory(const QString& title, const QString& subtitle_, co
     const int index = static_cast<int>(categories.size());
     auto* button = new NavigationButton(title, icon, color);
     sidebar->insertWidget(sidebar->count() - 2, button);
-    button->setVisible(!advanced_only || show_advanced);
     QWidget::setTabOrder(
         categories.isEmpty() ? static_cast<QWidget*>(search) : categories.back().button, button);
     connect(button, &QAbstractButton::clicked, this, [this, index] { SetCategory(index); });
@@ -1620,7 +1534,6 @@ QVBoxLayout* SettingsPage::AddSection(int category, const QString& title, bool a
     entry.blocks.push_back({section, title, false});
     if (!building) {
         RefreshCategory(category);
-        UpdateMode();
     }
     return rows;
 }
@@ -1642,7 +1555,6 @@ void SettingsPage::AddBlock(int category, QWidget* widget, QString search_label,
     entry.blocks.push_back({widget, std::move(search_label), advanced_});
     if (!building) {
         RefreshCategory(category);
-        UpdateMode();
     }
 }
 
@@ -1668,7 +1580,7 @@ QWidget* SettingsPage::AdvancedArea(int category) {
 }
 
 QVBoxLayout* SettingsPage::NewSection(int category, const QString& title, const QString& hint,
-                                      int column, const QString& chip) {
+                                      int column, const QString& chip, QWidget* action) {
     auto* section = new QWidget;
     section->setProperty("spotlightTransparent", true);
     section->setProperty("advancedSection", true);
@@ -1694,6 +1606,9 @@ QVBoxLayout* SettingsPage::NewSection(int category, const QString& title, const 
         } else {
             heading_row->addStretch();
         }
+        if (action != nullptr) {
+            heading_row->addWidget(action, 0, Qt::AlignVCenter);
+        }
         layout->addWidget(header);
     }
     auto* surface = new Surface(Color::FillFaint(), 18, Color::StrokeSubtle());
@@ -1711,10 +1626,10 @@ QVBoxLayout* SettingsPage::NewSection(int category, const QString& title, const 
         entry.chip_groups.insert(chip_label, section);
         auto* button = chips->Add(chip_label);
         button->setChecked(entry.chip_groups.size() == 1);
-        connect(button, &QAbstractButton::clicked, this, [this, section, chips, button] {
-            chips->Select(button);
-            scroll->verticalScrollBar()->setValue(section->mapTo(scroll->widget(), QPoint{}).y() -
-                                                  8);
+        connect(button, &QAbstractButton::clicked, this, [this, category, chip_label] {
+            categories[category].active_chip = chip_label;
+            RefreshCategory(category);
+            scroll->verticalScrollBar()->setValue(0);
         });
     }
     section->setProperty("chipGroup", chip_label);
@@ -1759,7 +1674,6 @@ void SettingsPage::SetAdvancedSections(int category, QList<AdvancedSection> sect
             entry.slot_map.insert(slot.nested ? parts[0].mid(1) : parts[0], slot);
         }
     }
-    UpdateMode();
 }
 
 QLabel* SettingsPage::AddAdvancedRow(int category, const QString& key, const QString& title,
@@ -1775,10 +1689,40 @@ QLabel* SettingsPage::AddAdvancedRow(int category, const QString& key, const QSt
     return PlaceRow(category, entry.slot_map.value(key), title, description, {}, control);
 }
 
+bool SettingsPage::AddAdvancedWidget(int category, const QString& key, QWidget* widget,
+                                     const QString& search_text) {
+    auto& entry = categories[category];
+    if (!entry.slot_map.contains(key)) {
+        widget->deleteLater();
+        return false;
+    }
+    if (entry.section_rows.isEmpty()) {
+        BuildSections(category);
+    }
+    const Slot slot = entry.slot_map.value(key);
+    auto* rows = entry.section_rows[slot.section];
+    if (widget->objectName().isEmpty()) {
+        widget->setObjectName(QStringLiteral("settingsRow"));
+    }
+    widget->setProperty("searchText", search_text);
+    widget->setProperty("slotOrder", slot.order);
+    int position = 0;
+    while (position < rows->count() &&
+           rows->itemAt(position)->widget()->property("slotOrder").toInt() <= slot.order) {
+        ++position;
+    }
+    rows->insertWidget(position, widget);
+    if (!building) {
+        RefreshCategory(category);
+    }
+    return true;
+}
+
 void SettingsPage::BuildSections(int category) {
     auto& entry = categories[category];
     for (const auto& section : entry.sections) {
-        NewSection(category, section.title, section.hint, section.column, section.chip);
+        NewSection(category, section.title, section.hint, section.column, section.chip,
+                   section.action);
     }
 }
 
@@ -1813,41 +1757,7 @@ bool SettingsPage::HasAdvanced(int category) const {
 }
 
 bool SettingsPage::ShowsAdvanced(int category) const {
-    return categories[category].advanced_only || (show_advanced && HasAdvanced(category));
-}
-
-void SettingsPage::UpdateMode() {
-    if (current_category == -1) {
-        return;
-    }
-    const int top = categories[current_category].parent == -1 ? current_category
-                                                              : categories[current_category].parent;
-    const auto& entry = categories[top];
-    int count = 0;
-    if (!entry.sections.isEmpty()) {
-        for (const auto& section : entry.sections) {
-            count += static_cast<int>(section.items.size());
-        }
-    } else if (entry.advanced_built) {
-        for (const auto* section : entry.section_widgets) {
-            count += static_cast<int>(
-                section->findChildren<QWidget*>(QStringLiteral("settingsRow")).size());
-        }
-    } else {
-        for (auto& page : categories[top].pages) {
-            if (!page.advanced) {
-                continue;
-            }
-            for (const auto* setting : Source(page)->findChildren<ConfigurationShared::Widget*>()) {
-                count += setting->Valid() ? 1 : 0;
-            }
-        }
-    }
-    static_cast<ModeSegment*>(advanced_mode)->SetCount(count);
-    mode_switch->setVisible(
-        HasAdvanced(top) || filtering ||
-        std::any_of(categories.cbegin(), categories.cend(),
-                    [](const auto& category) { return category.advanced_only; }));
+    return categories[category].advanced_only || HasAdvanced(category);
 }
 
 void SettingsPage::Build(int index, bool with_advanced) {
@@ -1903,7 +1813,7 @@ void SettingsPage::BuildPage(int category, Page& page) {
     const auto changed = [this, category] {
         if (!building) {
             RefreshCategory(category);
-        }
+    }
     };
     const bool curated = in_advanced && !categories[category].sections.isEmpty();
     const int page_column = in_advanced ? categories[category].advanced_pages++ % 2 : 0;
@@ -2363,7 +2273,7 @@ void SettingsPage::SetCategory(int category) {
         search->clear();
         return;
     }
-    Build(category, ShowsAdvanced(category) || (filtering && show_advanced));
+    Build(category, true);
     if (current_category != -1 && current_category != category) {
         categories[current_category].panel->hide();
         const int previous_parent = categories[current_category].parent;
@@ -2378,8 +2288,7 @@ void SettingsPage::SetCategory(int category) {
     navigation->setVisible(!entry.wide);
     if (banner != nullptr) {
         banner->setVisible(
-            banner_categories.contains(entry.parent == -1 ? category : entry.parent) &&
-            !ShowsAdvanced(category));
+            banner_categories.contains(entry.parent == -1 ? category : entry.parent));
     }
     content->setContentsMargins(entry.wide ? 24 : 40, 0, entry.wide ? 24 : 40, 24);
     header_row->setContentsMargins(entry.wide ? 24 : 40, 22, ClientFrame() ? 14 : 40, 14);
@@ -2397,7 +2306,6 @@ void SettingsPage::SetCategory(int category) {
     subtitle->setVisible(!subtitle->text().isEmpty());
     empty->hide();
     RefreshCategory(category);
-    UpdateMode();
     scroll->verticalScrollBar()->setValue(0);
 }
 
@@ -2407,7 +2315,6 @@ void SettingsPage::SetAdvancedSubtitle(int category, const QString& text) {
 
 void SettingsPage::ShowAdvancedPage(int category, QWidget* page) {
     search->clear();
-    advanced_mode->setChecked(true);
     SetCategory(category);
     for (const auto& entry : categories[category].pages) {
         if (entry.source != page || entry.anchor == nullptr) {
@@ -2439,26 +2346,6 @@ void SettingsPage::SetGame(const QString& title, const QPixmap& icon) {
     game_icon->setPixmap(WholeIcon(icon, 44, devicePixelRatioF()));
 }
 
-void SettingsPage::UpdateAdvanced() {
-    for (auto& entry : categories) {
-        if (entry.advanced_only && entry.parent == -1) {
-            entry.button->setVisible(show_advanced && !filtering);
-        }
-    }
-    if (filtering) {
-        UpdateSearch();
-        return;
-    }
-    if (current_category == -1) {
-        return;
-    }
-    if (categories[current_category].advanced_only && !show_advanced) {
-        SetCategory(0);
-        return;
-    }
-    SetCategory(current_category);
-}
-
 bool SettingsPage::RefreshCategory(int index) {
     const auto source_visible = [](const QWidget* widget) {
         const auto value = widget->property("sourceVisible");
@@ -2467,12 +2354,9 @@ bool SettingsPage::RefreshCategory(int index) {
     const auto& entry = categories[index];
     const QString query = search->text().trimmed();
     const bool category_match = Matches(entry.title, query);
-    const bool advanced_view = ShowsAdvanced(index);
     bool any = false;
     for (const auto& block : entry.blocks) {
-        const bool wanted = entry.advanced_only || (filtering ? !block.advanced || show_advanced
-                                                              : block.advanced == advanced_view);
-        if (!source_visible(block.widget) || !wanted) {
+        if (!source_visible(block.widget)) {
             block.widget->hide();
             continue;
         }
@@ -2483,10 +2367,20 @@ bool SettingsPage::RefreshCategory(int index) {
             visible = !block.widget->property("advancedSection").toBool() &&
                       (label_match || MatchesWidget(block.widget, query));
         } else {
+            const auto container_match = [&](const QWidget* row) {
+                for (const QWidget* parent = row->parentWidget();
+                     parent != nullptr && parent != block.widget; parent = parent->parentWidget()) {
+                    if (Matches(parent->property("searchText").toString(), query)) {
+                        return true;
+                    }
+                }
+                return false;
+            };
             for (auto* row : rows) {
                 const bool shown =
                     source_visible(row) &&
-                    (label_match || Matches(row->property("searchText").toString(), query));
+                    (label_match || Matches(row->property("searchText").toString(), query) ||
+                     container_match(row));
                 row->setVisible(shown);
                 visible |= shown;
                 ShowSearchContext(row,
@@ -2509,17 +2403,36 @@ bool SettingsPage::RefreshCategory(int index) {
         auto* chips = static_cast<ChipBar*>(entry.chips);
         QSet<QString> shown_groups;
         for (auto* section : entry.section_widgets) {
-            if (section->isVisibleTo(entry.columns)) {
+            if (!section->isHidden()) {
                 sections = true;
                 shown_groups.insert(section->property("chipGroup").toString());
             }
         }
+        auto& active = categories[index].active_chip;
+        if (!shown_groups.contains(active)) {
+            active.clear();
+            for (auto* chip : chips->Chips()) {
+                if (shown_groups.contains(chip->text())) {
+                    active = chip->text();
+                    break;
+                }
+            }
+        }
         for (auto* chip : chips->Chips()) {
             chip->setVisible(shown_groups.contains(chip->text()));
+            chip->setChecked(chip->text() == active);
+        }
+        if (!filtering) {
+            for (auto* section : entry.section_widgets) {
+                if (section->property("chipGroup").toString() != active) {
+                    section->hide();
+                }
+            }
         }
         chips->setVisible(!filtering && shown_groups.size() > 1);
         chips->Relayout();
         static_cast<SectionColumns*>(entry.columns)->SetSingle(filtering);
+        static_cast<SectionColumns*>(entry.columns)->UpdateColumns();
         entry.columns->parentWidget()->setVisible(sections);
     }
     return any;
@@ -2568,7 +2481,7 @@ void SettingsPage::UpdateSearch() {
         if (filtering || i != current_category) {
             entry.panel->setVisible(shown);
         }
-        entry.button->setVisible(entry.parent == -1 && (!entry.advanced_only || show_advanced));
+        entry.button->setVisible(entry.parent == -1);
         entry.button->setChecked(filtering ? i == first : i == current_category);
     }
     if (!filtering) {
@@ -2580,11 +2493,8 @@ void SettingsPage::UpdateSearch() {
     parent_link->hide();
     navigation->show();
     heading->setText(tr("Results for “%1”").arg(query));
-    subtitle->setText(show_advanced ? tr("Advanced matches are included when Advanced is on.")
-                                    : tr("Turn on Advanced to include its settings."));
-    subtitle->show();
+    subtitle->hide();
     empty->setVisible(first == -1);
-    UpdateMode();
     scroll->verticalScrollBar()->setValue(0);
 }
 

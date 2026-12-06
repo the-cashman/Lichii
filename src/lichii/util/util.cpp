@@ -38,9 +38,6 @@ bool RunningUnderGamescope() {
 
 QIcon MenuIcon(const char* name) {
     QIcon icon;
-    if (!UISettings::IsLichiiTheme()) {
-        return icon;
-    }
     if (Spotlight::IsLight()) {
         const auto path = QStringLiteral(":/lichii/icons/menu_%1%2.png");
         for (const qreal ratio : {1.0, 2.0}) {

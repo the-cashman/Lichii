@@ -115,13 +115,94 @@ std::string ReplaceAll(std::string result, const std::string& src, const std::st
     return result;
 }
 
+namespace {
+// Given error strings, the conversion returns them for input it cannot convert instead of
+// throwing: the text can come from a guest (names, keyboard text). libc++ throws all the same
+// when they are empty, so they hold U+FFFD, the replacement character.
+using UTF8UTF16Convert = std::wstring_convert<std::codecvt_utf8_utf16<char16_t>, char16_t>;
+UTF8UTF16Convert MakeUTF8UTF16Convert() {
+    return UTF8UTF16Convert{"\xEF\xBF\xBD", u"\uFFFD"};
+}
+} // Anonymous namespace
+
+bool IsValidUTF8(std::string_view input) {
+    std::size_t at = 0;
+    while (at < input.size()) {
+        const auto byte = [&](std::size_t index) { return static_cast<u8>(input[index]); };
+        const u8 lead = byte(at);
+        if (lead < 0x80) {
+            ++at;
+            continue;
+        }
+        // The length a lead byte gives, and the range its first continuation byte must lie in:
+        // narrower after E0, ED, F0 and F4, which excludes overlong forms, the encoded surrogates
+        // U+D800 to U+DFFF and code points past U+10FFFF.
+        std::size_t length = 0;
+        u8 low = 0x80;
+        u8 high = 0xBF;
+        if (lead >= 0xC2 && lead <= 0xDF) {
+            length = 2;
+        } else if (lead >= 0xE0 && lead <= 0xEF) {
+            length = 3;
+            low = lead == 0xE0 ? 0xA0 : 0x80;
+            high = lead == 0xED ? 0x9F : 0xBF;
+        } else if (lead >= 0xF0 && lead <= 0xF4) {
+            length = 4;
+            low = lead == 0xF0 ? 0x90 : 0x80;
+            high = lead == 0xF4 ? 0x8F : 0xBF;
+        } else {
+            return false; // A continuation byte, an overlong two-byte lead (C0, C1), or F5 to FF.
+        }
+        if (input.size() - at < length) {
+            return false; // Cut short.
+        }
+        if (byte(at + 1) < low || byte(at + 1) > high) {
+            return false;
+        }
+        for (std::size_t index = 2; index < length; ++index) {
+            if (byte(at + index) < 0x80 || byte(at + index) > 0xBF) {
+                return false;
+            }
+        }
+        at += length;
+    }
+    return true;
+}
+
+bool IsValidUTF16(std::u16string_view input) {
+    for (std::size_t at = 0; at < input.size(); ++at) {
+        const char16_t unit = input[at];
+        if (unit >= 0xDC00 && unit <= 0xDFFF) {
+            return false; // A low surrogate with no high one before it.
+        }
+        if (unit >= 0xD800 && unit <= 0xDBFF) {
+            if (at + 1 == input.size() || input[at + 1] < 0xDC00 || input[at + 1] > 0xDFFF) {
+                return false; // A high surrogate with no low one after it.
+            }
+            ++at;
+        }
+    }
+    return true;
+}
+
+// Input that is not well formed is checked here rather than left to the library: what
+// std::wstring_convert does with it differs between standard libraries (an error, the surrogate's
+// own encoding, or what comes before a cut), so the result would depend on the platform. Text
+// that is not well formed converts to a single U+FFFD everywhere. The error strings stay as a
+// backstop, so the library never throws.
 std::string UTF16ToUTF8(std::u16string_view input) {
-    std::wstring_convert<std::codecvt_utf8_utf16<char16_t>, char16_t> convert;
+    if (!IsValidUTF16(input)) {
+        return "\xEF\xBF\xBD";
+    }
+    auto convert = MakeUTF8UTF16Convert();
     return convert.to_bytes(input.data(), input.data() + input.size());
 }
 
 std::u16string UTF8ToUTF16(std::string_view input) {
-    std::wstring_convert<std::codecvt_utf8_utf16<char16_t>, char16_t> convert;
+    if (!IsValidUTF8(input)) {
+        return u"\uFFFD";
+    }
+    auto convert = MakeUTF8UTF16Convert();
     return convert.from_bytes(input.data(), input.data() + input.size());
 }
 
@@ -192,6 +273,15 @@ std::u16string UTF16StringFromFixedZeroTerminatedBuffer(std::u16string_view buff
         ++len;
     }
     return std::u16string(buffer.begin(), buffer.begin() + len);
+}
+
+std::string StringFromFixedZeroTerminatedBuffer(const char* buffer, std::size_t max_len) {
+    return StringFromFixedZeroTerminatedBuffer(std::string_view{buffer, max_len}, max_len);
+}
+
+std::u16string UTF16StringFromFixedZeroTerminatedBuffer(const char16_t* buffer,
+                                                        std::size_t max_len) {
+    return UTF16StringFromFixedZeroTerminatedBuffer(std::u16string_view{buffer, max_len}, max_len);
 }
 
 } // namespace Common

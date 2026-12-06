@@ -6,6 +6,7 @@
 #pragma once
 
 #include <climits>
+#include <mutex>
 
 #include "common/common_types.h"
 #include "video_core/renderer_vulkan/vk_staging_buffer_entries.h"
@@ -103,6 +104,9 @@ private:
     StagingBuffersCache& GetCache(MemoryUsage usage);
 
     void ReleaseCache(MemoryUsage usage);
+
+    [[nodiscard]] std::unique_lock<std::mutex> LockSharedPool();
+    void ReleaseMemoryLocked();
 
     /// Frees every staging buffer the GPU is done with, of every kind (out of memory).
     void ReleaseIdleBuffers();

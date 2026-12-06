@@ -17,20 +17,79 @@
 #include "qt_common/abstract/progress.h"
 #include "qt_common/qt_common.h"
 
+#include <algorithm>
+#include <atomic>
+#include <memory>
+#include <utility>
+
 #include <JlCompress.h>
 #include <QClipboard>
-#include <QFuture>
+#include <QCoreApplication>
 #include <QFutureWatcher>
 #include <QGuiApplication>
+#include <QTimer>
 #include <QtConcurrentRun>
 
 namespace QtCommon::Content {
+
+namespace {
+// lupdate and the language files have this file's tr() calls under "QtCommon::Content":
+// translate them there.
+QString tr(const char* text) {
+    return QCoreApplication::translate("QtCommon::Content", text);
+}
+} // namespace
 
 namespace {
 
 QString MissingFilesText(std::size_t count, const QString& names) {
     return count == 1 ? tr("1 file is corrupt or missing: %1").arg(names)
                       : tr("%1 files are corrupt or missing: %2").arg(qsizetype(count)).arg(names);
+}
+
+struct DataTransferProgress {
+    std::atomic<int> percent{0};
+    std::atomic<bool> cancelled{false};
+};
+
+void RunDataTransfer(Frontend::QtProgressDialog* progress,
+                     std::function<bool(const QtProgressCallback&)> transfer,
+                     std::function<void(bool, bool)> completed) {
+    auto state = std::make_shared<DataTransferProgress>();
+    auto* watcher = new QFutureWatcher<bool>(rootObject);
+    auto* progress_timer = new QTimer(watcher);
+
+    QObject::connect(progress, &Frontend::QtProgressDialog::canceled, watcher,
+                     [state] { state->cancelled.store(true, std::memory_order_relaxed); });
+    QObject::connect(progress_timer, &QTimer::timeout, progress, [progress, state] {
+        if (!state->cancelled.load(std::memory_order_relaxed)) {
+            progress->setValue(state->percent.load(std::memory_order_relaxed));
+        }
+    });
+    QObject::connect(watcher, &QFutureWatcher<bool>::finished, progress,
+                     [=, completed = std::move(completed)] {
+                         progress_timer->stop();
+                         const bool succeeded = watcher->result();
+                         const bool cancelled = state->cancelled.load(std::memory_order_relaxed);
+                         progress->close();
+                         progress->deleteLater();
+                         watcher->deleteLater();
+                         completed(succeeded, cancelled);
+                     });
+
+    progress->show();
+    progress_timer->start(50);
+    watcher->setFuture(QtConcurrent::run([state, transfer = std::move(transfer)] {
+        return transfer([state](std::size_t total, std::size_t processed) {
+            if (state->cancelled.load(std::memory_order_relaxed)) {
+                return false;
+            }
+            const int percent =
+                total == 0 ? 0 : static_cast<int>(100.0 * std::min(processed, total) / total);
+            state->percent.store(percent, std::memory_order_relaxed);
+            return true;
+        });
+    }));
 }
 
 } // namespace
@@ -173,7 +232,7 @@ void InstallFirmware(const QString& location, bool recursive) {
 
     const auto pair = FirmwareManager::GetFirmwareVersion(*system);
     const auto firmware_data = pair.first;
-    const std::string display_version(firmware_data.display_version.data());
+    const std::string display_version = firmware_data.DisplayVersion();
 
     result = FirmwareInstallResult::Success;
     QtCommon::Frontend::Success(successTitle, GetFirmwareInstallResultString(result).arg(
@@ -414,42 +473,26 @@ void ExportDataDir(FrontendCommon::DataManager::DataDir data_dir, const std::str
         tr("Exporting data. This may take a while..."), tr("Cancel"), 0, 100);
 
     progress->setTitle(tr("Exporting"));
-    progress->show();
 
-    auto progress_callback = [=](size_t total_size, size_t processed_size) {
-        QMetaObject::invokeMethod(
-            progress, "setValue", Qt::DirectConnection,
-            Q_ARG(int, static_cast<int>((processed_size * 100) / total_size)));
-        return !progress->wasCanceled();
-    };
-
-    QFuture<bool> future = QtConcurrent::run([=]() {
-        return QtCommon::Compress::compressDir(zip_dump_location, QString::fromStdString(dir),
-                                               QtCommon::Compress::Options(), progress_callback);
-    });
-
-    QFutureWatcher<bool>* watcher = new QFutureWatcher<bool>(rootObject);
-
-    QObject::connect(watcher, &QFutureWatcher<bool>::finished, rootObject, [=]() {
-        progress->close();
-
-        if (watcher->result()) {
-            Success(tr("Exported Successfully"), tr("Data was exported successfully."));
-        } else if (progress->wasCanceled()) {
-            Information(tr("Export Cancelled"), tr("Export was cancelled by the user."));
-        } else {
-            Critical(
-                tr("Export Failed"),
-                tr("Ensure you have write permissions on the targeted directory and try again."));
-        }
-
-        progress->deleteLater();
-        watcher->deleteLater();
-        if (callback)
-            callback();
-    });
-
-    watcher->setFuture(future);
+    RunDataTransfer(
+        progress,
+        [zip_dump_location, dir](const QtProgressCallback& report_progress) {
+            return Compress::compressDir(zip_dump_location, QString::fromStdString(dir),
+                                         Compress::Options(), report_progress);
+        },
+        [callback = std::move(callback)](bool succeeded, bool cancelled) {
+            if (succeeded) {
+                Success(tr("Exported Successfully"), tr("Data was exported successfully."));
+            } else if (cancelled) {
+                Information(tr("Export Cancelled"), tr("Export was cancelled by the user."));
+            } else {
+                Critical(tr("Export Failed"),
+                         tr("Ensure you have write permissions on the targeted directory and try "
+                            "again."));
+            }
+            if (callback)
+                callback();
+        });
 }
 
 void ImportDataDir(FrontendCommon::DataManager::DataDir data_dir, const std::string& user_id,
@@ -473,59 +516,36 @@ void ImportDataDir(FrontendCommon::DataManager::DataDir data_dir, const std::str
     if (button != QtCommon::Frontend::Yes)
         return;
 
-    QtProgressDialog* progress =
+    auto* progress =
         newProgressDialogPtr(tr("Importing data. This may take a while..."), tr("Cancel"), 0, 100);
 
     progress->setTitle(tr("Importing"));
-    progress->show();
 
-    // to prevent GUI mangling we have to run this in a thread as well
-    QFuture<bool> delete_future = QtConcurrent::run([=]() {
-        FrontendCommon::DataManager::ClearDir(data_dir, user_id);
-        return !progress->wasCanceled();
-    });
-
-    QFutureWatcher<bool>* delete_watcher = new QFutureWatcher<bool>(rootObject);
-    delete_watcher->setFuture(delete_future);
-
-    QObject::connect(delete_watcher, &QFutureWatcher<bool>::finished, rootObject, [=]() {
-        auto progress_callback = [=](size_t total_size, size_t processed_size) {
-            QMetaObject::invokeMethod(
-                progress, "setValue", Qt::DirectConnection,
-                Q_ARG(int, static_cast<int>((processed_size * 100) / total_size)));
-            return !progress->wasCanceled();
-        };
-
-        QFuture<bool> future = QtConcurrent::run([=]() {
-            return !QtCommon::Compress::extractDir(zip_dump_location, QString::fromStdString(dir),
-                                                   progress_callback)
+    RunDataTransfer(
+        progress,
+        [data_dir, user_id, zip_dump_location, dir](const QtProgressCallback& report_progress) {
+            if (!report_progress(0, 0)) {
+                return false;
+            }
+            FrontendCommon::DataManager::ClearDir(data_dir, user_id);
+            return report_progress(0, 0) &&
+                   !Compress::extractDir(zip_dump_location, QString::fromStdString(dir),
+                                         report_progress)
                         .empty();
-        });
-
-        QFutureWatcher<bool>* watcher = new QFutureWatcher<bool>(rootObject);
-
-        QObject::connect(watcher, &QFutureWatcher<bool>::finished, rootObject, [=]() {
-            progress->close();
-
-            // this sucks
-            if (watcher->result()) {
+        },
+        [callback = std::move(callback)](bool succeeded, bool cancelled) {
+            if (succeeded) {
                 Success(tr("Imported Successfully"), tr("Data was imported successfully."));
-            } else if (progress->wasCanceled()) {
+            } else if (cancelled) {
                 Information(tr("Import Cancelled"), tr("Import was cancelled by the user."));
             } else {
                 Critical(tr("Import Failed"),
                          tr("Ensure you have read permissions on the targeted directory and try "
                             "again."));
             }
-
-            progress->deleteLater();
-            watcher->deleteLater();
             if (callback)
                 callback();
         });
-
-        watcher->setFuture(future);
-    });
 }
 
 bool CheckKeys() {

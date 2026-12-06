@@ -3,6 +3,8 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
+
 #include "common/input.h"
 #include "common/logging.h"
 #include "input_common/helpers/joycon_protocol/nfc.h"
@@ -342,6 +344,7 @@ Common::Input::DriverResult NfcProtocol::GetAmiiboData(std::vector<u8>& ntag_dat
 
     u8 package_index = 0;
     std::size_t ntag_buffer_pos = 0;
+    bool warned_overflow = false;
     auto result = SendReadAmiiboRequest(output, NFCPages::Block135);
 
     if (result != Common::Input::DriverResult::Success) {
@@ -364,14 +367,37 @@ Common::Input::DriverResult NfcProtocol::GetAmiiboData(std::vector<u8>& ntag_dat
         }
 
         if (output.mcu_report == MCUReport::NFCReadData && output.mcu_data[1] == 0x07) {
-            std::size_t payload_size = (output.mcu_data[4] << 8 | output.mcu_data[5]) & 0x7FF;
-            if (output.mcu_data[2] == 0x01) {
-                memcpy(ntag_data.data() + ntag_buffer_pos, output.mcu_data.data() + 66,
-                       payload_size - 60);
-                ntag_buffer_pos += payload_size - 60;
-            } else {
-                memcpy(ntag_data.data() + ntag_buffer_pos, output.mcu_data.data() + 6,
-                       payload_size);
+            // The size is the controller's. A packet must lie within the report buffer, meaning
+            // its capacity: a shorter report leaves the bytes of an earlier one there (zero at
+            // first), not the end of the buffer. The first packet starts with a 60-byte header.
+            const std::size_t payload_size = (output.mcu_data[4] << 8 | output.mcu_data[5]) & 0x7FF;
+            const bool is_first_packet = output.mcu_data[2] == 0x01;
+            const std::size_t source_offset = is_first_packet ? 66 : 6;
+            const std::size_t size = is_first_packet ? payload_size - 60 : payload_size;
+            if ((is_first_packet && payload_size < 60) ||
+                size > output.mcu_data.size() - source_offset) {
+                LOG_ERROR(Input,
+                          "Amiibo read packet does not fit its report, payload_size={}, "
+                          "first_packet={}, position={}",
+                          payload_size, is_first_packet, ntag_buffer_pos);
+                return Common::Input::DriverResult::ErrorReadingData;
+            }
+            // What the tag data has no room for is dropped: a size declared past the tag's end
+            // still leaves the tag read whole.
+            const std::size_t room =
+                ntag_buffer_pos < ntag_data.size() ? ntag_data.size() - ntag_buffer_pos : 0;
+            const std::size_t copied = (std::min)(size, room);
+            if (copied < size && !warned_overflow) {
+                warned_overflow = true;
+                LOG_WARNING(Input,
+                            "Amiibo read packet runs past the tag data, payload_size={}, "
+                            "first_packet={}, position={}",
+                            payload_size, is_first_packet, ntag_buffer_pos);
+            }
+            memcpy(ntag_data.data() + ntag_buffer_pos, output.mcu_data.data() + source_offset,
+                   copied);
+            if (is_first_packet) {
+                ntag_buffer_pos += copied;
             }
             package_index++;
             continue;
@@ -523,7 +549,11 @@ Common::Input::DriverResult NfcProtocol::GetMifareData(
         if (output.mcu_report == MCUReport::NFCState && output.mcu_data[1] == 0x10) {
             constexpr std::size_t DATA_LENGTH = 0x10 + 1;
             constexpr std::size_t DATA_START = 11;
-            const u8 number_of_elements = output.mcu_data[10];
+            // The count is the controller's: keep to the entries asked for and to what the report
+            // buffer can hold.
+            const std::size_t number_of_elements =
+                (std::min)({std::size_t{output.mcu_data[10]}, out_data.size(),
+                            (output.mcu_data.size() - DATA_START) / DATA_LENGTH});
             for (std::size_t i = 0; i < number_of_elements; i++) {
                 out_data[i].sector = output.mcu_data[DATA_START + (i * DATA_LENGTH)];
                 memcpy(out_data[i].data.data(),

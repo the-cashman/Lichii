@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <QCoreApplication>
 #include <QDesktopServices>
 #include <QString>
 #include <QUrl>
@@ -11,6 +12,14 @@
 #include "qt_common/util/path.h"
 
 namespace QtCommon::Path {
+
+namespace {
+// lupdate and the language files have this file's tr() calls under "QtCommon::Path":
+// translate them there.
+QString tr(const char* text) {
+    return QCoreApplication::translate("QtCommon::Path", text);
+}
+} // namespace
 
 bool OpenShaderCache(u64 program_id, QObject* parent) {
     const auto shader_cache_dir = Common::FS::GetEdenPath(Common::FS::EdenPath::ShaderDir);

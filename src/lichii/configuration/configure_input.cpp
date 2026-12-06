@@ -408,6 +408,7 @@ void ConfigureInput::UpdateDockedState(bool is_handheld) {
     if (is_handheld) {
         ui->radioUndocked->setChecked(true);
     }
+    emit DockedStateChanged();
 }
 
 void ConfigureInput::UpdateAllInputDevices() {

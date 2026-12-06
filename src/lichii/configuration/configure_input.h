@@ -70,6 +70,8 @@ public:
 signals:
     /// The picker's Advanced option was chosen.
     void AdvancedRequested();
+    /// Console mode was enabled or disabled for the controller type.
+    void DockedStateChanged();
 
 private:
     void changeEvent(QEvent* event) override;

@@ -68,16 +68,20 @@ bool IsDualSenseAudioDeviceName(const char* name) {
            std::strstr(name, "Wireless Controller") != nullptr;
 }
 
-// SDL audio references, serialized with the audio sink's (Common::SdlAudioMutex). Callers hold
-// haptics_mutex, which comes first in the lock order.
+// Takes the haptics' reference on SDL's audio subsystem the first time it succeeds, and returns
+// whether it is held. SDL counts references, so another user of SDL audio (the audio sink,
+// RenHDrum) quitting its own then can't stop the haptics stream. The reference is never given
+// back: the last SDL_QuitSubSystem runs SDL_QuitAudio, which frees state that SDL_PumpEvents
+// (SDL_UpdateAudio) reads on the thread that pumps SDL events, and Open and Close run on the
+// vibration thread. Serialized with the audio sink's references (Common::SdlAudioMutex); callers
+// hold haptics_mutex, which comes first in the lock order.
 bool AcquireAudio() {
     std::scoped_lock lock{Common::SdlAudioMutex()};
-    return SDL_InitSubSystem(SDL_INIT_AUDIO);
-}
-
-void ReleaseAudio() {
-    std::scoped_lock lock{Common::SdlAudioMutex()};
-    SDL_QuitSubSystem(SDL_INIT_AUDIO);
+    static bool held = false;
+    if (!held) {
+        held = SDL_InitSubSystem(SDL_INIT_AUDIO);
+    }
+    return held;
 }
 } // Anonymous namespace
 
@@ -93,20 +97,12 @@ bool DualSenseHaptics::Open() {
         return false;
     }
 
-    // Its own reference on SDL's audio subsystem (SDL counts them), held while the stream is
-    // open: another user of SDL audio (the audio sink, RenHDrum) quitting its own then can't
-    // stop the haptics stream.
     if (!AcquireAudio()) {
         LOG_ERROR(Input, "Failed to initialize SDL audio for DualSense haptics: {}",
                   SDL_GetError());
         device_in_use = false;
         return false;
     }
-    const auto give_up = [] {
-        ReleaseAudio();
-        device_in_use = false;
-        return false;
-    };
 
     int device_count = 0;
     SDL_AudioDeviceID* devices = SDL_GetAudioPlaybackDevices(&device_count);
@@ -138,7 +134,8 @@ bool DualSenseHaptics::Open() {
             LOG_DEBUG(Input, "Found {} DualSense audio devices, using standard rumble",
                       candidate_count);
         }
-        return give_up();
+        device_in_use = false;
+        return false;
     }
     LOG_INFO(Input, "Using audio device \"{}\" for DualSense haptics", haptics_device_name);
 
@@ -150,7 +147,8 @@ bool DualSenseHaptics::Open() {
     stream = SDL_OpenAudioDeviceStream(haptics_device, &spec, AudioCallback, this);
     if (stream == nullptr) {
         LOG_ERROR(Input, "Failed to open DualSense haptics stream: {}", SDL_GetError());
-        return give_up();
+        device_in_use = false;
+        return false;
     }
 
     if (!SDL_ResumeAudioStreamDevice(stream)) {
@@ -168,8 +166,6 @@ void DualSenseHaptics::Close() {
     }
     SDL_DestroyAudioStream(stream);
     stream = nullptr;
-    // Open's reference: held exactly while a stream is.
-    ReleaseAudio();
     device = 0;
     device_in_use = false;
 }

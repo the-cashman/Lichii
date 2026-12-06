@@ -22,6 +22,7 @@
 // Before the Vulkan headers: Xlib defines Success, which NvResult (nvdata.h) declares.
 #include "video_core/renderer_vulkan/vk_state_tracker.h"
 
+#include "common/alignment.h"
 #include "common/common_types.h"
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "shader_recompiler/frontend/ir/ir_emitter.h"
@@ -29,6 +30,7 @@
 #include "shader_recompiler/object_pool.h"
 #include "shader_recompiler/profile.h"
 #include "shader_recompiler/runtime_info.h"
+#include "video_core/renderer_vulkan/mesh_fallback.h"
 #include "video_core/renderer_vulkan/vk_compute_pass.h"
 #include "video_core/renderer_vulkan/vk_descriptor_pool.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -114,7 +116,7 @@ Vulkan::vk::Buffer HostBuffer(const Vulkan::MemoryAllocator& allocator, size_t s
             .pNext = nullptr,
             .flags = 0,
             .size = size,
-            .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
             .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
             .queueFamilyIndexCount = 0,
             .pQueueFamilyIndices = nullptr,
@@ -149,6 +151,7 @@ public:
         std::vector<u32> offsets;
         std::vector<u32> args;
         u32 counter;
+        u32 draw_vertices;
     };
 
     // Each task asks for requested[task] mesh workgroups (payload word 1).
@@ -156,23 +159,27 @@ public:
         constexpr u32 payload_words = 2;
         constants.tasks = static_cast<u32>(requested.size());
         constants.payload_words = payload_words;
-        const size_t payload_bytes = requested.size() * payload_words * sizeof(u32);
-        const size_t offsets_bytes = requested.size() * sizeof(u32);
-        constexpr size_t args_bytes = SPIRV::MESH_EMULATION_ARGS_WORDS * sizeof(u32);
-        Vulkan::vk::Buffer payload = HostBuffer(allocator, payload_bytes);
-        const Vulkan::vk::Buffer offsets = HostBuffer(allocator, offsets_bytes);
-        const Vulkan::vk::Buffer args = HostBuffer(allocator, args_bytes);
+        std::vector<u32> payload(requested.size() * payload_words);
         for (size_t task = 0; task < requested.size(); ++task) {
-            const std::array<u32, payload_words> words{0, requested[task]};
-            std::memcpy(payload.Mapped().data() + task * sizeof(words), words.data(),
-                        sizeof(words));
+            payload[task * payload_words + 1] = requested[task];
         }
+        auto args = HostBuffer(allocator, SPIRV::MESH_EMULATION_ARGS_WORDS * sizeof(u32));
+        return RunPayload(payload, args, SPIRV::MESH_EMULATION_ARGS_WORDS, constants);
+    }
+
+    Result RunPayload(std::span<const u32> words, Vulkan::vk::Buffer& args, size_t args_words,
+                      Constants constants) {
+        const size_t offsets_bytes = constants.tasks * sizeof(u32);
+        constexpr size_t args_bytes = SPIRV::MESH_EMULATION_ARGS_WORDS * sizeof(u32);
+        Vulkan::vk::Buffer payload = HostBuffer(allocator, words.size_bytes());
+        const Vulkan::vk::Buffer offsets = HostBuffer(allocator, offsets_bytes);
+        std::memcpy(payload.Mapped().data(), words.data(), words.size_bytes());
         payload.Flush();
 
         queue.Acquire(scheduler, 4);
-        queue.AddBuffer(*payload, 0, payload_bytes);
+        queue.AddBuffer(*payload, 0, words.size_bytes());
         queue.AddBuffer(*offsets, 0, offsets_bytes);
-        queue.AddBuffer(*args, 0, args_bytes);
+        queue.AddBuffer(*args, 0, args_words * sizeof(u32));
         queue.AddBuffer(*counter, 0, sizeof(u32));
         const void* const descriptor_data{queue.UpdateData()};
         scheduler.RequestOutsideRenderPassOperationContext();
@@ -198,11 +205,14 @@ public:
         offsets.Invalidate();
         args.Invalidate();
         counter.Invalidate();
-        Result result{std::vector<u32>(requested.size()),
-                      std::vector<u32>(SPIRV::MESH_EMULATION_ARGS_WORDS), 0};
+        Result result{std::vector<u32>(constants.tasks),
+                      std::vector<u32>(SPIRV::MESH_EMULATION_ARGS_WORDS), 0, 0};
         std::memcpy(result.offsets.data(), offsets.Mapped().data(), offsets_bytes);
-        std::memcpy(result.args.data(), args.Mapped().data(), args_bytes);
+        std::memcpy(result.args.data(),
+                    args.Mapped().data() + constants.args_base_words * sizeof(u32), args_bytes);
         std::memcpy(&result.counter, counter.Mapped().data(), sizeof(u32));
+        std::memcpy(&result.draw_vertices,
+                    args.Mapped().data() + SPIRV::MESH_EMULATION_DRAW_ARGS_OFFSET, sizeof(u32));
         return result;
     }
 
@@ -240,19 +250,20 @@ constexpr u32 LOOKUP_GROUPS = 2;
 
 std::vector<u32> MeshComputeCode(const Shader::MeshInfo& mesh, u32 spirv_version,
                                  const auto& emit_guest, u32 workgroup_width = 1,
-                                 u32 task_payload_stride = LOOKUP_PAYLOAD_WORDS) {
+                                 u32 task_payload_stride = LOOKUP_PAYLOAD_WORDS,
+                                 Shader::Stage stage = Shader::Stage::Mesh) {
     namespace IR = Shader::IR;
     Shader::ObjectPool<IR::Inst> pool;
     IR::Block block{pool};
     IR::Program program;
-    program.stage = Shader::Stage::Mesh;
+    program.stage = stage;
     program.workgroup_size = {workgroup_width, 1, 1};
     program.blocks = {&block};
     program.post_order_blocks = {&block};
     program.syntax_list = {{{.block = &block}, IR::AbstractSyntaxNode::Type::Block},
                            {{}, IR::AbstractSyntaxNode::Type::Return}};
     program.mesh = mesh;
-    program.info.is_mesh = true;
+    program.info.is_mesh = stage == Shader::Stage::Mesh;
     program.info.uses_workgroup_id = true;
     program.info.uses_local_invocation_id = true;
 
@@ -280,7 +291,7 @@ class MeshCompute : public Vulkan::ComputePass {
 public:
     explicit MeshCompute(Harness& harness_, std::span<const u32> code)
         : ComputePass(harness_.device, harness_.scheduler, harness_.descriptor_pool, BINDINGS,
-                      TEMPLATE, BANK_INFO, {}, code),
+                      TEMPLATE, BANK_INFO, BASE_PUSH_CONSTANT, code),
           harness{harness_} {}
 
     std::vector<u32> Run(u32 tasks, u32 live_task, u32 leading_groups, u32 block_words) {
@@ -302,12 +313,27 @@ public:
     }
 
     void Dispatch(u32 groups, std::span<u32> result, std::span<const u32> payload,
-                  std::span<const u32> offsets, std::span<const u32> args) {
+                  std::span<const u32> offsets, std::span<const u32> args,
+                  u32 first_group = 0, bool indirect = false) {
+        DispatchBuffers(groups, {result, payload, offsets, args}, result, 0, first_group, indirect);
+    }
+
+    void DispatchTask(u32 groups, std::span<u32> result, u32 first_group) {
+        const std::array unused{0U};
+        DispatchBuffers(groups, {unused, result, unused, unused}, result, 1, first_group, false);
+    }
+
+private:
+    static constexpr VkPushConstantRange BASE_PUSH_CONSTANT{
+        VK_SHADER_STAGE_COMPUTE_BIT, SPIRV::MESH_EMULATION_BASE_OFFSET, sizeof(u32)};
+
+    void DispatchBuffers(u32 groups, std::array<std::span<const u32>, 4> data,
+                         std::span<u32> result, size_t result_binding, u32 first_group,
+                         bool indirect) {
         std::array<Vulkan::vk::Buffer, 4> buffers;
         auto& scheduler = harness.scheduler;
         auto& queue = harness.queue;
         queue.Acquire(scheduler, buffers.size());
-        const std::array<std::span<const u32>, 4> data{result, payload, offsets, args};
         for (size_t binding = 0; binding < data.size(); ++binding) {
             const auto words = data[binding];
             auto& buffer = buffers[binding];
@@ -318,12 +344,21 @@ public:
         }
         const void* const descriptor_data{queue.UpdateData()};
         scheduler.RequestOutsideRenderPassOperationContext();
-        scheduler.Record([this, descriptor_data, groups](Vulkan::vk::CommandBuffer cmdbuf) {
+        scheduler.Record([this, descriptor_data, groups, first_group,
+                          indirect_args = indirect ? *buffers[3] : VK_NULL_HANDLE](
+                             Vulkan::vk::CommandBuffer cmdbuf) {
             const VkDescriptorSet set = descriptor_allocator.Commit();
             device.GetLogical().UpdateDescriptorSet(set, *descriptor_template, descriptor_data);
             cmdbuf.BindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE, *pipeline);
             cmdbuf.BindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE, *layout, 0, set, {});
-            cmdbuf.Dispatch(groups, 1, 1);
+            cmdbuf.PushConstants(*layout, VK_SHADER_STAGE_COMPUTE_BIT,
+                                 SPIRV::MESH_EMULATION_BASE_OFFSET, sizeof(first_group),
+                                 &first_group);
+            if (indirect_args) {
+                cmdbuf.DispatchIndirect(indirect_args, 0);
+            } else {
+                cmdbuf.Dispatch(groups, 1, 1);
+            }
             const VkMemoryBarrier barrier{
                 .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
                 .pNext = nullptr,
@@ -334,11 +369,10 @@ public:
                                    VK_PIPELINE_STAGE_HOST_BIT, 0, barrier);
         });
         scheduler.Finish();
-        buffers[0].Invalidate();
-        std::memcpy(result.data(), buffers[0].Mapped().data(), result.size_bytes());
+        buffers[result_binding].Invalidate();
+        std::memcpy(result.data(), buffers[result_binding].Mapped().data(), result.size_bytes());
     }
 
-private:
     Harness& harness;
 };
 
@@ -551,6 +585,123 @@ TEST_CASE("Mesh fallback selects the live task and its payload across the 17-bit
             const bool leading = group < leading_groups;
             CHECK(result[base] == (leading ? 0 : live_task));
             CHECK(result[base + 1] == (leading ? group : group - leading_groups));
+        }
+    }
+}
+
+TEST_CASE("Mesh fallback preserves groups across the storage buffer limit",
+          "[video_core][mesh_fallback][mesh_chunks]") {
+    constexpr u64 hardware_limit = Vulkan::MeshFallbackBufferLimit(128U << 20);
+    static_assert(Vulkan::MeshFallbackGroupsPerChunk(hardware_limit, 3584) == 37449);
+    static_assert(Vulkan::MeshFallbackGroupsPerChunk(hardware_limit, 4096) == 32768);
+    constexpr u64 fixture_limit = 1024;
+
+    TestDevice test;
+    const u32 spirv_version = test.device->SupportedSpirvVersion();
+    if (spirv_version < 0x00010400) {
+        SKIP("The mesh compute shader requires SPIR-V 1.4 workgroup interfaces");
+    }
+    Harness harness{*test.device};
+    namespace IR = Shader::IR;
+    constexpr u32 payload_words = 64;
+    Shader::MeshInfo mesh;
+    mesh.topology = 0;
+    mesh.max_vertices = 1;
+    mesh.max_primitives = 1;
+    mesh.payload_words = payload_words;
+    mesh.vertex_lines = {static_cast<u32>(IR::Attribute::PositionX),
+                         static_cast<u32>(IR::Attribute::PositionY),
+                         static_cast<u32>(IR::Attribute::PositionZ)};
+    const u32 block_words = SPIRV::MeshEmulationBlockWords(mesh);
+    const auto write_point = [](IR::IREmitter& ir) {
+        ir.IsbeWriteMapU8(ir.Imm32(4), ir.Imm32(0));
+        ir.IsbeWriteMapU32(ir.Imm32(3), ir.Imm32(1));
+    };
+
+    SECTION("Direct mesh output keeps both guest workgroup ID reads") {
+        const u32 chunk_size =
+            Vulkan::MeshFallbackGroupsPerChunk(fixture_limit, block_words * sizeof(u32));
+        const u32 groups = chunk_size * 2 + 1;
+        const std::array unused{0U};
+        const auto code = MeshComputeCode(mesh, spirv_version, [&](IR::IREmitter& ir) {
+            ir.IsbeWriteAttribute(ir.Imm32(0), ir.WorkgroupIdX());
+            ir.IsbeWriteAttribute(ir.Imm32(128), ir.IsbeRead(ir.Imm32(0)));
+            write_point(ir);
+        }, 1, 0);
+        MeshCompute compute{harness, code};
+        for (u32 first = 0; first < groups;) {
+            const u32 count = (std::min)(groups - first, chunk_size);
+            std::vector<u32> output(count * block_words, ~0U);
+            compute.Dispatch(count, output, unused, unused, unused, first);
+            for (u32 group = 0; group < count; ++group) {
+                CAPTURE(first, group);
+                CHECK(output[group * block_words] == first + group);
+                CHECK(output[group * block_words + 1] == first + group);
+                CHECK(output[group * block_words + 3] == 0);
+            }
+            first += count;
+        }
+    }
+
+    SECTION("Task payloads keep their IDs and feed one ordered indirect draw") {
+        constexpr u32 groups_per_task = 2;
+        constexpr u32 chunk_size =
+            Vulkan::MeshFallbackGroupsPerChunk(fixture_limit, payload_words * sizeof(u32));
+        constexpr u32 tasks = chunk_size * 2 + 1;
+        const auto task_code = MeshComputeCode(mesh, spirv_version, [](IR::IREmitter& ir) {
+            ir.IsbeWriteAttribute(ir.Imm32(4), ir.Imm32(groups_per_task));
+            ir.IsbeWriteAttribute(ir.Imm32(8), ir.WorkgroupIdX());
+            ir.IsbeWriteAttribute(ir.Imm32(12), ir.IsbeRead(ir.Imm32(0)));
+        }, 1, payload_words, Shader::Stage::Task);
+        const auto mesh_code = MeshComputeCode(mesh, spirv_version, [&](IR::IREmitter& ir) {
+            ir.IsbeWriteAttribute(ir.Imm32(0), ir.IsbeRead(ir.Imm32(8)));
+            ir.IsbeWriteAttribute(ir.Imm32(128), ir.IsbeRead(ir.Imm32(12)));
+            ir.IsbeWriteAttribute(ir.Imm32(256), ir.WorkgroupIdX());
+            write_point(ir);
+        }, 1, payload_words);
+        MeshCompute task_compute{harness, task_code};
+        MeshCompute mesh_compute{harness, mesh_code};
+        const u32 args_stride = static_cast<u32>(
+            Common::AlignUp(SPIRV::MESH_EMULATION_ARGS_WORDS * sizeof(u32),
+                            (std::max)(test.device->GetStorageBufferAlignment(),
+                                       VkDeviceSize{sizeof(u32)})) /
+            sizeof(u32));
+        const u32 args_words = 2 * args_stride + SPIRV::MESH_EMULATION_ARGS_WORDS;
+        auto args = HostBuffer(harness.allocator, args_words * sizeof(u32));
+        std::vector<u32> arena(tasks * groups_per_task * block_words, ~0U);
+        u32 max_groups = tasks * groups_per_task;
+        SECTION("Every emitted mesh group lands") {}
+        SECTION("The dispatch limit applies across the whole draw") { --max_groups; }
+
+        for (u32 first = 0; first < tasks; first += chunk_size) {
+            const u32 count = (std::min)(tasks - first, chunk_size);
+            std::vector<u32> payload(count * payload_words);
+            task_compute.DispatchTask(count, payload, first);
+            const auto distribution = harness.distribution.RunPayload(
+                payload, args, args_words,
+                {.tasks = count,
+                 .payload_words = payload_words,
+                 .capacity_words = static_cast<u32>(arena.size()),
+                 .block_words = block_words,
+                 .vertices_per_group = 1,
+                 .max_groups = max_groups,
+                 .args_base_words = first / chunk_size * args_stride});
+            const u32 previous_groups = first * groups_per_task;
+            CHECK(distribution.args[0] ==
+                  (std::min)(count * groups_per_task, max_groups - previous_groups));
+            CHECK(distribution.args[SPIRV::MESH_EMULATION_ARGS_BASE] ==
+                  previous_groups * block_words);
+            CHECK(distribution.draw_vertices ==
+                  (std::min)((first + count) * groups_per_task, max_groups));
+            mesh_compute.Dispatch(0, arena, payload, distribution.offsets, distribution.args, 0,
+                                  true);
+        }
+        for (u32 group = 0; group < max_groups; ++group) {
+            CAPTURE(group);
+            CHECK(arena[group * block_words] == group / groups_per_task);
+            CHECK(arena[group * block_words + 1] == group / groups_per_task);
+            CHECK(arena[group * block_words + 2] == group % groups_per_task);
+            CHECK(arena[group * block_words + 3] == 0);
         }
     }
 }

@@ -355,18 +355,13 @@ void MeshEpilogue(EmitContext& ctx) {
 } // Anonymous namespace
 
 Id EmitIsbeRead(EmitContext& ctx, Id address) {
-    const Id workgroup{
-        ctx.OpCompositeExtract(ctx.U32[1], ctx.OpLoad(ctx.U32[3], ctx.workgroup_id), 0U)};
+    const Id workgroup{ctx.OpCompositeExtract(ctx.U32[1], EmitWorkgroupId(ctx), 0U)};
     if (ctx.stage == Stage::Task) {
         return workgroup; // the input region holds the workgroup index (VERTEX_ID)
     }
-    // Mesh emulation with a task: a mesh workgroup's index is within its task's, not global.
-    const Id own_index{Sirit::ValidId(ctx.mesh_group_index)
-                           ? ctx.OpLoad(ctx.U32[1], ctx.mesh_group_index)
-                           : workgroup};
     const Id index{ctx.OpShiftRightLogical(ctx.U32[1], address, ctx.Const(2U))};
     const Id word{ctx.OpLoad(ctx.U32[1], PayloadWord(ctx, index))};
-    return ctx.OpSelect(ctx.U32[1], ctx.OpIEqual(ctx.U1, address, ctx.u32_zero_value), own_index,
+    return ctx.OpSelect(ctx.U32[1], ctx.OpIEqual(ctx.U1, address, ctx.u32_zero_value), workgroup,
                         word);
 }
 
@@ -853,6 +848,7 @@ std::vector<u32> EmitMeshEmulationDistribution(const Profile& profile) {
     const Id block_words{push(3)};
     const Id vertices_per_group{push(4)};
     const Id max_groups{push(5)};
+    const Id args_base{push(6)};
     module.OpStore(total_var, constant(0));
     module.OpStore(task_var, constant(0));
 
@@ -904,20 +900,42 @@ std::vector<u32> EmitMeshEmulationDistribution(const Profile& profile) {
                                                  module.OpIMul(u32_type, total, block_words))));
     const Id room{module.OpSelect(u32_type, module.OpULessThan(bool_type, base, capacity_words),
                                   module.OpISub(u32_type, capacity_words, base), constant(0))};
-    const Id dispatched{module.OpUMin(
-        u32_type, module.OpUMin(u32_type, total, module.OpUDiv(u32_type, room, block_words)),
-        max_groups)};
-    module.OpStore(word(args, constant(0)), dispatched);
-    module.OpStore(word(args, constant(1)), constant(1));
-    module.OpStore(word(args, constant(2)), constant(1));
-    module.OpStore(word(args, constant(MESH_EMULATION_ARGS_REQUESTED)), total);
-    const u32 draw{MESH_EMULATION_DRAW_ARGS_OFFSET / 4};
-    module.OpStore(word(args, constant(draw)), module.OpIMul(u32_type, dispatched, vertices_per_group));
+    constexpr u32 draw{MESH_EMULATION_DRAW_ARGS_OFFSET / 4};
+    const Id vertex_count{word(args, constant(draw))};
+    const Id begin_draw{module.OpLabel()};
+    const Id continue_draw{module.OpLabel()};
+    const Id draw_merge{module.OpLabel()};
+    const Id first_chunk{module.OpIEqual(bool_type, args_base, constant(0))};
+    module.OpSelectionMerge(draw_merge, spv::SelectionControlMask::MaskNone);
+    module.OpBranchConditional(first_chunk, begin_draw, continue_draw);
+    module.AddLabel(begin_draw);
     module.OpStore(word(args, constant(draw + 1)), constant(1));
     module.OpStore(word(args, constant(draw + 2)), constant(0));
     module.OpStore(word(args, constant(draw + 3)), constant(0));
-    module.OpStore(word(args, constant(MESH_EMULATION_ARGS_BASE)), base);
-    module.OpStore(word(args, constant(MESH_EMULATION_ARGS_TASKS)), tasks);
+    module.OpBranch(draw_merge);
+    module.AddLabel(continue_draw);
+    const Id previous{module.OpLoad(u32_type, vertex_count)};
+    module.OpBranch(draw_merge);
+    module.AddLabel(draw_merge);
+    const Id previous_vertices{
+        module.OpPhi(u32_type, constant(0), begin_draw, previous, continue_draw)};
+    const Id remaining{module.OpISub(u32_type, max_groups,
+                                     module.OpUDiv(u32_type, previous_vertices,
+                                                   vertices_per_group))};
+    const Id dispatched{module.OpUMin(
+        u32_type, module.OpUMin(u32_type, total, module.OpUDiv(u32_type, room, block_words)),
+        remaining)};
+    const auto chunk_arg = [&](u32 index) {
+        return word(args, module.OpIAdd(u32_type, args_base, constant(index)));
+    };
+    module.OpStore(chunk_arg(0), dispatched);
+    module.OpStore(chunk_arg(1), constant(1));
+    module.OpStore(chunk_arg(2), constant(1));
+    module.OpStore(chunk_arg(MESH_EMULATION_ARGS_REQUESTED), total);
+    module.OpStore(vertex_count, module.OpIAdd(
+        u32_type, previous_vertices, module.OpIMul(u32_type, dispatched, vertices_per_group)));
+    module.OpStore(chunk_arg(MESH_EMULATION_ARGS_BASE), base);
+    module.OpStore(chunk_arg(MESH_EMULATION_ARGS_TASKS), tasks);
     module.OpReturn();
     module.OpFunctionEnd();
     module.AddEntryPoint(spv::ExecutionModel::GLCompute, main, "main", interfaces);

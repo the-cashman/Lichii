@@ -3,6 +3,10 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <optional>
+#include <span>
+#include <vector>
+
 #include <boost/container/static_vector.hpp>
 
 #include "common/settings.h"
@@ -360,6 +364,28 @@ Id Emit(MethodPtrType sparse_ptr, MethodPtrType non_sparse_ptr, EmitContext& ctx
     return ctx.OpCompositeExtract(result_type, sample, 1U);
 }
 
+// Sirit's OpImageSparseGather and OpImageSparseDrefGather reserve one word less than they write
+// when given an image operands mask (read in sirit v1.0.5, v1.0.7 and master): their last operand
+// is written past the stream's size, and the next reservation zeroes it, leaving an invalid
+// module. When the stream's capacity is its size, that write is a one-word heap overflow, and a
+// hardened standard library aborts on it. Passed as the first operand with no mask of its own,
+// the mask is counted, and the words written are the same as a correct reservation writes. The
+// bundled sirit builds can't be patched, so this is done here for every build.
+struct GatherOperands {
+    std::optional<spv::ImageOperandsMask> mask;
+    std::vector<Id> operands;
+};
+
+GatherOperands SparseGatherOperands(IR::Inst* inst, const ImageOperands& image_operands) {
+    const std::span<const Id> span{image_operands.Span()};
+    GatherOperands result{image_operands.MaskOptional(), {span.begin(), span.end()}};
+    if (result.mask && inst->GetAssociatedPseudoOperation(IR::Opcode::GetSparseFromOp)) {
+        result.operands.insert(result.operands.begin(), Id{static_cast<u32>(*result.mask)});
+        result.mask = std::nullopt;
+    }
+    return result;
+}
+
 bool IsDynamicPtp(IR::Inst* inst, const IR::Value& offset, const IR::Value& offset2) {
     if (offset2.IsEmpty() || offset.IsEmpty() ||
         inst->GetAssociatedPseudoOperation(IR::Opcode::GetSparseFromOp)) {
@@ -676,11 +702,12 @@ Id EmitImageGather(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id 
         })};
         return is_integer ? ctx.OpBitcast(ctx.F32[4], color) : color;
     }
-    const ImageOperands operands(ctx, offset, offset2);
+    const ImageOperands image_operands(ctx, offset, offset2);
+    const GatherOperands operands{SparseGatherOperands(inst, image_operands)};
     const Id color{Emit(&EmitContext::OpImageSparseGather, &EmitContext::OpImageGather, ctx, inst,
                         result_type, Texture(ctx, info, index), coords,
-                        ctx.Const(info.gather_component), operands.MaskOptional(),
-                        operands.Span())};
+                        ctx.Const(info.gather_component), operands.mask,
+                        std::span<const Id>{operands.operands})};
     return is_integer ? ctx.OpBitcast(ctx.F32[4], color) : color;
 }
 
@@ -702,10 +729,11 @@ Id EmitImageGatherDref(EmitContext& ctx, IR::Inst* inst, const IR::Value& index,
         })};
         return is_integer ? ctx.OpBitcast(ctx.F32[4], color) : color;
     }
-    const ImageOperands operands(ctx, offset, offset2);
+    const ImageOperands image_operands(ctx, offset, offset2);
+    const GatherOperands operands{SparseGatherOperands(inst, image_operands)};
     const Id color{Emit(&EmitContext::OpImageSparseDrefGather, &EmitContext::OpImageDrefGather,
                         ctx, inst, result_type, Texture(ctx, info, index), coords, dref,
-                        operands.MaskOptional(), operands.Span())};
+                        operands.mask, std::span<const Id>{operands.operands})};
     return is_integer ? ctx.OpBitcast(ctx.F32[4], color) : color;
 }
 
