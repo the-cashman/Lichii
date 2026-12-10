@@ -29,6 +29,7 @@
 #include "core/hle/kernel/k_page_table.h"
 #include "core/hle/kernel/k_process.h"
 #include "core/hle/kernel/k_thread.h"
+#include "core/loader/fps_target.h"
 #include "core/loader/nso.h"
 #include "core/memory.h"
 
@@ -439,6 +440,103 @@ std::optional<VAddr> AppLoader_NSO::LoadModule(Kernel::KProcess& process, Core::
         }
     }
 
+    // Fire Emblem: Fortune's Weave's target frame rate (nx2_gsv.h). Its graphics object is a global
+    // pointer; the object holds the rate its logic steps by (60 / target) and its present asks for
+    // (display / target). The title and menus set 60 and gameplay sets 30. The field is found by its
+    // readers, as nxnative does, so a game update with the same engine keeps working; on the build
+    // the offsets were verified on, they are preferred over the scan's result.
+    u64 frame_target_offset = 0;
+    u32 frame_target_field = 0;
+    bool frame_target_above_60_patched = false;
+    u64 talk_text_word_offset = 0;
+    if (name == "main" && process.GetProgramId() == Settings::FortuneWeaveProgramId) {
+        const auto& text = nso_header.segments[0];
+        const auto& data = nso_header.segments[2];
+        const std::span<const u8> image{codeset.memory.data() + module_start,
+                                        codeset.memory.size() - module_start};
+        auto target = FpsTarget::Find(image, text.location, text.size, data.location);
+        const auto build_id = Common::HexToString(std::span{nso_header.build_id}.first(8));
+        if (build_id == "DB93B0125F485060") {
+            const FpsTarget::Target known{.global_offset = 0x21E60D8,
+                                           .field_offset = 0x1DC,
+                                           .readers = target ? target->readers : 0,
+                                           .stores_of_thirty =
+                                               target ? target->stores_of_thirty : 0};
+            if (target && (target->global_offset != known.global_offset ||
+                           target->field_offset != known.field_offset)) {
+                LOG_WARNING(Loader,
+                            "Fire Emblem: Fortune's Weave: scan found main+{:#x} +{:#x}, using "
+                            "the known main+{:#x} +{:#x} for build {}",
+                            target->global_offset, target->field_offset, known.global_offset,
+                            known.field_offset, build_id);
+            }
+            target = known;
+
+            // Above 60 FPS the target's step 60 / target is below 1, and one of the field's
+            // readers truncates it to an integer of at least 1 (the result lists' count step,
+            // FpsTarget::PatchResultStep); the talk window reveals 3 characters a frame whatever
+            // the target (FpsTarget::PatchTalkText). Only above 60; without both patches the
+            // emulator writes no target above 60 (FpsTarget::Limit). Both leave the game as it
+            // was at 30 and 60.
+            constexpr u64 ResultStepSite = 0x17885F8;
+            if (FpsTarget::Mode(Settings::values.fe_dynamic_fps.GetValue()).top > 60) {
+                const std::span<u8> code{codeset.memory.data() + module_start,
+                                         codeset.memory.size() - module_start};
+                const bool result_step =
+                    FpsTarget::PatchResultStep(code, ResultStepSite, text.location, text.size);
+                if (result_step) {
+                    LOG_INFO(Loader,
+                             "Fire Emblem: Fortune's Weave: result list step kept fractional "
+                             "(main+{:#x})",
+                             ResultStepSite);
+                } else {
+                    LOG_WARNING(Loader,
+                                "Fire Emblem: Fortune's Weave: result list step not found at "
+                                "main+{:#x}, left as is: targets stay at 60 or below",
+                                ResultStepSite);
+                }
+                const u64 text_end = text.location + text.size;
+                // The stub must be executable: inside the code segment's page-aligned mapping
+                // (KProcess::LoadModule) as well as before the next segment.
+                const auto& code_segment = codeset.CodeSegment();
+                const u64 cave_end = (std::min)(
+                    u64{nso_header.segments[1].location},
+                    GetInteger(code_segment.addr) - module_start + u64{code_segment.size});
+                const char* why = "";
+                if (const auto talk =
+                        FpsTarget::PatchTalkText(code, text.location, text_end, cave_end, &why)) {
+                    talk_text_word_offset = talk->word;
+                    LOG_INFO(Loader,
+                             "Fire Emblem: Fortune's Weave: talk text reveal follows the target "
+                             "(main+{:#x}, main+{:#x}: stub main+{:#x}, characters word "
+                             "main+{:#x})",
+                             FpsTarget::TalkText::FirstCall + 4,
+                             FpsTarget::TalkText::SecondCall + 8, talk->stub, talk->word);
+                } else {
+                    LOG_WARNING(Loader,
+                                "Fire Emblem: Fortune's Weave: talk text reveal at main+{:#x} left "
+                                "as is: {} (.text end main+{:#x}, next segment main+{:#x}): "
+                                "targets stay at 60 or below",
+                                FpsTarget::TalkText::NormalSpeed, why, text_end, cave_end);
+                }
+                frame_target_above_60_patched = result_step && talk_text_word_offset != 0;
+            }
+        }
+        if (target) {
+            frame_target_offset = target->global_offset;
+            frame_target_field = target->field_offset;
+            LOG_INFO(Loader,
+                     "Fire Emblem: Fortune's Weave target frame rate at main+{:#x} +{:#x} "
+                     "({} readers of 60 / target, {} stores of 30)",
+                     frame_target_offset, frame_target_field, target->readers,
+                     target->stores_of_thirty);
+        } else {
+            LOG_WARNING(Loader,
+                        "Fire Emblem: Fortune's Weave target frame rate not found (build {})",
+                        build_id);
+        }
+    }
+
 #ifdef HAS_NCE
     // If we are computing the process code layout and using nce backend, patch.
     const auto& code = codeset.CodeSegment();
@@ -535,6 +633,14 @@ std::optional<VAddr> AppLoader_NSO::LoadModule(Kernel::KProcess& process, Core::
     if (frame_interval_offset != 0) {
         process.SetFrameIntervalAddresses(load_base + module_start + frame_interval_offset,
                                           load_base + module_start + frame_interval_source_offset);
+    }
+    if (frame_target_offset != 0) {
+        process.SetFrameTarget(load_base + module_start + frame_target_offset,
+                               frame_target_field);
+        process.SetFrameTargetAbove60Patched(frame_target_above_60_patched);
+        if (talk_text_word_offset != 0) {
+            process.SetTalkTextWordAddress(load_base + module_start + talk_text_word_offset);
+        }
     }
     return load_base + image_size;
 }

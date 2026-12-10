@@ -6,6 +6,10 @@ New entries go under `## [Unreleased]`; `tools/ci/bump-version.sh` turns them in
 
 ## [Unreleased]
 
+- Fire Emblem: Fortune's Weave: optional 60 FPS mode that writes the game's own target frame
+  rate, with a 30 FPS fallback at normal game speed.
+- Fire Emblem: Fortune's Weave: optional dynamic FPS mode, 30 to 120 FPS at normal game speed,
+  with every frame paced (`fe_dynamic_fps`).
 - Fix unit-test linking when the OpenGL shader backends are disabled.
 - Fire Emblem: Fortune's Weave (Vulkan): write back GPU-written images the texture cache drops,
   as for The Duskbloods, which fixes the striped sky and white bloom after leaving a menu (#1951).

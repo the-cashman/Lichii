@@ -482,6 +482,24 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
     INSERT(Settings, hyrule_30fps, tr("Hyrule Warriors: Age of Imprisonment: 30 FPS mode"),
            tr("Always runs at 30 FPS with the game's split-screen time step, at normal game speed. "
               "Takes precedence over dynamic FPS."));
+    INSERT(Settings, fe_60fps, tr("Fire Emblem: Fortune's Weave: 60 FPS mode"),
+           tr("Raises the game's target frame rate from 30 to 60 in gameplay, so it runs at 60 FPS "
+              "at its normal speed. Works only when Lichii finds the game's target frame rate as "
+              "the game starts (the log says \"target frame rate not found\" when it doesn't). "
+              "When your PC can't hold 60 FPS, the game switches back to "
+              "30 FPS and keeps normal speed, then tries 60 again every few seconds."));
+    INSERT(Settings, fe_dynamic_fps,
+           tr("Fire Emblem: Fortune's Weave: dynamic FPS up to 120 (experimental)"),
+           tr("Lets the frame rate follow what your PC can hold, from 30 up to 120 FPS, at the "
+              "game's normal speed: each frame is paced evenly and the game is told how long it "
+              "takes. Raises the Switch 2 refresh limit to 120 Hz for this game if it is lower. "
+              "Takes precedence over the 60 FPS mode, stays under the FPS limit if one is set "
+              "(below 30 FPS it turns off and the limit alone slows the game), and is off while "
+              "online play locks the game speed.\nWorks only when Lichii finds "
+              "the game's target frame rate as the game starts (the log says \"target frame rate "
+              "not found\" when it doesn't). Above 60 FPS it also needs the game version it was "
+              "checked on; with another version it stays at 60 FPS or below. Takes effect when "
+              "the game starts."));
     INSERT(Settings, barrier_feedback_loops, tr("Barrier feedback loops"),
            tr("Improves rendering of transparency effects in specific games."));
     INSERT(Settings, enable_buffer_history, tr("Enable buffer history"),
