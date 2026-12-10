@@ -108,6 +108,10 @@ struct RuntimeInfo {
     /// so FragDepth is rounded to the 24-bit values the guest would store.
     bool quantize_frag_depth_d24{};
 
+    /// Descriptor set of every resource the stage declares (0 normally; per-stage sets for
+    /// graphics pipeline libraries: vertex 0, fragment 1).
+    u32 descriptor_set{};
+
     TessPrimitive tess_primitive{};
     TessSpacing tess_spacing{};
     bool tess_clockwise{};

@@ -63,6 +63,7 @@
 #include "video_core/renderer_vulkan/maxwell_to_vk.h"
 #include "video_core/renderer_vulkan/mesh_fallback_limits.h"
 #include "video_core/renderer_vulkan/pipeline_eviction_policy.h"
+#include "video_core/renderer_vulkan/nx2_pipeline_stats.h"
 #include "video_core/renderer_vulkan/pipeline_helper.h"
 #include "video_core/renderer_vulkan/pipeline_shader_emission.h"
 #include "video_core/renderer_vulkan/pipeline_statistics.h"
@@ -76,6 +77,7 @@
 #include "video_core/renderer_vulkan/vk_pipeline_cache_records.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache_report.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
+#include "video_core/renderer_vulkan/vk_shaderwarm.h"
 #include "video_core/renderer_vulkan/vk_shader_cache_v2.h"
 #include "video_core/renderer_vulkan/vk_shader_pool_reuse.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
@@ -552,6 +554,15 @@ size_t GetTotalPipelineWorkers() {
 
 } // Anonymous namespace
 
+// nx2 shaderwarm: the runtime info a pipeline's stage is emitted with, for vk_shaderwarm.cpp.
+Shader::RuntimeInfo Nx2::MakeRuntimeInfo(std::span<const Shader::IR::Program> programs,
+                                         const GraphicsPipelineCacheKey& key,
+                                         const Shader::IR::Program& program,
+                                         const Shader::IR::Program* previous_program,
+                                         const Device& device) {
+    return Vulkan::MakeRuntimeInfo(programs, key, program, previous_program, device);
+}
+
 size_t ComputePipelineCacheKey::Hash() const noexcept {
     const u64 hash = Common::CityHash64(reinterpret_cast<const char*>(this), sizeof *this);
     return static_cast<size_t>(hash);
@@ -662,11 +673,14 @@ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
                              DescriptorBufferRing& descriptor_buffer_ring_,
                              RenderPassCache& render_pass_cache_, BufferCache& buffer_cache_,
                              TextureCache& texture_cache_, VideoCore::ShaderNotify& shader_notify_)
-    : VideoCommon::ShaderCache{device_memory_}, device{device_}, scheduler{scheduler_},
+    : VideoCommon::ShaderCache{device_memory_}, gpl_libraries{device_}, device{device_}, scheduler{scheduler_},
       descriptor_pool{descriptor_pool_}, guest_descriptor_queue{guest_descriptor_queue_},
       descriptor_buffer_ring{descriptor_buffer_ring_}, render_pass_cache{render_pass_cache_},
       buffer_cache{buffer_cache_}, texture_cache{texture_cache_}, shader_notify{shader_notify_},
-      use_asynchronous_shaders{Settings::values.use_asynchronous_shaders.GetValue()},
+      // EDEN_NX2_ASYNC_SHADERS=0/1 overrides the setting (sandbox measurements).
+      use_asynchronous_shaders{std::getenv("EDEN_NX2_ASYNC_SHADERS")
+                                   ? std::getenv("EDEN_NX2_ASYNC_SHADERS")[0] == '1'
+                                   : Settings::values.use_asynchronous_shaders.GetValue()},
       use_vulkan_pipeline_cache{Settings::values.use_vulkan_driver_pipeline_cache.GetValue() &&
                                 !device_.DriverCachesPipelines()},
       serialization_thread(1, "VkPipelineSerialization", {}, Common::ThreadPlacement::Background) {
@@ -1045,6 +1059,7 @@ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
                                                   : driver_threads,
         .name = "VkShader",
     });
+    Nx2InitGpl(); // nx2 shaderwarm: library pipelines' optimized links
 }
 
 namespace {
@@ -1150,6 +1165,7 @@ void LogRuntimePipelineTotals();
 } // Anonymous namespace
 
 PipelineCache::~PipelineCache() {
+    Nx2StopPrecompile(); // nx2 shaderwarm
     serialization_stop.request_stop();
     StopBackgroundJobs();
     // The pipelines' builds end before the driver pipeline cache they build into goes.
@@ -1157,6 +1173,7 @@ PipelineCache::~PipelineCache() {
     Common::NoteShutdownProgress();
     serialization_thread.WaitForRequests();
     Common::NoteShutdownProgress();
+    Nx2Stats::FinalReport();
     SaveUsedPipelines();
     if (use_vulkan_pipeline_cache && !vulkan_pipeline_cache_filename.empty()) {
         SerializeVulkanPipelineCache(vulkan_pipeline_cache_filename, vulkan_pipeline_cache,
@@ -1522,6 +1539,7 @@ void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading
     } else if (migration.failed) {
         LOG_WARNING(Render_Vulkan, "Couldn't start shader cache v2 from the older cache");
     }
+    Nx2OpenStageCache(base_dir); // nx2 shaderwarm: vulkan_ir.bin, EDEN_NX2_PRECOMPILE
     cache_v2 = std::make_unique<CacheV2::Cache>(pipeline_cache_filename);
     if (!build_at_boot) {
         cache_v2->KeepStalePrograms();
@@ -2809,6 +2827,7 @@ void PipelineCache::TickFrame(bool allow_evict) {
     ++frame_count;
     native_wait_budget_us =
         static_cast<s64>(Settings::values.native_pipeline_wait_ms.GetValue()) * 1000;
+    Nx2Stats::MaybeReport();
     while (!evicted_pipelines.empty() && scheduler.IsFree(evicted_pipelines.front().first)) {
         evicted_pipelines.pop_front();
     }
@@ -2896,9 +2915,13 @@ void PipelineCache::EvictUnusedPipelines() {
         }
         evicted_hashes.insert(it->first.Hash());
         evicted_pointer_slots.Remember(it->first.Hash(), it->second->MappedPointers());
-        KeptGraphicsStages kept = it->second->TakeKeptStages();
-        const u64 bytes = kept.Bytes();
-        kept_stages.Add(it->first, std::move(kept), bytes);
+        // nx2 shaderwarm: a library pipeline's stages are library SPIR-V (a set per stage), which
+        // RebuildGraphicsPipeline can't build as one pipeline: it is translated again instead.
+        if (!it->second->IsLibraryPipeline()) {
+            KeptGraphicsStages kept = it->second->TakeKeptStages();
+            const u64 bytes = kept.Bytes();
+            kept_stages.Add(it->first, std::move(kept), bytes);
+        }
         evicted_pipelines.emplace_back(tick, std::move(it->second));
         graphics_cache.erase(it);
     }
@@ -3056,6 +3079,9 @@ GraphicsPipeline* PipelineCache::BuiltPipeline(GraphicsPipeline* pipeline) noexc
         }
     }
     if (discard) {
+        if (Nx2Stats::Enabled()) { // nx2 shaderwarm: EDEN_NX2_PIPELINE_STATS
+            Nx2Stats::Get().async_skipped_draws.fetch_add(1, std::memory_order_relaxed);
+        }
         LogSkippedPipelineLookup(mesh);
         return nullptr;
     }
@@ -3121,7 +3147,7 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::RebuildGraphicsPipeline(KeptGra
         &shader_notify, device, descriptor_pool, guest_descriptor_queue, descriptor_buffer_ring,
         BuildQueue(true, bytes), fragment_library_workers.get(), nullptr, render_pass_cache,
         graphics_key,
-        std::array<std::vector<u32>, Maxwell::MaxShaderStage>{}, infos, std::move(emit),
+        std::array<std::vector<u32>, Maxwell::MaxShaderStage>{}, infos, std::move(emit), nullptr,
         std::move(kept.mesh_emulation));
     pipeline->SetMappedPointers(std::move(kept.mapped_pointers));
     return pipeline;
@@ -3134,6 +3160,9 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
     ParallelTranslation* parallel) try {
     auto hash = key.Hash();
     LOG_DEBUG(Render_Vulkan, "{:#016x}", hash);
+    auto& times = Nx2Stats::build_times;
+    times = {};
+    auto phase_begin = Nx2Stats::Clock::now();
     // Declared before the programs, whose IR they hold
     std::vector<std::shared_ptr<ShaderPools>> stage_pools;
     SCOPE_EXIT {
@@ -3155,6 +3184,12 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
                 !device.IsGeometryShaderSupported() && env.IsNativeProgram()) {
                 continue; // The pipeline is skipped below before this stage is needed
             }
+            // nx2 shaderwarm: a stage the per-stage cache serves (vulkan_ir.bin) or learns
+            // (EDEN_NX2_IR_LEARN logs the environment's queries during the translation) stays on
+            // this thread, in the loop below.
+            if (Nx2CacheableStage(index, env, key.unique_hashes[0] != 0)) {
+                continue;
+            }
             translations.push_back({
                 .env = &env,
                 .pools = stage_pools.emplace_back(TakeSparePools()).get(),
@@ -3164,7 +3199,9 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
             translated[index] = &translations.back();
         }
         const auto begin = std::chrono::steady_clock::now();
-        VideoCommon::TranslateStages(*shader_jobs, translations, host_info);
+        if (!translations.empty()) {
+            VideoCommon::TranslateStages(*shader_jobs, translations, host_info);
+        }
         parallel->wait += std::chrono::steady_clock::now() - begin;
         for (const VideoCommon::StageTranslation& translation : translations) {
             parallel->stages += translation.time;
@@ -3178,6 +3215,7 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
 
     // Layer passthrough generation for devices without VK_EXT_shader_viewport_index_layer
     Shader::IR::Program* layer_source_program{};
+    bool all_native = true;
     bool mesh_unsupported{};
 
     for (size_t index = 0; index < Maxwell::MaxShaderProgram; ++index) {
@@ -3204,6 +3242,7 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
             }
             return nullptr;
         }
+        all_native = all_native && env.IsNativeProgram();
         // Without VK_EXT_mesh_shader the driver cannot build a task/mesh pipeline; the draw is
         // skipped (see the pipeline check in the rasterizer). The stages are still translated
         // so the skipped pipeline's needs can be reported below.
@@ -3230,9 +3269,20 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
             Shader::Maxwell::Flow::CFG cfg(env, pools.flow_block, cfg_offset, index == 0);
             return TranslateProgram(pools.inst, pools.block, env, cfg, host_info);
         };
-        if (!uses_vertex_a || index != 1) {
+        // nx2 shaderwarm: the stage's translation from the per-stage cache (vk_shaderwarm.cpp).
+        const bool cacheable_stage{Nx2CacheableStage(index, env, uses_vertex_a)};
+        if (cacheable_stage && Nx2TryCachedStage(pools, key, index, env, programs[index])) {
+            ++times.cached_stages;
+        } else if (!uses_vertex_a || index != 1) {
             // Normal path
+            const bool learn{cacheable_stage && Nx2LearnArm(env)}; // nx2 shaderwarm
             programs[index] = translate();
+            if (learn) {
+                Nx2LearnTranslation(Nx2StageRecordHash(key, index, env), env, programs[index]);
+            }
+            if (cacheable_stage) {
+                ++times.translated_stages;
+            }
         } else {
             // VertexB path when VertexA is present.
             auto& program_va{programs[0]};
@@ -3509,20 +3559,32 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
                 storage_buffers + auxiliary_buffers, auxiliary_buffers, set_limit);
         }
     }
-    u64 deferred_ir_bytes = 0;
-    std::unique_ptr<QueuedIrBudget::Reservation> ir_reservation;
-    if (emit_pools) {
-        deferred_ir_bytes = IrBytes(programs);
-        ir_reservation = queued_ir.TryReserve(deferred_ir_bytes);
-    }
-    const bool defer_emission = ir_reservation != nullptr;
     std::array<const Shader::Info*, Maxwell::MaxShaderStage> infos{};
     std::array<std::vector<u32>, Maxwell::MaxShaderStage> stage_spirv;
     std::array<std::optional<Shader::RuntimeInfo>, Maxwell::MaxShaderStage> deferred_runtime_infos;
     std::array<std::vector<u32>, Maxwell::MaxShaderStage> reference_spirv;
+    times.translate = Nx2Stats::Clock::now() - phase_begin;
+    phase_begin = Nx2Stats::Clock::now();
 
     const Shader::IR::Program* previous_stage{};
     Shader::Backend::Bindings binding;
+    const char* const gpl_ineligible =
+        device.IsGplEnabled()
+            ? Nx2::GplIneligible(device, key, programs, layer_source_program != nullptr, all_native)
+            : "off";
+    const bool use_gpl = gpl_ineligible == nullptr;
+    // A native pipeline's SPIR-V emission is deferred to the build's job, within the queued IR
+    // budget; library pipelines emit their per-stage SPIR-V here (nx2 shaderwarm: the library
+    // state is keyed by it).
+    u64 deferred_ir_bytes = 0;
+    std::unique_ptr<QueuedIrBudget::Reservation> ir_reservation;
+    if (emit_pools && !use_gpl) {
+        deferred_ir_bytes = IrBytes(programs);
+        ir_reservation = queued_ir.TryReserve(deferred_ir_bytes);
+    }
+    const bool defer_emission = ir_reservation != nullptr;
+    Nx2CountMonolithic(key, gpl_ineligible); // nx2 shaderwarm: EDEN_NX2_PIPELINE_STATS
+    std::array<std::vector<u32>, 2> gpl_code;
     for (size_t index = uses_vertex_a && uses_vertex_b ? 1 : 0; index < Maxwell::MaxShaderProgram;
          ++index) {
         const bool is_emulated_stage = layer_source_program != nullptr &&
@@ -3548,6 +3610,20 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
             // returning an error. The previous stage's legacy outputs are generics by now, so the
             // ones they were mapped to are kept.
             Shader::Maxwell::TrimGeometryPassthrough(program, previous_stage->info.stores);
+        }
+        if (use_gpl) {
+            // Emitted here, not deferred: the library state is keyed by the stage's SPIR-V.
+            const auto begin = std::chrono::steady_clock::now();
+            std::vector<u32> code{EmitGplStage(program, key)};
+            Nx2GplCheck(key, program, index, code); // nx2 shaderwarm: EDEN_NX2_GPL_CHECK, _DUMP
+            device.SaveShader(code);
+            stage_spirv[stage_index] = code; // the pipeline builds its module from this copy
+            gpl_code[index == 1 ? 0 : 1] = std::move(code);
+            if (build_in_parallel) {
+                AddRuntimeSpirvTime(0, begin);
+            }
+            previous_stage = &program;
+            continue;
         }
         auto runtime_info{MakeRuntimeInfo(programs, key, program, previous_stage, device)};
         if (mesh_emulation && (program.stage == Shader::Stage::Mesh ||
@@ -3646,6 +3722,15 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
             return spirv;
         };
     }
+    // On the GPU thread: the SPIR-V of the stages not deferred to a job, with their modules.
+    times.spirv = Nx2Stats::Clock::now() - phase_begin;
+    phase_begin = Nx2Stats::Clock::now();
+    const GplParams gpl_params{
+        .libraries = &gpl_libraries,
+        .lto_worker = gpl_lto_workers.get(),
+        .vertex_spirv = gpl_code[0],
+        .fragment_spirv = gpl_code[1],
+    };
     static_assert(VideoCommon::EvictedPointerSlots::NumPrograms == Maxwell::MaxShaderProgram);
     VideoCommon::EvictedPointerSlots::Slots mapped_pointers;
     for (size_t index = 0, mapped_env = 0; index < Maxwell::MaxShaderProgram; ++index) {
@@ -3653,15 +3738,16 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
             mapped_pointers[index] = envs[mapped_env++]->MappedStoragePointerKeys();
         }
     }
-    auto pipeline = std::make_unique<GraphicsPipeline>(
+    auto built = std::make_unique<GraphicsPipeline>(
         scheduler, buffer_cache, texture_cache, vulkan_pipeline_cache, pipeline_binaries.get(),
         &shader_notify, device, descriptor_pool, guest_descriptor_queue, descriptor_buffer_ring,
         BuildQueue(build_in_parallel, defer_emission ? deferred_ir_bytes : 0),
         fragment_library_workers.get(), statistics, render_pass_cache, key, std::move(stage_spirv),
-        infos, std::move(emit_stages),
+        infos, std::move(emit_stages), use_gpl ? &gpl_params : nullptr,
         std::move(mesh_emulation));
-    pipeline->SetMappedPointers(std::move(mapped_pointers));
-    return pipeline;
+    built->SetMappedPointers(std::move(mapped_pointers));
+    times.layout = Nx2Stats::Clock::now() - phase_begin;
+    return built;
 
 } catch (const Shader::Exception& exception) {
     auto hash = key.Hash();
@@ -3850,6 +3936,15 @@ void PipelineCache::WarnKeptPointer(size_t program, u64 slot) const {
 
 std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
     const VideoCommon::EvictedPointerSlots::Slots* keep_pointers, bool evicted) {
+    // EDEN_NX2_PRECOMPILE_ONLY=1 (sandbox): build no pipeline while playing (draws are skipped),
+    // so a precompile host leaves only the precompile's libraries in the driver's cache.
+    static const bool precompile_only = [] {
+        const char* value = std::getenv("EDEN_NX2_PRECOMPILE_ONLY");
+        return value != nullptr && value[0] == '1';
+    }();
+    if (precompile_only) {
+        return nullptr;
+    }
     const VideoCommon::Nx2Profile::Scope profile_scope{
         VideoCommon::Nx2Profile::Zone::GraphicsPipelineMiss};
     const auto begin = std::chrono::steady_clock::now();
@@ -3877,6 +3972,7 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
     });
     GraphicsEnvironments environments;
     GetGraphicsEnvironments(environments, graphics_key.unique_hashes);
+    const auto env_time = std::chrono::steady_clock::now() - begin;
     if (keep_pointers) {
         for (size_t index = 0; index < Maxwell::MaxShaderProgram; ++index) {
             if (graphics_key.unique_hashes[index] == 0) {
@@ -3932,6 +4028,8 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
     ShaderPools& pools = emit_pools ? *emit_pools : main_pools;
     auto pipeline{CreateGraphicsPipeline(pools, graphics_key, environments.Span(), nullptr, true,
                                          std::move(emit_pools), parallel ? &*parallel : nullptr)};
+    Nx2LogRuntimePipeline(environments, pipeline.get()); // nx2 shaderwarm: EDEN_NX2_PIPELINE_LOG
+    Nx2ReportGraphicsBuild(begin, env_time); // nx2 shaderwarm: EDEN_NX2_PIPELINE_STATS
     if (!pipeline || pipeline_cache_filename.empty()) {
         return pipeline;
     }
@@ -3985,12 +4083,20 @@ ComputePipelineCacheEntry PipelineCache::CreateComputePipeline(const ComputePipe
     env.SetCachedSize(shader->size_bytes);
     env.KeepStoragePointers(keep_pointers);
 
+    const bool stats = Nx2Stats::Enabled();
+    if (stats) {
+        Nx2Stats::Get().cs_runtime.fetch_add(1, std::memory_order_relaxed);
+    }
     // The SPIR-V is emitted by the pipeline's job instead of here
     std::shared_ptr<ShaderPools> emit_pools = TakeSparePools();
     ShaderPools& pools = *emit_pools;
     const auto lookup = DispatchLookupKey(key);
     auto entry{CreateComputePipeline(pools, lookup, env, nullptr, true, std::move(emit_pools))};
     entry.dispatch_key = lookup;
+    if (stats) {
+        Nx2Stats::Get().cs_translated.fetch_add(1, std::memory_order_relaxed);
+        Nx2Stats::Add(Nx2Stats::Phase::CsGpu, std::chrono::steady_clock::now() - begin);
+    }
     if (const char* directory = std::getenv("EDEN_NX2_SHADER_DUMP");
         directory && !entry.pipeline && env.CanBeSerialized()) {
         const auto path = std::filesystem::path{directory} /

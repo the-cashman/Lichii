@@ -149,8 +149,10 @@ public:
         return recording_chunk;
     }
 
-    /// Requests to begin a renderpass.
-    void RequestRenderpass(const Framebuffer* framebuffer,
+    /// Requests to begin a renderpass. dynamic: a dynamic rendering instance (vkCmdBeginRendering)
+    /// instead of the framebuffer's render pass, for pipelines made without a render pass (the
+    /// graphics pipeline library path draws every 3D pipeline this way).
+    void RequestRenderpass(const Framebuffer* framebuffer, bool dynamic = false,
                            std::source_location location = std::source_location::current());
 
     /// Defers a full-attachment color clear so it becomes the next render pass.
@@ -736,6 +738,7 @@ private:
         bool rescaling_words_valid = false;
         VkShaderStageFlags rescaling_words_stages = 0;
         std::array<u32, 6> rescaling_words{};
+        bool dynamic_rendering = false;
     };
 
     struct DeferredClear {
@@ -753,8 +756,14 @@ private:
     void BeginRenderPassImpl(const Framebuffer* framebuffer, VkRenderPass renderpass,
                              const VkClearValue* clear_values, u32 clear_value_count);
 
+    /// Begins dynamic rendering into the framebuffer's attachments; the clear masks pick
+    /// VK_ATTACHMENT_LOAD_OP_CLEAR with the given values (by render target slot).
+    void BeginRenderingImpl(const Framebuffer* framebuffer, u32 color_clear_mask,
+                            const std::array<VkClearValue, 8>* color_values, bool depth_stencil_clear,
+                            VkClearValue depth_stencil_value);
+
     /// If a deferred clear is pending.
-    void RealizeDeferredClear();
+    void RealizeDeferredClear(bool dynamic = false);
 
     void WorkerThread(std::stop_token stop_token);
 

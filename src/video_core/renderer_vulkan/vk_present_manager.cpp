@@ -21,6 +21,7 @@
 #include "video_core/renderer_vulkan/present/lsfg_common.h"
 #endif
 #include "video_core/renderer_vulkan/vk_present_manager.h"
+#include "video_core/renderer_vulkan/nx2_pipeline_stats.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_swapchain.h"
 #include "video_core/vulkan_common/vk_enum_string_helper.h"
@@ -641,6 +642,7 @@ void PresentManager::CopyToSwapchain(Frame* frame) {
         }
     };
 #endif
+    Nx2Stats::Frame();
     auto began = std::chrono::steady_clock::now();
     const PresentEnd end = RunPresentAttempts<vk::Exception>(
         MAX_PRESENT_ATTEMPTS, swapchain.TakeSurfaceLost(),

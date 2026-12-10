@@ -29,6 +29,7 @@
 #include "video_core/renderer_vulkan/vk_buffer_cache.h"
 #include "video_core/renderer_vulkan/vk_frame_dump.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
+#include "video_core/renderer_vulkan/nx2_pipeline_stats.h"
 #include "video_core/renderer_vulkan/vk_pipeline_binaries.h"
 #include "video_core/renderer_vulkan/vk_render_pass_cache.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -668,7 +669,7 @@ GraphicsPipeline::GraphicsPipeline(
     PipelineStatistics* pipeline_statistics, RenderPassCache& render_pass_cache,
     const GraphicsPipelineCacheKey& key_, std::array<std::vector<u32>, NUM_STAGES> stages,
     const std::array<const Shader::Info*, NUM_STAGES>& infos,
-    std::function<std::array<std::vector<u32>, NUM_STAGES>()> emit_stages,
+    std::function<std::array<std::vector<u32>, NUM_STAGES>()> emit_stages, const GplParams* gpl,
     std::optional<MeshEmulationSetup> mesh_emulation_)
     : key{key_}, device{device_}, texture_cache{texture_cache_}, buffer_cache{buffer_cache_},
       pipeline_cache(pipeline_cache_), binaries{binaries_}, scheduler{scheduler_},
@@ -974,6 +975,9 @@ GraphicsPipeline::GraphicsPipeline(
         }
     }
 
+    if (gpl) {
+        Nx2InitLibraryPipeline(*gpl, descriptor_pool); // nx2 shaderwarm: EDEN_NX2_GPL
+    } else { // (not indented: the block below is upstream's)
     DescriptorLayoutBuilder builder{MakeBuilder(device, stage_infos, mesh_emulation)};
     separate_arrays.assign(builder.SeparateArrays().begin(), builder.SeparateArrays().end());
     if (!separate_arrays.empty()) {
@@ -1079,7 +1083,10 @@ GraphicsPipeline::GraphicsPipeline(
                                                              builder.UsesUpdateAfterBindPool());
         }
     }
+    } // !gpl
 
+    // Nx2Stats: a run-time build (a job of the shader job scheduler), not one at boot.
+    const bool runtime_build = build_queue.jobs != nullptr;
     // Shader cache v2: the emission is the CPU stage of the build's job.
     std::function<void()> emit;
     if (build_queue.jobs && emit_stages) {
@@ -1102,7 +1109,7 @@ GraphicsPipeline::GraphicsPipeline(
         }
         VideoCore::ShaderNotify& notify;
     };
-    auto func{[this, &render_pass_cache, pipeline_statistics, fragment_workers,
+    auto func{[this, &render_pass_cache, pipeline_statistics, fragment_workers, runtime_build,
                 complete = shader_notify ? std::make_shared<CompleteOnRelease>(*shader_notify)
                                          : nullptr,
                 emit_stages = std::move(emit_stages)] {
@@ -1118,9 +1125,27 @@ GraphicsPipeline::GraphicsPipeline(
                 spv_modules[stage] =
                     BuildGuestShader(device, spirv[stage], key.unique_hashes[stage + 1]);
             }
-            const VkRenderPass render_pass{render_pass_cache.Get(MakeRenderPassKey(key.state, device))};
+            // nx2 shaderwarm: in library mode every 3D pipeline is drawn with dynamic rendering,
+            // made without a pass.
+            const VkRenderPass render_pass{
+                device.IsGplEnabled()
+                    ? VkRenderPass{}
+                    : render_pass_cache.Get(MakeRenderPassKey(key.state, device))};
             Validate();
-            MakePipeline(render_pass, fragment_workers);
+            const auto driver_begin = Nx2Stats::Clock::now();
+            if (is_gpl) {
+                MakeGplPipeline();
+            } else {
+                MakePipeline(render_pass, fragment_workers);
+            }
+            if (Nx2Stats::Enabled() && runtime_build) {
+                const auto driver_time = Nx2Stats::Clock::now() - driver_begin;
+                Nx2Stats::Add(Nx2Stats::Phase::Driver, driver_time);
+                if (Nx2Stats::Level() >= 2) {
+                    LOG_INFO(Render_Vulkan, "NX2STATS driver {:016x}: {:.2f} ms{}", key.Hash(),
+                             Nx2Stats::Ms(driver_time), driver_cache_hit ? " (cache hit)" : "");
+                }
+            }
         } catch (const Shader::Exception& exception) {
             LOG_ERROR(Render_Vulkan, "Graphics pipeline {:016x}: {}", key.Hash(), exception.what());
             throw;
@@ -1134,7 +1159,7 @@ GraphicsPipeline::GraphicsPipeline(
             ReportPipelineBuildFailure(exception.GetResult());
             throw;
         }
-        if (pipeline_statistics) {
+        if (pipeline_statistics && !is_gpl) {
             pipeline_statistics->Collect(device, *pipeline);
         }
         // Nothing reads the shader modules once the pipeline exists, and the driver keeps a copy
@@ -1144,10 +1169,13 @@ GraphicsPipeline::GraphicsPipeline(
         for (size_t stage = 0; stage < NUM_STAGES; ++stage) {
             spv_modules[stage].reset();
             if (!spirv[stage].empty()) {
-                kept_spirv[stage] = Common::Compression::CompressDataZSTD(
-                    reinterpret_cast<const u8*>(spirv[stage].data()),
-                    spirv[stage].size() * sizeof(u32), 1);
-                kept_spirv[stage].shrink_to_fit();
+                // Library stages (nx2 shaderwarm) aren't rebuilt from it: not kept.
+                if (!is_gpl) {
+                    kept_spirv[stage] = Common::Compression::CompressDataZSTD(
+                        reinterpret_cast<const u8*>(spirv[stage].data()),
+                        spirv[stage].size() * sizeof(u32), 1);
+                    kept_spirv[stage].shrink_to_fit();
+                }
                 spirv[stage] = std::vector<u32>{};
             }
         }
@@ -2910,6 +2938,14 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed, std::optional<PreparedBind
         }
     }
     const auto prepare_stage{[&](size_t stage) LAMBDA_FORCEINLINE {
+        if (is_gpl) {
+            // nx2 shaderwarm: each library stage numbers its rescaling bits from its own base.
+            if (stage == 0) {
+                rescaling.Seek(GPL_VERTEX_TEXTURE_SCALING_BASE, GPL_VERTEX_IMAGE_SCALING_BASE);
+            } else {
+                rescaling.Seek(0, 0);
+            }
+        }
         {
             Profile::Scope scope{Profile::Zone::BindStageBuffers};
             const BufferArena::SideScope side;
@@ -3625,7 +3661,7 @@ bool GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,
         pending_mesh_draws = std::move(draws_cell);
     }
     const u64 render_pass = deferred != nullptr ? scheduler.RenderPassSerial() : 0;
-    scheduler.RequestRenderpass(texture_cache.GetFramebuffer());
+    scheduler.RequestRenderpass(texture_cache.GetFramebuffer(), device.IsGplEnabled());
     // The render target update above can finish a tick, so the views this draw binds are stamped
     // for the tick it records in.
     guest_descriptor_queue.RestampTexelViews(buffer_cache.runtime.Arena().Now());
@@ -3645,7 +3681,8 @@ bool GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,
         deferred->emplace(binding);
         (*deferred)->bind_pipeline = scheduler.UpdateGraphicsPipeline(this);
         (*deferred)->down_factor = Settings::values.resolution_info.down_factor;
-        if (descriptor_set_layout && !uses_descriptor_buffer && num_descriptor_entries != 0) {
+        if ((descriptor_set_layout || is_gpl) && !uses_descriptor_buffer &&
+            num_descriptor_entries != 0) {
             (*deferred)->descriptors = std::make_shared<const std::vector<DescriptorUpdateEntry>>(
                 descriptor_data, descriptor_data + num_descriptor_entries);
         }
@@ -3696,11 +3733,24 @@ void GraphicsPipeline::RecordBinding(const PreparedBinding& binding,
             const VideoCommon::Nx2Profile::Scope scope{VideoCommon::Nx2Profile::Zone::PipelineWait};
             const auto begin = std::chrono::steady_clock::now();
             build->Wait(!worker_only_build);
+            if (Nx2Stats::Enabled()) {
+                Nx2Stats::Add(Nx2Stats::Phase::Wait, std::chrono::steady_clock::now() - begin);
+            }
             hold_time_ns.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                        std::chrono::steady_clock::now() - begin)
                                        .count(),
                                    std::memory_order::relaxed);
         });
+    }
+    if (Nx2Stats::Enabled()) {
+        auto& stats = Nx2Stats::Get();
+        stats.draws.fetch_add(1, std::memory_order_relaxed);
+        if (is_gpl) {
+            stats.gpl_draws.fetch_add(1, std::memory_order_relaxed);
+            if (lto_pipeline_done.load(std::memory_order_relaxed)) {
+                stats.lto_draws.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
     }
     const bool is_rescaling = binding.is_rescaling;
     const bool update_rescaling{scheduler.UpdateRescaling(is_rescaling, IsMeshPipeline())};
@@ -3718,7 +3768,7 @@ void GraphicsPipeline::RecordBinding(const PreparedBinding& binding,
     }
 
     bool update_descriptors = true;
-    if (descriptor_set_layout && !mesh_emulation && !uses_push_descriptor &&
+    if ((descriptor_set_layout || is_gpl) && !mesh_emulation && !uses_push_descriptor &&
         !uses_descriptor_buffer) {
         const auto* const entries = static_cast<const DescriptorUpdateEntry*>(descriptor_data);
         update_descriptors =
@@ -3746,17 +3796,25 @@ void GraphicsPipeline::RecordBinding(const PreparedBinding& binding,
     scheduler.Record([this, descriptor_data, bind_pipeline, update_descriptors, binding,
                       bind_descriptor_buffer, update_rescaling, update_rescaling_words,
                       push_stages](vk::CommandBuffer cmdbuf) {
+        // nx2 shaderwarm (EDEN_NX2_PIPELINE_STATS): what recording a draw's pipeline, push
+        // constants and descriptors costs, library pipelines (two classic sets) against the rest.
+        const Nx2Stats::Timer record_timer{is_gpl ? Nx2Stats::Phase::RecordGpl
+                                                  : Nx2Stats::Phase::RecordMono};
         if (bind_descriptor_buffer) {
             const VkDescriptorBufferBindingInfoEXT binding_info{
                 descriptor_buffer_ring.BindingInfo(binding.descriptor_buffer_chunk)};
             cmdbuf.BindDescriptorBuffersEXT(binding_info);
         }
         if (bind_pipeline) {
-            scheduler.SetGraphicsPipelineMissing(!pipeline || build->Failed());
-            if (!pipeline || build->Failed()) {
+            // A library pipeline's optimized link replaces the fast one when it is done.
+            const VkPipeline handle =
+                is_gpl ? active_pipeline.load(std::memory_order_acquire) : *pipeline;
+            const bool missing = !handle || build->Failed();
+            scheduler.SetGraphicsPipelineMissing(missing);
+            if (missing) {
                 return;
             }
-            cmdbuf.BindPipeline(VK_PIPELINE_BIND_POINT_GRAPHICS, *pipeline);
+            cmdbuf.BindPipeline(VK_PIPELINE_BIND_POINT_GRAPHICS, handle);
         }
         if (update_rescaling_words) {
             cmdbuf.PushConstants(pipeline_layout, push_stages, RESCALING_LAYOUT_WORDS_OFFSET,
@@ -3777,6 +3835,12 @@ void GraphicsPipeline::RecordBinding(const PreparedBinding& binding,
                                    : RENDERAREA_LAYOUT_OFFSET;
             cmdbuf.PushConstants(pipeline_layout, push_stages, offset,
                                  sizeof(binding.render_area.words), &binding.render_area.words);
+        }
+        if (is_gpl) { // nx2 shaderwarm: a library pipeline's two descriptor sets
+            if (update_descriptors && num_descriptor_entries != 0) {
+                Nx2BindLibraryDescriptors(cmdbuf, descriptor_data);
+            }
+            return;
         }
         if (!descriptor_set_layout) {
             return;
@@ -4325,9 +4389,38 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass, Common::ThreadWork
     const bool unoptimized = (flags & VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT) != 0;
     const auto trace_begin = std::chrono::steady_clock::now();
     TracePipelineBuild("BEGIN", "graphics", key.Hash(), key.unique_hashes, unoptimized);
+    // nx2 shaderwarm: creation feedback for EDEN_NX2_PIPELINE_STATS, and, without a render pass
+    // (library mode: every 3D pipeline is drawn with dynamic rendering), the formats instead.
+    VkPipelineCreationFeedback creation_feedback{};
+    const VkPipelineCreationFeedbackCreateInfo feedback_ci{
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO,
+        .pNext = nullptr,
+        .pPipelineCreationFeedback = &creation_feedback,
+        .pipelineStageCreationFeedbackCount = 0,
+        .pPipelineStageCreationFeedbacks = nullptr,
+    };
+    const GplFragmentOutputState output{
+        render_pass ? GplFragmentOutputState{}
+                    : MakeGplFragmentOutputState(device, key.state, fragment_has_color0_output)};
+    std::array<VkFormat, 8> rendering_formats{};
+    for (u32 i = 0; i < output.num_colors; ++i) {
+        rendering_formats[i] = static_cast<VkFormat>(output.color_formats[i]);
+    }
+    const VkPipelineRenderingCreateInfo rendering_ci{
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+        .pNext = Nx2Stats::Enabled() ? &feedback_ci : nullptr,
+        .viewMask = 0,
+        .colorAttachmentCount = output.num_colors,
+        .pColorAttachmentFormats = rendering_formats.data(),
+        .depthAttachmentFormat = static_cast<VkFormat>(output.depth_format),
+        .stencilAttachmentFormat = static_cast<VkFormat>(output.stencil_format),
+    };
+    const void* const create_next =
+        render_pass ? (Nx2Stats::Enabled() ? static_cast<const void*>(&feedback_ci) : nullptr)
+                    : static_cast<const void*>(&rendering_ci);
     const VkGraphicsPipelineCreateInfo pipeline_ci{
         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
-        .pNext = nullptr,
+        .pNext = create_next,
         .flags = flags,
         .stageCount = static_cast<u32>(shader_stages.size()),
         .pStages = shader_stages.data(),
@@ -4351,7 +4444,8 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass, Common::ThreadWork
         .basePipelineIndex = 0,
     };
     const auto& logical = device.GetLogical();
-    if (fragment_workers && !binaries && !is_mesh && !mesh_emulation &&
+    // (upstream's fast link gives its libraries the render pass: not in nx2 shaderwarm's mode)
+    if (fragment_workers && render_pass && !binaries && !is_mesh && !mesh_emulation &&
         key.state.xfb_enabled == 0 &&
         (!rasterization_ci.rasterizerDiscardEnable || key.state.extended_dynamic_state_2) &&
         shader_stages.size() == 2 && shader_stages[0].stage == VK_SHADER_STAGE_VERTEX_BIT &&
@@ -4379,6 +4473,13 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass, Common::ThreadWork
                        std::chrono::duration<double, std::milli>(
                            std::chrono::steady_clock::now() - trace_begin)
                            .count());
+    driver_cache_hit =
+        (creation_feedback.flags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT) != 0 &&
+        (creation_feedback.flags &
+         VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT) != 0;
+    if (driver_cache_hit) {
+        Nx2Stats::Get().driver_cache_hits.fetch_add(1, std::memory_order_relaxed);
+    }
 
     // Log graphics pipeline creation
     if (GPU::Logging::IsActive()) {
