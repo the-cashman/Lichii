@@ -120,3 +120,20 @@ compute records.
   theirs. Tilers with resolve attachments keep render passes.
 - The graphics pipeline library mode here is a separate implementation from #579's. It is part
   of the proof of concept only; nx2 should keep one (see the PR).
+- Compute: the precompile writes compute records and builds the pipelines for the driver cache,
+  but a dispatch never looks a record up: compute programs are translated at run time as upstream
+  does (its compute path depends on the local memory layout, which a record doesn't hold). The
+  stats line shows them as "compute so far: N new (... translated N ...)".
+- Stages that keep a large texture array in descriptor set 1 (#2971's separate texture arrays)
+  make their pipeline monolithic ("separate texture arrays (set 1)" as the reason): set 1 is the
+  fragment stage's set in a library pipeline.
+- An evicted library pipeline's SPIR-V is not kept for a rebuild as a monolithic pipeline's is: it
+  is built again from its stage records. Upstream's own fast link
+  (`use_graphics_pipeline_library`) is not used while `EDEN_NX2_GPL=1` is: its libraries need a
+  render pass.
+- vulkan_ir.bin is tied to the build, the driver and the resolution scale (`IrCacheBuildTag`): a file
+  made at another scale is not opened (no "NX2PC stage translation cache" line), so a precompile
+  hosted by another title's boot must run with the played title's `resolution_setup`.
+- Open: Fire Emblem: Fortune's Weave's pack stops the precompile with a SIGSEGV at about 11080 of
+  13341 stages when `resolution_setup` is 5 (its own boot or hosted); at 3 it completes. Same on
+  bazzite/pace-up17. Cause not looked for.
