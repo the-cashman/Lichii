@@ -20,6 +20,7 @@
 #include "video_core/renderer_vulkan/vk_compute_pass.h"
 #include "video_core/renderer_vulkan/vk_dlss_network_probe.h"
 #include "video_core/renderer_vulkan/vk_fsr3_upscaler.h"
+#include "video_core/renderer_vulkan/vk_fsr4_upscaler.h"
 #ifdef EGLANTINE_STREAMLINE
 #include "video_core/renderer_vulkan/vk_streamline_dlss.h"
 #endif
@@ -329,6 +330,20 @@ public:
                          std::array<f32, 2> motion_scale);
     std::unique_ptr<Fsr3Upscaler> fsr3_upscaler;
     bool fsr3_unsupported{};
+    /// bazzite: FSR 4 in place of Fire Emblem: Fortune's Weave's DLSS evaluation when the FSR 4
+    /// setting (amd_fsr4) is on, created on first use. False to fall back to FSR 3.1, for good
+    /// once FSR 4 failed to start or to dispatch.
+    bool UpscaleWithFsr4(Framebuffer* dst_framebuffer, ImageView& input_color,
+                         ImageView& motion_vectors, ImageView& depth,
+                         std::array<u32, 2> render_size, std::array<f32, 2> jitter,
+                         std::array<f32, 2> motion_scale);
+    std::unique_ptr<Fsr4Upscaler> fsr4_upscaler;
+    vk::Sampler fsr4_point_sampler;
+    vk::Image fsr4_color_copy; ///< RGBA16F copy of the game's B10G11R11 colour
+    VkExtent2D fsr4_color_extent{};
+    bool fsr4_color_fresh{};
+    bool fsr4_unsupported{};
+    std::optional<std::chrono::steady_clock::time_point> fsr4_last_evaluation;
     /// The backend that last drew a DLSS replacement and why, so each change is logged once.
     std::string_view last_upscale_backend;
     std::string_view last_upscale_reason;

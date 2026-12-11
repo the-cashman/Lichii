@@ -51,6 +51,18 @@ public:
         f32 camera_near = 0.1f;
         f32 camera_far = 25000.0f;
         std::array<f32, 2> jitter{}; ///< Offset the scene was drawn with, in render pixels.
+        /// Turns a motion vector into render pixels (FFX motionVectorScale); Ocarina's are pixels.
+        std::array<f32, 2> motion_vector_scale{1.0f, 1.0f};
+    };
+
+    /// bazzite: context options beyond Ocarina's (tonemapped colour, standard finite depth, unit
+    /// exposure), for a game's DLSS evaluation (Fire Emblem: Fortune's Weave).
+    struct Options {
+        bool hdr = false;            ///< FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE
+        bool depth_inverted = false; ///< FFX_UPSCALE_ENABLE_DEPTH_INVERTED (1 = near)
+        bool depth_infinite = false; ///< FFX_UPSCALE_ENABLE_DEPTH_INFINITE
+        /// FFX_UPSCALE_ENABLE_AUTO_EXPOSURE: FSR computes the exposure (a game's HDR colour).
+        bool auto_exposure = false;
     };
 
     /// Whether FSR 4 is turned on and the device can run it: AMD's driver on Windows, and on Linux
@@ -61,6 +73,8 @@ public:
     /// doesn't check out, or it offers no FSR 4 for the GPU.
     explicit Fsr4Upscaler(const Device& device, Scheduler& scheduler,
                           MemoryAllocator& memory_allocator);
+    Fsr4Upscaler(const Device& device, Scheduler& scheduler, MemoryAllocator& memory_allocator,
+                 Options options);
     ~Fsr4Upscaler();
 
     /// Records one evaluation into the output image (RGBA16F at the upscale size, GENERAL
@@ -96,6 +110,7 @@ private:
     vk::ImageView output_view;
     vk::Image exposure_image; ///< 1x1 R32F holding 1 (the input is tonemapped, unit exposure)
     std::atomic<bool> failed{};
+    Options options{};
 };
 
 } // namespace Vulkan

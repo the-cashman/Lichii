@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <cstdlib>
 #include <mutex>
 #include <system_error>
 
@@ -209,6 +210,12 @@ bool HasSha256(const std::filesystem::path&, std::string_view) {
 
 std::filesystem::path PortLibrary() {
     std::error_code ec;
+    // bazzite: EDEN_NX2_FSR4_LIB=<file> names another build of the port than the packaged one.
+    if (const char* const named = std::getenv("EDEN_NX2_FSR4_LIB"); named && *named) {
+        if (std::filesystem::is_regular_file(named, ec)) {
+            return named;
+        }
+    }
     const std::filesystem::path exe = std::filesystem::read_symlink("/proc/self/exe", ec);
     if (!ec) {
         const std::filesystem::path bundled =

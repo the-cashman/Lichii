@@ -37,6 +37,7 @@
 #include "video_core/gpu_logging/gpu_logging.h"
 #include "video_core/nx2.h"
 #include "video_core/nx2_stutter_trace.h"
+#include "video_core/fire_emblem_upscale.h"
 #include "video_core/fsr.h"
 #include "video_core/render_trace.h"
 #include "video_core/renderer_vulkan/vk_texture_cache.h"
@@ -2320,6 +2321,215 @@ bool TextureCacheRuntime::UpscaleWithFsr3(Framebuffer* dst_framebuffer, ImageVie
     return true;
 }
 
+namespace {
+/// bazzite: Fire Emblem: Fortune's Weave's DLSS evaluation goes through FSR 4 when the FSR 4
+/// setting (amd_fsr4) is on; EDEN_NX2_FE_FSR4=0 keeps FSR 3.1 for A/B runs.
+bool FireEmblemFsr4Requested() {
+    static const bool refused = [] {
+        const char* const value = std::getenv("EDEN_NX2_FE_FSR4");
+        return value && value[0] == '0';
+    }();
+    return !refused && Settings::values.amd_fsr4.GetValue() &&
+           Settings::GetCurrentProgramID() == VideoCommon::FireEmblemUpscale::ProgramId;
+}
+} // Anonymous namespace
+
+bool TextureCacheRuntime::UpscaleWithFsr4(Framebuffer* dst_framebuffer, ImageView& input_color,
+                                          ImageView& motion_vectors, ImageView& depth,
+                                          std::array<u32, 2> render_size,
+                                          std::array<f32, 2> jitter,
+                                          std::array<f32, 2> motion_scale) {
+    if (fsr4_unsupported) {
+        return false;
+    }
+    if (!fsr4_upscaler) {
+        // Logs why when the device can't run it.
+        if (!Fsr4Upscaler::IsWanted(device)) {
+            fsr4_unsupported = true;
+            return false;
+        }
+        // As the FSR 3.1 path takes them: linear HDR colour with automatic exposure, reversed
+        // depth (1 = near) with an infinite far plane.
+        try {
+            fsr4_upscaler = std::make_unique<Fsr4Upscaler>(
+                device, scheduler, memory_allocator,
+                Fsr4Upscaler::Options{.hdr = true,
+                                      .depth_inverted = true,
+                                      .depth_infinite = true,
+                                      .auto_exposure = true});
+        } catch (const vk::Exception& exception) {
+            LOG_ERROR(Render_Vulkan, "DLSS replacement: FSR 4 failed to start ({}); using FSR 3.1",
+                      exception.what());
+            fsr4_unsupported = true;
+            return false;
+        }
+        fsr4_point_sampler = device.GetLogical().CreateSampler(VkSamplerCreateInfo{
+            .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+            .pNext = nullptr,
+            .flags = 0,
+            .magFilter = VK_FILTER_NEAREST,
+            .minFilter = VK_FILTER_NEAREST,
+            .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+            .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            .mipLodBias = 0.0f,
+            .anisotropyEnable = VK_FALSE,
+            .maxAnisotropy = 1.0f,
+            .compareEnable = VK_FALSE,
+            .compareOp = VK_COMPARE_OP_NEVER,
+            .minLod = 0.0f,
+            .maxLod = VK_LOD_CLAMP_NONE,
+            .borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK,
+            .unnormalizedCoordinates = VK_FALSE,
+        });
+    }
+    const VkExtent2D extent = dst_framebuffer->RenderArea();
+    // A gap in the evaluations (a menu, a movie, a load) starts the history again.
+    const auto now = std::chrono::steady_clock::now();
+    const f32 frame_time_ms =
+        fsr4_last_evaluation
+            ? std::chrono::duration<f32, std::milli>(now - *fsr4_last_evaluation).count()
+            : 1000.0f / 60.0f;
+    const bool reset = !fsr4_last_evaluation || frame_time_ms > 250.0f;
+    fsr4_last_evaluation = now;
+    const auto image = [&](ImageView& view, VkImageAspectFlags aspect) {
+        return Fsr4Upscaler::Image{
+            .image = view.ImageHandle(),
+            .format =
+                MaxwellToVK::SurfaceFormat(device, FormatType::Optimal, false, view.format).format,
+            .range{
+                .aspectMask = aspect,
+                .baseMipLevel = static_cast<u32>(view.range.base.level),
+                .levelCount = 1,
+                .baseArrayLayer = static_cast<u32>(view.range.base.layer),
+                .layerCount = 1,
+            },
+            .barrier_aspect = ImageAspectMask(view.format),
+        };
+    };
+    // Sharpening as for FSR 3.1: the FSR slider (stored 200 = off), or EDEN_NX2_TEMPORAL_SHARPEN.
+    static const char* const sharpen_override = std::getenv("EDEN_NX2_TEMPORAL_SHARPEN");
+    const int slider = Settings::values.fsr_sharpening_slider.GetValue();
+    bool sharpen = slider < 200;
+    f32 stops = static_cast<f32>(slider) / 100.0f;
+    if (sharpen_override) {
+        sharpen = std::string_view{sharpen_override} != "off";
+        stops = static_cast<f32>(std::strtod(sharpen_override, nullptr));
+    }
+    // The colour goes to FSR 4 as an RGBA16F copy: the format fsr4-vk is known to take (Ocarina's
+    // colour is one), which the game's B10G11R11 is not.
+    const VkExtent2D color_extent{render_size[0], render_size[1]};
+    if (!fsr4_color_copy || fsr4_color_extent.width != color_extent.width ||
+        fsr4_color_extent.height != color_extent.height) {
+        if (fsr4_color_copy) {
+            scheduler.Finish(); // the old copy may still be in use
+        }
+        fsr4_color_copy = memory_allocator.CreateImage(VkImageCreateInfo{
+            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            .pNext = nullptr,
+            .flags = 0,
+            .imageType = VK_IMAGE_TYPE_2D,
+            .format = VK_FORMAT_R16G16B16A16_SFLOAT,
+            .extent = {color_extent.width, color_extent.height, 1},
+            .mipLevels = 1,
+            .arrayLayers = 1,
+            .samples = VK_SAMPLE_COUNT_1_BIT,
+            .tiling = VK_IMAGE_TILING_OPTIMAL,
+            .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+            .queueFamilyIndexCount = 0,
+            .pQueueFamilyIndices = nullptr,
+            .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+        });
+        fsr4_color_extent = color_extent;
+        fsr4_color_fresh = true;
+    }
+    scheduler.RequestOutsideRenderPassOperationContext();
+    scheduler.Record([source = input_color.ImageHandle(), copy = *fsr4_color_copy,
+                      extent = color_extent, fresh = fsr4_color_fresh](vk::CommandBuffer cmdbuf) {
+        constexpr VkAccessFlags WRITES = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                                         VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        constexpr VkImageSubresourceRange RANGE{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        const auto barrier = [&](VkImage target, VkAccessFlags src_access, VkAccessFlags dst_access,
+                                 VkImageLayout old_layout) {
+            return VkImageMemoryBarrier{
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                .pNext = nullptr,
+                .srcAccessMask = src_access,
+                .dstAccessMask = dst_access,
+                .oldLayout = old_layout,
+                .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = target,
+                .subresourceRange = RANGE,
+            };
+        };
+        const std::array before{
+            barrier(source, WRITES, VK_ACCESS_TRANSFER_READ_BIT, VK_IMAGE_LAYOUT_GENERAL),
+            barrier(copy, fresh ? VkAccessFlags{0} : VkAccessFlags{VK_ACCESS_SHADER_READ_BIT},
+                    VK_ACCESS_TRANSFER_WRITE_BIT,
+                    fresh ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_GENERAL),
+        };
+        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                               0, {}, {}, before);
+        const s32 width = static_cast<s32>(extent.width);
+        const s32 height = static_cast<s32>(extent.height);
+        const VkImageBlit region{
+            .srcSubresource{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+            .srcOffsets{{0, 0, 0}, {width, height, 1}},
+            .dstSubresource{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+            .dstOffsets{{0, 0, 0}, {width, height, 1}},
+        };
+        cmdbuf.BlitImage(source, VK_IMAGE_LAYOUT_GENERAL, copy, VK_IMAGE_LAYOUT_GENERAL, region,
+                         VK_FILTER_NEAREST);
+        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,
+                               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+                               barrier(copy, VK_ACCESS_TRANSFER_WRITE_BIT,
+                                       VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_LAYOUT_GENERAL));
+    });
+    fsr4_color_fresh = false;
+    const bool done = fsr4_upscaler->Upscale({
+        .color{
+            .image = *fsr4_color_copy,
+            .format = VK_FORMAT_R16G16B16A16_SFLOAT,
+            .range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+            .barrier_aspect = VK_IMAGE_ASPECT_COLOR_BIT,
+        },
+        .depth = image(depth, VK_IMAGE_ASPECT_DEPTH_BIT),
+        .motion_vectors = image(motion_vectors, VK_IMAGE_ASPECT_COLOR_BIT),
+        .reactive = std::nullopt,
+        .render_size = color_extent,
+        .upscale_size = extent,
+        .frame_time_ms = frame_time_ms,
+        .reset = reset,
+        .sharpen = sharpen,
+        .sharpness = FSR::RcasSharpnessFromStops(stops),
+        .vertical_fov = 1.0f,
+        .camera_near = 0.1f,
+        .camera_far = 100000.0f,
+        .jitter = jitter,
+        .motion_vector_scale = {motion_scale[0] * static_cast<f32>(render_size[0]),
+                                motion_scale[1] * static_cast<f32>(render_size[1])},
+    });
+    scheduler.InvalidateState();
+    if (!done || fsr4_upscaler->Failed()) {
+        LOG_ERROR(Render_Vulkan, "DLSS replacement: FSR 4 can't evaluate; using FSR 3.1");
+        fsr4_unsupported = true;
+        return false;
+    }
+    DrawUpscaledOutput(dst_framebuffer, fsr4_upscaler->OutputView(), fsr4_upscaler->OutputImage(),
+                       *fsr4_point_sampler);
+    // Once, then every 3600 evaluations: what a run's log shows is still drawing.
+    static u32 logged{};
+    if (const u32 n = logged++; n % 3600 == 0) {
+        LOG_INFO(Render_Vulkan, "DLSS replaced by FSR 4 (#{}): {}x{} -> {}x{}", n, render_size[0],
+                 render_size[1], extent.width, extent.height);
+    }
+    return true;
+}
+
 void TextureCacheRuntime::DrawUpscaledOutput(Framebuffer* dst_framebuffer, VkImageView view,
                                              VkImage output, VkSampler sampler) {
     // Draw the result into the DLSS output, which keeps its own format; the blit leaves the
@@ -2509,6 +2719,16 @@ bool TextureCacheRuntime::TemporalUpscale(Framebuffer* dst_framebuffer, ImageVie
         (!VideoCommon::DlssContract::IsUpscalerDepthFormat(depth->format) || !plain(*depth) ||
          !fits(*depth, render_size) || !same_size(*depth))) {
         return false;
+    }
+    // bazzite: Fire Emblem through FSR 4 (reversed D32 depth, B10G11R11 colour); FSR 3.1 below
+    // when it is off or can't run.
+    if (use_history && depth && depth->format == PixelFormat::D32_FLOAT &&
+        input_color.format == PixelFormat::B10G11R11_FLOAT &&
+        WantsTemporalUpscaleDepth() && FireEmblemFsr4Requested() &&
+        UpscaleWithFsr4(dst_framebuffer, input_color, motion_vectors, *depth, render_size, jitter,
+                        motion_scale)) {
+        report("FSR 4", "all inputs present");
+        return true;
     }
     if (use_history && depth && UpscaleWithFsr3(dst_framebuffer, input_color, motion_vectors, *depth, render_size,
                                  jitter, motion_scale)) {
