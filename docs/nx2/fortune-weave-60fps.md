@@ -150,6 +150,9 @@ What the mode may use (`Loader::FpsTarget::Limit`, `Nx2FortuneWeave::Mode` in `n
   the FPS limit at 60 for live game connections. The dynamic and fixed modes beyond 60 are off
   while it holds; the 60 FPS mode keeps working at 60 Hz. The vsync timer reads the lock again at
   every tick, so the rate goes back to 120 Hz when the lock ends.
+- **VTX-HLE** (the opt-in graphics path) presents without `nx2:vi2`, which writes the target and
+  holds the frames. Neither the 60 FPS mode nor the dynamic one runs there: the game keeps its own
+  targets, and the vsync event stays at the user's limit.
 
 These can change while the game runs (except the loader's patches, decided when it starts); the
 dynamic controller then starts again for the new range. The dynamic mode paces every present

@@ -68,6 +68,7 @@ constexpr auto SettingNames = std::to_array<std::string_view>({
     "skip_unbuilt_mesh_draws", "precache_shaders", "build_all_cached_shaders",
     "enable_compute_pipelines", "use_video_framerate", "mkw_30fps", "mkw_60fps",
     "mkw_60fps_fallback", "mkw_dynamic_fps", "hyrule_dynamic_fps", "hyrule_30fps",
+    "fe_60fps", "fe_dynamic_fps",
     "use_reactive_flushing", "barrier_feedback_loops", "enable_buffer_history", "render_thread",
     "dyna_state", "sample_shading_fraction",
     "vertex_input_dynamic_state", "mesh_shaders", "skip_cpu_inner_invalidation",

@@ -2244,10 +2244,17 @@ struct Nx2FortuneWeave {
     /// The mode in effect beyond the 60 FPS mode (top 0: none): fe_dynamic_fps or
     /// EDEN_NX2_FE_TARGET, at most 60 without the loader's patches and at most the FPS limit
     /// (Loader::FpsTarget::Limit). Off while the online speed lock holds the game at 60 Hz.
+    /// Off with VTX-HLE too: its presents don't come through nx2:vi2, so nothing writes the target
+    /// or holds the frames there. Asked at every call, as VTX-HLE can give up after the boot.
     [[nodiscard]] Loader::FpsTarget::Forced Mode(bool online_locked) const {
         if (!target || online_locked) {
             return {};
         }
+#ifdef LICHII_ENABLE_VTX_HLE
+        if (Core::NvnHle::HleRunning()) {
+            return {};
+        }
+#endif
         return Loader::FpsTarget::Limit(
             Loader::FpsTarget::Mode(Settings::values.fe_dynamic_fps.GetValue()), above_60_patched,
             Nx2ConfiguredFpsLimit());
