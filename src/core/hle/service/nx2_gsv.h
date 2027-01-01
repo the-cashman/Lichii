@@ -2755,8 +2755,8 @@ private:
     // Fire Emblem: Fortune's Weave's target frame rate (loader/nso.cpp). The game steps its logic
     // by 60 / target and presents at display / target, so 60 makes gameplay run at 60 fps with its
     // normal speed. The game sets 60 for the title and menus and 30 where gameplay starts. While
-    // 60 can't be held, 30 is written: frames take twice as long, but the game still runs at
-    // normal speed. The game writes the field itself when it changes modes, so the value it wrote
+    // 60 can't be held, the fallback doubles the step to keep normal speed at 30 fps.
+    // The game writes the field itself when it changes modes, so the value it wrote
     // is kept and put back when the mode is turned off.
     struct FortuneWeaveTarget {
         // Fortune's Weave's logic runs at the step the target gives it, so a frame rate that is
@@ -2838,6 +2838,9 @@ private:
 
     void UpdateFortuneWeaveFrameTarget(const Kernel::KProcess& process,
                                        Nx2FrameInterval::Controller::Clock::time_point now) {
+        // Only a fresh dynamic step can pace this present. If the lookup fails, let the
+        // ordinary limiter run and keep the saved game value for a later restore.
+        m_fe_target.release.reset();
         const auto mode = FortuneWeaveMode(process);
         const bool enabled = Settings::values.fe_60fps.GetValue() || mode.top != 0;
         if (mode.top <= 60) {
@@ -2901,13 +2904,13 @@ private:
         const u32 top = mode.top != 0 ? mode.top : 60;
         const u32 low = mode.top != 0 ? mode.fallback : 30;
         // The mode can change while the game runs (the settings, the FPS limit, the online speed
-        // lock): a dynamic controller starts again for its new range.
+        // lock). Start the new range without the previous fallback or its probe deadline.
         const bool changed = m_fe_target.enabled && m_fe_target.mode != mode;
         m_fe_target.restore_pending = false;
         if (!std::exchange(m_fe_target.enabled, true) || changed) {
             m_fe_target.mode = mode;
+            m_fe_target.controller.Reset();
             m_fe_target.dynamic.reset();
-            m_fe_target.release.reset();
             // A new 600-present statistics window for the new mode.
             m_fe_target.target_sum = 0;
             m_fe_target.target_min = m_fe_target.target_max = 0;

@@ -13,7 +13,7 @@ namespace Service::Nx2FeDynamic {
 
 // Fire Emblem: Fortune's Weave steps its logic by 60 / target per frame (target = the frame rate
 // word the emulator writes, loader/fps_target.h). EDEN_NX2_FE_TARGET=dynamic lets the frame rate
-// follow what the PC holds, between min and max, while the game keeps real time.
+// follow what the PC holds, between min and max. Below min, step-based logic runs slow.
 //
 // Two parts of the game keep time differently, and both need even frames:
 // - most of its logic adds the step 60 / target each frame;
@@ -32,11 +32,11 @@ namespace Service::Nx2FeDynamic {
 // frames both parts of the game count the step, and the carried error accounts for it. They
 // differ only for a frame late by more than that: app::time::Manager counts its real length, the
 // rest of the logic the step. The error follows the step logic, so paying it back runs
-// app::time::Manager ahead by those frames' lateness (a model in the unit tests: none with even
-// work, 0.3-5 % with the jittery loads tried); not paying it back would leave the step logic behind by as much instead. Targets stay between min and max (TargetFor): above 60 the game needs
-// the loader's result list patch, which max accounts for (loader/fps_target.h Limit), and steps
-// beyond the game's 30 FPS step (2.0) are not used. Time the game ran ahead at max stays carried
-// (at most MaxCarryMs).
+// app::time::Manager ahead by those frames' lateness (none with even work, 0.3-5 % with the
+// jittery loads in the unit tests). Without payback the step logic would fall behind by as much.
+// TargetFor stays between min and max. Limit (loader/fps_target.h) allows targets above 60 only
+// with both loader patches. The largest step is 2.0 at 30 FPS, so sustained rates below that
+// floor lose time. Time the game ran ahead at max stays carried (at most MaxCarryMs).
 class Controller {
 public:
     static constexpr double CarryFrames = 8.0;   // error paid back over this many frames

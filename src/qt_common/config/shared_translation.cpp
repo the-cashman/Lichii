@@ -576,13 +576,13 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
            tr("Raises the game's target frame rate from 30 to 60 in gameplay, so it runs at 60 FPS "
               "at its normal speed. Works only when Lichii finds the game's target frame rate as "
               "the game starts (the log says \"target frame rate not found\" when it doesn't). "
-              "When your PC can't hold 60 FPS, the game switches back to "
-              "30 FPS and keeps normal speed, then tries 60 again every few seconds."));
+              "When your PC can't hold 60 FPS, the game switches back to 30 FPS and tries 60 "
+              "again every few seconds. Gameplay slows down if your PC can't sustain 30 FPS."));
     INSERT(Settings, fe_dynamic_fps,
            tr("Fire Emblem: Fortune's Weave: dynamic FPS up to 120 (experimental)"),
-           tr("Lets the frame rate follow what your PC can hold, from 30 up to 120 FPS, at the "
-              "game's normal speed: each frame is paced evenly and the game is told how long it "
-              "takes. Raises the Switch 2 refresh limit to 120 Hz for this game if it is lower. "
+           tr("Paces frames between 30 and 120 FPS to keep gameplay close to normal speed. "
+              "Gameplay slows down if your PC can't sustain 30 FPS. Raises the Switch 2 "
+              "refresh limit as needed for this game, up to 120 Hz. "
               "Takes precedence over the 60 FPS mode, stays under the FPS limit if one is set "
               "(below 30 FPS it turns off and the limit alone slows the game), and is off while "
               "online play locks the game speed.\nWorks only when Lichii finds "

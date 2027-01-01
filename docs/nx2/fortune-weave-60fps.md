@@ -3,9 +3,9 @@
 `Fire Emblem: Fortune's Weave: 60 FPS mode` writes 60 into the game's own target frame rate.
 Gameplay then runs at 60 FPS with its normal speed, instead of the game's shipped 30 FPS.
 
-`Fire Emblem: Fortune's Weave: dynamic FPS up to 120` lets the frame rate follow what the PC
-holds, from 30 up to 120 FPS, at normal game speed: each frame is paced evenly and the game gets
-the target that matches it. See [Dynamic FPS up to 120](#dynamic-fps-up-to-120).
+`Fire Emblem: Fortune's Weave: dynamic FPS up to 120` paces frames and adjusts the target
+between 30 and 120 FPS to keep step-based gameplay near real time. If the PC can't sustain
+30 FPS, gameplay slows down. See [Dynamic FPS up to 120](#dynamic-fps-up-to-120).
 
 ## The game's target frame rate
 
@@ -70,7 +70,7 @@ mode changes one instruction sequence above 60 (below).
    time between presents and already drives Hyrule Warriors' dynamic FPS. Fortune's Weave
    constructs it with a 1.12 drop threshold (about 53.5 FPS) because its logic steps by the
    target: a frame rate 10–17% short is a 10–17% slowdown. At 30 the game presents every second
-   vblank and steps 2.0, so a slow PC keeps normal game speed instead of slow motion. Turning
+   vblank and steps 2.0, which keeps normal game speed if the PC can sustain 30 FPS. Turning
    the mode off writes the game's own value back.
 
    With `nx2_frame_rate_limit` above 60 the vsync event is faster than the target, and the game's
@@ -118,9 +118,12 @@ after its shaders compiled; its heavier loading moments dropped to 30 and return
 
 ## Dynamic FPS up to 120
 
-`fe_dynamic_fps` (Game Settings > Graphics, the game's own section) writes a target between 30
-and 120 every frame, following what the PC holds, and holds each present so the game keeps real
-time. The game starts its frames on the Switch 2 vsync event, so the mode raises that event to
+`fe_dynamic_fps` (Game Settings > Graphics, the game's own section) adjusts the target to
+what the PC can sustain, from 30 to 120 FPS. At 30 the game already takes its largest step
+(2.0). If the PC delivers only 25 frames per second, step-based logic advances about 33 ms
+per 40 ms frame, or **83% of real time**.
+
+The game starts its frames on the Switch 2 vsync event, so the mode raises that event to
 the top of the range it may use (below) when `nx2_frame_rate_limit` is lower (a higher limit is
 kept): 120 Hz with the default range and no cap, where the log says `nx2:vi2 vsync rate: 120 Hz`;
 90 Hz with an FPS limit of 90; not at all when the range ends at 60. This happens only when the

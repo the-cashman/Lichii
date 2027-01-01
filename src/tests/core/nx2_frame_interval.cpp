@@ -54,6 +54,26 @@ TEST_CASE("Mario Kart World writes the fallback mode only on transitions", "[cor
     REQUIRE(present(1ms) == 1);
 }
 
+TEST_CASE("NX2 frame interval retries a new range with its original threshold",
+          "[core][nx2_frame_interval]") {
+    Controller controller{1.12};
+    Controller::Clock::time_point now{1s};
+    const Controller::Duration fast{1000.0 / 120.0};
+    const Controller::Duration capped{1000.0 / 45.0};
+    for (int i = 0; i < 61; ++i) {
+        (void)controller.Update(now += 10ms, fast);
+    }
+    REQUIRE(controller.Interval() == 2);
+
+    controller.Reset();
+    REQUIRE(controller.Update(now += 22ms, capped) == 1);
+    // 26 ms at 45 fps is 1.17 times nominal. The default 1.2 would stay at the top.
+    for (int i = 0; i < 59; ++i) {
+        REQUIRE(controller.Update(now += 26ms, capped) == 1);
+    }
+    CHECK(controller.Update(now += 26ms, capped) == 2);
+}
+
 TEST_CASE("NX2 frame interval follows whether 60 fps holds", "[core][nx2_frame_interval]") {
     Controller controller;
     Controller::Clock::time_point now{1s};

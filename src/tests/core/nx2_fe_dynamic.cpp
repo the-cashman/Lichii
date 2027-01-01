@@ -58,6 +58,14 @@ TEST_CASE("FE dynamic: never faster than max, never a frame shorter than its hol
     CHECK(std::abs(run.real - run.credited) < 1.0);
 }
 
+TEST_CASE("FE dynamic: sustained 25 fps falls behind at the 30 fps floor",
+          "[core][nx2_fe_dynamic]") {
+    Controller c{30, 120};
+    const auto run = Simulate(c, 600, [](int) { return 40.0; });
+    CHECK(c.Current() == 30);
+    CHECK(std::abs(run.credited / run.real - 25.0 / 30.0) < 0.002);
+}
+
 TEST_CASE("FE dynamic: follows a change of load and keeps time", "[core][nx2_fe_dynamic]") {
     Controller c{30, 120};
     const auto run = Simulate(c, 1200, [](int i) { return i < 600 ? 8.4 : 14.0; });

@@ -73,6 +73,11 @@ public:
     /// band, and drop again.
     explicit Controller(double drop_above_) : drop_above{drop_above_} {}
 
+    /// Try the top rate of a new range with the same drop threshold.
+    void Reset() {
+        *this = Controller{drop_above};
+    }
+
     /// nominal: one 60 Hz frame at the current speed limit.
     [[nodiscard]] u32 Update(Clock::time_point now, Duration nominal) {
         if (last == Clock::time_point{}) {

@@ -179,7 +179,8 @@ constexpr bool IsLdrX(u32 word) {
 constexpr bool WritesGeneral(u32 word, u32 reg) {
     if ((word & 0x0A000000) == 0x08000000) { // Loads and stores.
         if ((word & 0x3B000000) == 0x18000000) { // ldr (literal): bit 22 is part of the offset.
-            return ((word >> 26) & 1) == 0 && (word & 31) == reg;
+            // opc = 11 is prfm, whose low bits name a prefetch operation.
+            return (word >> 30) != 3 && ((word >> 26) & 1) == 0 && (word & 31) == reg;
         }
         const bool pair = (word & 0x3A000000) == 0x28000000;
         // Writeback: ldr/str [xN, #imm]! or [xN], #imm (bits 11:10 = 01 or 11), ldp/stp likewise
@@ -189,8 +190,15 @@ constexpr bool WritesGeneral(u32 word, u32 reg) {
         if (writeback && ((word >> 5) & 31) == reg) {
             return true;
         }
-        if (((word >> 22) & 1) == 0 || ((word >> 26) & 1) != 0) {
-            return false; // A store, or a load into an FP/SIMD register.
+        if (((word >> 26) & 1) != 0) {
+            return false; // FP/SIMD access without a matching base writeback.
+        }
+        // Single-register ldrsb/ldrsh/ldrsw into X have opc = 10, with bit 22 clear
+        // like a store. The same opc at size 3 is a prefetch (prfm/prfum).
+        const bool single = (word & 0x3A000000) == 0x38000000;
+        const bool signed_load = single && ((word >> 22) & 3) == 2 && (word >> 30) != 3;
+        if (((word >> 22) & 1) == 0 && !signed_load) {
+            return false; // Store or prefetch.
         }
         return (word & 31) == reg || (pair && ((word >> 10) & 31) == reg);
     }

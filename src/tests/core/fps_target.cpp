@@ -84,13 +84,16 @@ public:
     }
 
     /// `between` (if not 0) goes between the field's load and its conversion, `after` between the
-    /// conversion and the division.
+    /// conversion and the division, `before` between the movz and the fmov.
     void Reader(u64 global = Global, u32 field = Field, u32 constant = 0x4270, u32 between = 0,
-                u32 after = 0) {
+                u32 after = 0, u32 before = 0) {
         Put(Adrp(1, pc, global));
         Put(AddImm(1, 1, static_cast<u32>(global & 0xFFF)));
         Put(LdrX(0, 1, 0));
         Put(Movz(4, constant, 16));
+        if (before != 0) {
+            Put(before);
+        }
         Put(FmovSw(1, 4));
         Put(LdrS(2, 0, field));
         if (between != 0) {
@@ -273,6 +276,21 @@ TEST_CASE("FPS target: a dividend replaced by an FP write is not 60", "[core][fp
     CHECK_FALSE(image.Find());
 }
 
+TEST_CASE("FPS target: a signed load can replace the dividend bits", "[core][fps_target]") {
+    const auto scan = [](u32 instruction) {
+        Image image;
+        for (int i = 0; i < 8; ++i) {
+            image.Reader(Global, Field, 0x4270, 0, 0, instruction);
+            image.Gap();
+        }
+        image.Store(30);
+        return image.Find();
+    };
+    CHECK_FALSE(scan(0xB98000C4)); // ldrsw x4, [x6] also overwrites w4
+    CHECK(scan(0xB98000C5));       // ldrsw x5, [x6] leaves w4 alone
+    CHECK(scan(0xD8000004));       // prfm pldl3keep, <literal>
+}
+
 TEST_CASE("FPS target: register writes by instruction class", "[core][fps_target]") {
     using Loader::FpsTarget::detail::WritesFloat;
     using Loader::FpsTarget::detail::WritesGeneral;
@@ -324,6 +342,21 @@ TEST_CASE("FPS target: a converted value replaced before the division is not a r
     other.Store(30);
     REQUIRE(other.Find());
     CHECK(other.Find()->readers == 8);
+}
+
+TEST_CASE("FPS target: signed loads and prefetches", "[core][fps_target]") {
+    using Loader::FpsTarget::detail::WritesGeneral;
+    CHECK(WritesGeneral(0x398000C4, 4));       // ldrsb x4, [x6]
+    CHECK(WritesGeneral(0x798004C4, 4));       // ldrsh x4, [x6, #2]
+    CHECK(WritesGeneral(0xB89FC0C4, 4));       // ldursw x4, [x6, #-4]
+    CHECK(WritesGeneral(0xB8A278C4, 4));       // ldrsw x4, [x6, x2, lsl #2]
+    CHECK(WritesGeneral(0x388014C4, 4));       // ldrsb x4, [x6], #1
+    CHECK(WritesGeneral(0x388014C4, 6));       // its base
+    CHECK(WritesGeneral(0x98000004, 4));       // ldrsw x4, <literal>
+    CHECK_FALSE(WritesGeneral(0xF98000C4, 4)); // prfm pldl3keep, [x6]
+    CHECK_FALSE(WritesGeneral(0xF88010C4, 4)); // prfum pldl3keep, [x6, #1]
+    CHECK_FALSE(WritesGeneral(0x3D8000C4, 4)); // str q4, [x6]
+    CHECK_FALSE(WritesGeneral(0xA98114C4, 4)); // stp x4, x5, [x6, #16]!
 }
 
 TEST_CASE("FPS target: general register writes of load pairs and writeback", "[core][fps_target]") {
@@ -392,6 +425,7 @@ TEST_CASE("EDEN_NX2_FE_TARGET=dynamic parses its range", "[core][fps_target]") {
     CHECK(bad.fallback == 30);
     // A floor below 30, the game's slowest target, too.
     CHECK(ParseForced("dynamic:20:120") == Loader::FpsTarget::DynamicDefault);
+    CHECK(ParseForced("dynamic:25:29") == Loader::FpsTarget::DynamicDefault);
 }
 
 TEST_CASE("Fortune's Weave mode: the env var overrides the dynamic setting", "[core][fps_target]") {
